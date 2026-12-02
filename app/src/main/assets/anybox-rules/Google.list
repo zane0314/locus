@@ -507,7 +507,9 @@ DOMAIN-SUFFIX,gstaticcnapps.cn
 DOMAIN-SUFFIX,gsuite.com
 DOMAIN-SUFFIX,gv.com
 DOMAIN-SUFFIX,gvt0.com
+DOMAIN-SUFFIX,gvt1.com
 DOMAIN-SUFFIX,gvt1-cn.com
+DOMAIN-SUFFIX,gvt2.com
 DOMAIN-SUFFIX,gvt2-cn.com
 DOMAIN-SUFFIX,gvt3.com
 DOMAIN-SUFFIX,gvt5.com
@@ -697,6 +699,8 @@ USER-AGENT,%E4%BA%91%E7%AB%AF%E7%A1%AC%E7%9B%98*
 USER-AGENT,*com.google.Drive*
 USER-AGENT,Google.Drive*
 PROCESS-NAME,com.android.vending
+PROCESS-NAME,com.android.providers.downloads
+PROCESS-NAME,com.android.providers.downloads.ui
 PROCESS-NAME,com.google.android.gms
 PROCESS-NAME,com.google.android.gsf
 PROCESS-NAME,com.google.android.play.games

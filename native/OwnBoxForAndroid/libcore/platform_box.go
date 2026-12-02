@@ -247,8 +247,10 @@ func (w *boxPlatformInterfaceWrapper) FindConnectionOwner(request *adapter.FindC
 	}
 	packageName, _ := intfBox.PackageNameByUid(uid)
 	var packageNames []string
-	if packageName != "" {
-		packageNames = []string{packageName}
+	for _, name := range strings.Split(packageName, "\n") {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			packageNames = append(packageNames, trimmed)
+		}
 	}
 	return &adapter.ConnectionOwner{UserId: uid, AndroidPackageNames: packageNames}, nil
 }

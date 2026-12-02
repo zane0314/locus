@@ -1620,13 +1620,16 @@ pub fn build_config(
                     continue;
                 }
                 let fields: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+                let val = fields.get(1).copied().unwrap_or(fields[0]);
+                let is_android_package =
+                    head == "PROCESS-NAME" && val.contains('.') && is_valid_package_name(val);
                 let kind = match head.as_str() {
                     "IP-CIDR" | "IP-CIDR6" => "ip",
+                    "PROCESS-NAME" if is_android_package => "package",
                     "PROCESS-NAME" => "process",
                     _ => "domain",
                 };
                 let rule = grouped.entry(kind).or_default();
-                let val = fields.get(1).copied().unwrap_or(fields[0]);
                 let push = |rule: &mut Map<String, Value>, k: &str, v: &str| {
                     let arr = rule
                         .entry(k.to_string())
@@ -1640,6 +1643,7 @@ pub fn build_config(
                     "DOMAIN-SUFFIX" => push(rule, "domain_suffix", val),
                     "DOMAIN-KEYWORD" => push(rule, "domain_keyword", val),
                     "IP-CIDR" | "IP-CIDR6" => push(rule, "ip_cidr", val),
+                    "PROCESS-NAME" if is_android_package => push(rule, "package_name", val),
                     "PROCESS-NAME" => push(rule, "process_name", val),
                     _ => {
                         if fields.len() != 1 {

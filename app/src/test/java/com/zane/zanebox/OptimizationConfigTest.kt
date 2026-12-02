@@ -51,5 +51,24 @@ class OptimizationConfigTest {
         val globalFamily=rows.first {it.optString("action")=="predefined" && !it.has("domain")}
         assertEquals("AAAA",globalFamily.getJSONArray("query_type").getString(0))
     }
+    @Test fun smartProcessNameMapsAndroidPackagesSeparatelyFromDesktopProcessNames() {
+        val data=base.copy(settings=base.settings+("smartRules.google" to "DOMAIN-SUFFIX,gvt1.com\nPROCESS-NAME,com.android.vending\nPROCESS-NAME,com.android.providers.downloads\nPROCESS-NAME,BackupandSync"))
+        val route=JSONObject(ConfigBuilder.build(data)).getJSONObject("route")
+        assertTrue(route.getBoolean("find_process"))
+        val rules=route.getJSONArray("rules").let { arr -> (0 until arr.length()).map { arr.getJSONObject(it) }.filter { it.optString("outbound")=="proxy" } }
+        val pkgRule=rules.first { it.has("package_name") }
+        val procRule=rules.first { it.has("process_name") }
+        assertFalse(pkgRule.has("process_name"))
+        assertFalse(procRule.has("package_name"))
+        val pkgs=(0 until pkgRule.getJSONArray("package_name").length()).map { pkgRule.getJSONArray("package_name").getString(it) }
+        assertEquals(listOf("com.android.vending","com.android.providers.downloads"),pkgs)
+        assertEquals("BackupandSync",procRule.getJSONArray("process_name").getString(0))
+    }
+    @Test fun bundledGoogleListIncludesPlayDownloadDomainsAndDownloader() {
+        val googleList=java.io.File("src/main/assets/anybox-rules/Google.list").readText().lines().map { it.trim() }.toSet()
+        assertTrue("DOMAIN-SUFFIX,gvt1.com" in googleList)
+        assertTrue("DOMAIN-SUFFIX,gvt2.com" in googleList)
+        assertTrue("PROCESS-NAME,com.android.providers.downloads" in googleList)
+    }
 
 }

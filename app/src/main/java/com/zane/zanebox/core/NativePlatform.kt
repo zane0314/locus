@@ -78,7 +78,7 @@ class NativePlatform(private val context:Context,private val vpn:VpnService?,pri
         if(Build.VERSION.SDK_INT<29) return -1
         return cm.getConnectionOwnerUid(ipProtocol,InetSocketAddress(InetAddress.getByName(sourceAddress),sourcePort),InetSocketAddress(InetAddress.getByName(destinationAddress),destinationPort))
     }
-    override fun packageNameByUid(uid:Int):String = synchronized(uidPackages) {uidPackages.get(uid) ?: context.packageManager.getPackagesForUid(uid)?.firstOrNull().orEmpty().also {uidPackages.put(uid,it)}}
+    override fun packageNameByUid(uid:Int):String = synchronized(uidPackages) {uidPackages.get(uid) ?: context.packageManager.getPackagesForUid(uid)?.filter { it.isNotBlank() }?.distinct()?.joinToString("\n").orEmpty().also {uidPackages.put(uid,it)}}
     override fun uidByPackageName(packageName:String):Int = if(Build.VERSION.SDK_INT>=24) context.packageManager.getPackageUid(packageName,0) else context.packageManager.getApplicationInfo(packageName,0).uid
     override fun wifiState():String = runCatching {
         @Suppress("DEPRECATION") val info=(context.applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager).connectionInfo
