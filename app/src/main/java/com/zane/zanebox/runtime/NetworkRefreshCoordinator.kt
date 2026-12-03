@@ -28,6 +28,7 @@ internal class NetworkRefreshCoordinator(
     private var currentJob: Job? = null
     private var currentEpoch: Long = 0L
     private var lastSignature: String = ""
+    private var deferredSignature: String = ""
 
     fun isEpochActive(epoch: Long): Boolean = synchronized(lock) { epoch == currentEpoch }
 
@@ -38,6 +39,31 @@ internal class NetworkRefreshCoordinator(
             currentJob = null
             activeJobs.forEach { it.cancel() }
             lastSignature = initialSignature
+            deferredSignature = ""
+        }
+    }
+
+    private fun launchRefreshLocked(signature: String, delayMs: Long): Job {
+        val epoch = ++currentEpoch
+        currentJob?.cancel()
+        return scope.launch {
+            try {
+                if (delayMs > 0L) delay(delayMs)
+                if (!isEpochActive(epoch)) return@launch
+                val outcome = runRefresh(epoch)
+                if (isEpochActive(epoch) && (outcome == RefreshOutcome.ALL_FAILED || outcome == RefreshOutcome.DEFERRED)) {
+                    if (retryDelayMs > 0L) delay(retryDelayMs)
+                    if (isEpochActive(epoch)) runRefresh(epoch)
+                }
+            } catch (e: CancellationException) {
+                throw e
+            } catch (_: Exception) {
+                // Runtime owns user-facing error reporting; never crash the background scope.
+            }
+        }.also { launched ->
+            currentJob = launched
+            activeJobs.add(launched)
+            deferredSignature = ""
         }
     }
 
@@ -48,30 +74,43 @@ internal class NetworkRefreshCoordinator(
                 currentJob?.cancel()
                 currentJob = null
                 lastSignature = ""
+                deferredSignature = ""
                 return@synchronized null
             }
             if (signature == lastSignature) return@synchronized null
             lastSignature = signature
-            val epoch = ++currentEpoch
-            currentJob?.cancel()
-            scope.launch {
-                try {
-                    if (debounceMs > 0L) delay(debounceMs)
-                    if (!isEpochActive(epoch)) return@launch
-                    val outcome = runRefresh(epoch)
-                    if (isEpochActive(epoch) && (outcome == RefreshOutcome.ALL_FAILED || outcome == RefreshOutcome.DEFERRED)) {
-                        if (retryDelayMs > 0L) delay(retryDelayMs)
-                        if (isEpochActive(epoch)) runRefresh(epoch)
-                    }
-                } catch (e: CancellationException) {
-                    throw e
-                } catch (_: Exception) {
-                    // Runtime owns user-facing error reporting; never crash the background scope.
-                }
-            }.also { launched ->
-                currentJob = launched
-                activeJobs.add(launched)
+            launchRefreshLocked(signature, debounceMs)
+        }
+        nextJob?.invokeOnCompletion {
+            synchronized(lock) {
+                activeJobs.remove(nextJob)
+                if (currentJob === nextJob) currentJob = null
             }
+        }
+    }
+
+    suspend fun suspendAndDefer() {
+        val snapshot = synchronized(lock) {
+            val pending = currentJob != null || activeJobs.isNotEmpty()
+            if (pending && lastSignature.isNotBlank()) {
+                deferredSignature = lastSignature
+            }
+            currentEpoch++
+            currentJob?.cancel()
+            currentJob = null
+            activeJobs.forEach { it.cancel() }
+            activeJobs.toList()
+        }
+        snapshot.forEach { it.join() }
+    }
+
+    fun resumeIfDeferred() {
+        val nextJob: Job? = synchronized(lock) {
+            val sig = deferredSignature
+            if (sig.isBlank() || sig != lastSignature || currentJob != null) {
+                return@synchronized null
+            }
+            launchRefreshLocked(sig, debounceMs)
         }
         nextJob?.invokeOnCompletion {
             synchronized(lock) {
@@ -87,6 +126,7 @@ internal class NetworkRefreshCoordinator(
             currentJob?.cancel()
             currentJob = null
             activeJobs.forEach { it.cancel() }
+            deferredSignature = ""
         }
     }
 
@@ -96,6 +136,7 @@ internal class NetworkRefreshCoordinator(
             currentJob?.cancel()
             currentJob = null
             activeJobs.forEach { it.cancel() }
+            deferredSignature = ""
             activeJobs.toList()
         }
         snapshot.forEach { it.join() }

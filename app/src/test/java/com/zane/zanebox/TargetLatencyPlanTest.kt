@@ -175,4 +175,17 @@ class TargetLatencyPlanTest {
         assertEquals(131,expanded.first { it.id==2L }.ping)
         assertEquals(sameB,expanded.first { it.id==2L }.outbound)
     }
+
+    @Test fun candidateReorderInvalidatesTargetPlanFingerprint() {
+        val before=TargetPlan.createBatch(base,listOf("group:1")).getValue("group:1")
+        val reordered=base.copy(nodes=base.nodes.map {
+            when(it.id) {
+                1L -> it.copy(order=2)
+                2L -> it.copy(order=1)
+                else -> it
+            }
+        })
+        val after=TargetPlan.createBatch(reordered,listOf("group:1")).getValue("group:1")
+        assertFalse("Pure candidate reorder must invalidate TargetPlan.sameAs", before.sameAs(after))
+    }
 }

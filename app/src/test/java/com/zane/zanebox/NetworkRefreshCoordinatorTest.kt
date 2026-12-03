@@ -68,4 +68,22 @@ class NetworkRefreshCoordinatorTest {
         assertEquals(2, runs.get())
         coordinator.cancel()
     }
+
+    @Test
+    fun manualTestDuringDebounceSuspendsAndResumesPendingNetworkRefresh() = runBlocking {
+        val runs = AtomicInteger(0)
+        val coordinator = NetworkRefreshCoordinator(this, debounceMs = 40L, retryDelayMs = 40L) { _ ->
+            runs.incrementAndGet()
+            RefreshOutcome.SUCCEEDED
+        }
+        coordinator.onNetworkChanged("13|wlan0|1.1.1.1", validated = true)
+        delay(15)
+        coordinator.suspendAndDefer()
+        delay(70)
+        assertEquals(0, runs.get())
+        coordinator.resumeIfDeferred()
+        delay(90)
+        assertEquals(1, runs.get())
+        coordinator.cancel()
+    }
 }

@@ -837,7 +837,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         val reserveToken=synchronized(testStateLock) { manualTestReserved=true;++manualTestReserveToken }
         var launchedJob:Job?=null
         try {
-            networkRefresh.cancelAndJoin()
+            networkRefresh.suspendAndDefer()
             cancelTestsLocked()
         val data=store.snapshot()
         val outbounds=data.nodes.associate { it.id to it.outbound }
@@ -927,10 +927,26 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
             }
             if(plan==null && !quiet)synchronized(testStateLock) {if(activeTestBatch==batchId)event("message","测速完成：${selected.size} 个节点")}
         }
-        job.invokeOnCompletion { synchronized(testStateLock) { if(manualTestReserveToken==reserveToken) manualTestReserved=false } }
+        job.invokeOnCompletion {
+            val shouldResume=synchronized(testStateLock) {
+                if(manualTestReserveToken==reserveToken) { manualTestReserved=false;true } else false
+            }
+            if(shouldResume && !destroyed && current.get().connectionState==RuntimeState.CONNECTED) {
+                networkRefresh.resumeIfDeferred()
+            }
+        }
         launchedJob=job
         tests=job;job.start();job
-        } finally { if(launchedJob==null) synchronized(testStateLock) { if(manualTestReserveToken==reserveToken) manualTestReserved=false } }
+        } finally {
+            if(launchedJob==null) {
+                val shouldResume=synchronized(testStateLock) {
+                    if(manualTestReserveToken==reserveToken) { manualTestReserved=false;true } else false
+                }
+                if(shouldResume && !destroyed && current.get().connectionState==RuntimeState.CONNECTED) {
+                    networkRefresh.resumeIfDeferred()
+                }
+            }
+        }
     }
     private fun startSpeed(request:JSONObject) {
         speed?.cancel();speedJob?.cancel()
@@ -1205,6 +1221,8 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
             val outbound=outbounds[id] ?: return@mapNotNull null
             NodeStatusUpdate(id,outbound,ping,if(ping>0) 3 else 1)
         }
+        var validatedSucceeded=0
+        var rejectedSuccess=false
         val committed=synchronized(testStateLock) {
             if(manualTestReserved || tests?.isActive==true || destroyed || current.get().connectionState!=RuntimeState.CONNECTED || current.get().generation!=token || !networkRefresh.isEpochActive(refreshEpoch)) {
                 false
@@ -1228,7 +1246,13 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
                         store.updateNodeStatus(
                             updates,
                             preserveSort=true,
-                            validate={ currentData,update -> checkValid(currentData,update.id) },
+                            validate={ currentData,update ->
+                                val ok=checkValid(currentData,update.id)
+                                if(update.ping>0) {
+                                    if(ok) validatedSucceeded++ else rejectedSuccess=true
+                                }
+                                ok
+                            },
                             expand={ currentData,valid -> expandLatencySyncUpdates(currentData,valid,idsSet) },
                         )
                     }.getOrDefault(0)
@@ -1239,9 +1263,20 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         }
         if(!committed) return if(networkRefresh.isEpochActive(refreshEpoch)) RefreshOutcome.DEFERRED else RefreshOutcome.SKIPPED
         runDueAutoTests(token,idleLimitMs=0L)
-        val succeeded=results.values.count { it>0 }
-        android.util.Log.i("LinksNetwork","network-change smart latency refresh total=${idsToTest.size} succeeded=$succeeded")
-        return if(succeeded>0) RefreshOutcome.SUCCEEDED else RefreshOutcome.ALL_FAILED
+        if(managedUrlTestGroups.isNotEmpty()) {
+            val activeConfig=appliedConfig
+            val activeData=appliedData
+            if(activeConfig!=null && activeData!=null && current.get().connectionState==RuntimeState.CONNECTED && current.get().generation==token) {
+                startChainTests(token,activeConfig,activeData)
+            }
+        }
+        val succeeded=validatedSucceeded
+        android.util.Log.i("LinksNetwork","network-change smart latency refresh total=${idsToTest.size} succeeded=$succeeded rejectedSuccess=$rejectedSuccess")
+        return when {
+            succeeded>0 -> RefreshOutcome.SUCCEEDED
+            rejectedSuccess -> RefreshOutcome.DEFERRED
+            else -> RefreshOutcome.ALL_FAILED
+        }
     }
     private suspend fun runDueAutoTests(token:Long,idleLimitMs:Long,onlyTags:Set<String>?=null) {
         val data=access.withLock {

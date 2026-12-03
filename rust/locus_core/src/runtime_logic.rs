@@ -923,6 +923,7 @@ pub fn target_plan_create_batch(
                         serde_json::json!([
                             n.id,
                             n.group_id,
+                            n.order,
                             canonical_json_str(&n.outbound),
                             canonical_json_str(&n.metadata)
                         ])
@@ -1083,6 +1084,7 @@ fn target_link_fingerprint(data: &AppData, members: &[i64]) -> String {
             Some(n) => serde_json::json!([
                 n.id,
                 n.group_id,
+                n.order,
                 canonical_json_str(&n.outbound),
                 canonical_json_str(&n.metadata)
             ]),

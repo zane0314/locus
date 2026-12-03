@@ -555,6 +555,7 @@ type urlTestBatch struct {
 	groups   []adapter.OutboundGroup
 	access   sync.Mutex
 	result   map[string]uint16
+	failed   []string
 }
 
 func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
@@ -570,6 +571,13 @@ func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
 	}
 	testBatch.test(outbounds, link, interval, force)
 	b.Wait()
+	// Only evict failed node history when at least one outbound succeeded in this round,
+	// avoiding wiping all cached delays on a transient full-network blip.
+	if len(testBatch.result) > 0 {
+		for _, failedTag := range testBatch.failed {
+			history.DeleteURLTestHistory(failedTag)
+		}
+	}
 	for _, outboundGroup := range testBatch.groups {
 		groupHistory := history.LoadURLTestHistory(RealTag(outboundGroup, N.NetworkTCP))
 		if groupHistory != nil {
@@ -610,25 +618,33 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 			}
 			b.checked[tag] = true
 			b.batch.Go(tag, func() (any, error) {
-				testCtx, cancel := context.WithTimeout(b.ctx, C.TCPTimeout)
-				defer cancel()
-				testChan := make(chan urlTestResult, 1)
-				go func() {
-					delay, testErr := urltest.URLTest(testCtx, link, detour)
-					testChan <- urlTestResult{delay, testErr}
-				}()
-				var testResult urlTestResult
-				select {
-				case testResult = <-testChan:
-				case <-testCtx.Done():
-					testResult.err = testCtx.Err()
+				runProbe := func() urlTestResult {
+					testCtx, cancel := context.WithTimeout(b.ctx, C.TCPTimeout)
+					defer cancel()
+					testChan := make(chan urlTestResult, 1)
+					go func() {
+						delay, testErr := urltest.URLTest(testCtx, link, detour)
+						testChan <- urlTestResult{delay, testErr}
+					}()
+					select {
+					case res := <-testChan:
+						return res
+					case <-testCtx.Done():
+						return urlTestResult{err: testCtx.Err()}
+					}
+				}
+				testResult := runProbe()
+				if testResult.err != nil && b.ctx.Err() == nil {
+					testResult = runProbe()
 				}
 				if testResult.err != nil {
 					if b.ctx.Err() != nil {
 						return nil, nil
 					}
 					b.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)
-					b.history.DeleteURLTestHistory(tag)
+					b.access.Lock()
+					b.failed = append(b.failed, tag)
+					b.access.Unlock()
 				} else {
 					b.logger.Debug("outbound ", tag, " available: ", testResult.delay, "ms")
 					b.history.StoreURLTestHistory(tag, &adapter.URLTestHistory{

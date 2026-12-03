@@ -73,7 +73,7 @@ internal class TargetPlan private constructor(
     }
 
     fun sameAs(other: TargetPlan): Boolean =
-        other.members.toSet() == members.toSet() && other.group == group && other.fingerprint == fingerprint
+        other.members == members && other.group == group && other.fingerprint == fingerprint
 
     fun stillValid(latest: AppData): Boolean =
         create(latest, target, serviceKey)?.let(::sameAs) == true
