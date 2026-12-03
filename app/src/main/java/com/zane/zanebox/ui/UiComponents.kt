@@ -362,12 +362,16 @@ internal enum class NoticeKind { INFO, WARNING, ERROR }
 }
 
 @Composable internal fun UiMenu(actions:List<Pair<String,()->Unit>>,tag:String="more_menu",circle:Boolean=false) {
+    UiMenu({ actions },tag,circle)
+}
+
+@Composable internal fun UiMenu(actions:()->List<Pair<String,()->Unit>>,tag:String="more_menu",circle:Boolean=false) {
     var open by remember { mutableStateOf(false) }
     Box {
         if(circle) CompactActionButton(Icons.Outlined.MoreVert,"更多操作",tag,{open=true},iconSize=20.dp)
         else IconButton(onClick={open=true},modifier=Modifier.testTag(tag)) {Icon(Icons.Outlined.MoreVert,"更多操作")}
         DropdownMenu(expanded=open,onDismissRequest={open=false}) {
-            actions.forEach { (title,action)-> DropdownMenuItem(text={Text(uiText(title))},onClick={open=false;action()}) }
+            if(open) actions().forEach { (title,action)-> DropdownMenuItem(text={Text(uiText(title))},onClick={open=false;action()}) }
         }
     }
 }

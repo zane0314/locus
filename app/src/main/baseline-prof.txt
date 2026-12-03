@@ -1,0 +1,26 @@
+# Baseline Profile for Locus cold start, node list scrolling, and tab navigation.
+# Compiled by AGP into assets/dexopt/baseline.prof for ART speed-profile AOT without background work.
+
+HSPLcom/zane/zanebox/ZaneApplication;->**(**)**
+HSPLcom/zane/zanebox/LauncherActivity;->**(**)**
+HSPLcom/zane/zanebox/MainActivity;->**(**)**
+HSPLcom/zane/zanebox/ui/AppViewModel;->**(**)**
+HSPLcom/zane/zanebox/ui/ZaneAppKt;->**(**)**
+HSPLcom/zane/zanebox/ui/ZaneThemeKt;->**(**)**
+HSPLcom/zane/zanebox/ui/HomeToolbarKt;->**(**)**
+HSPLcom/zane/zanebox/ui/UiComponentsKt;->**(**)**
+HSPLcom/zane/zanebox/ui/UiMotionKt;->**(**)**
+HSPLcom/zane/zanebox/ui/UiSmartKt;->**(**)**
+HSPLcom/zane/zanebox/ui/UiSettingsKt;->**(**)**
+HSPLcom/zane/zanebox/ui/UiTranslationsKt;->**(**)**
+HSPLcom/zane/zanebox/ui/UiPreferenceCatalogKt;->**(**)**
+HSPLcom/zane/zanebox/ui/DragSortKt;->**(**)**
+HSPLcom/zane/zanebox/ui/NodeSortingKt;->**(**)**
+HSPLcom/zane/zanebox/data/AppData;->**(**)**
+HSPLcom/zane/zanebox/data/Node;->**(**)**
+HSPLcom/zane/zanebox/data/Group;->**(**)**
+HSPLcom/zane/zanebox/data/ZaneStore;->**(**)**
+HSPLcom/zane/zanebox/data/SettingDefaults;->**(**)**
+HSPLcom/zane/zanebox/core/RustCore;->**(**)**
+HSPLcom/zane/zanebox/runtime/ServiceClient;->**(**)**
+HSPLcom/zane/zanebox/runtime/RuntimeSnapshot;->**(**)**
