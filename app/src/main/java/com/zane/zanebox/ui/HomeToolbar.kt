@@ -155,7 +155,7 @@ import androidx.compose.ui.viewinterop.AndroidView
     val targetBorderColor=when {
         state==2 -> skinSuccess.copy(alpha=.55f)
         state==4 -> skinError.copy(alpha=.55f)
-        skinPalette.name=="linear" -> skinPalette.hairlineStrong.copy(alpha=.65f)
+        skinPalette.name=="linear" || skinPalette.name=="soot" -> skinPalette.hairlineStrong.copy(alpha=.65f)
         else -> skinDivider
     }
     val cardBorderColor by animateColorAsState(targetBorderColor,ZaneMotion.fastEffects(),label="cardBorder")

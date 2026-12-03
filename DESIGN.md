@@ -9,6 +9,7 @@ Rather than relying on heavy drop shadows or decorative gradients, Locus communi
 - **Warm Editorial (`claude` — 暖纸陶色)**: Warm parchment light mode (`#FAF9F5` canvas, `#F5F0E8` surface, `#CC785C` terracotta accent, serif page display titles).
 - **Developer Emerald (`supabase` — 深色翡翠)**: Studio charcoal dark mode (`#1C1C1C` canvas, `#252525` surface, `#3ECF8E` signal emerald with `#171717` high-contrast dark ink on primary actions).
 - **Workshop Canvas (`miro` — 明黄工作台)**: Crisp daylight canvas (`#FFFFFF` background, `#F7F8FA` neutral cards, `#1C1C1E` ink primary, `#FFD02F` workshop yellow highlights reserved for selected/active badges).
+- **Warm Charcoal Editorial (`soot` — 灯黑炭色)**: Lampblack warm charcoal dark mode (`#13110F` canvas, `#1E1C19` card surface, `#EFEDE9` cream-white primary actions with `#13110F` dark ink, serif page display titles).
 - ** Heritage Glass (`prism` — 棱镜流光)**: Retained classic translucent light theme with floating pill toolbar (`ZaneHomeToolbar`) for visual continuity.
 
 ---
@@ -36,18 +37,18 @@ Every skin maps into `ZaneSkinPalette` and Material 3 `ColorScheme` (including `
   - Slow / Error (`error`): `#E5484D` (`>350 ms` or failed at `80%` alpha)
 
 ### Alternate Skins
-| Role | `claude` (暖纸陶色) | `supabase` (深色翡翠) | `miro` (明黄工作台) | `prism` (棱镜流光) |
-|---|---|---|---|---|
-| `background` | `#FAF9F5` | `#1C1C1C` | `#FFFFFF` | `#EAEBF3` |
-| `surface` | `#F5F2EA` | `#252525` | `#F7F8FA` | `#66FFFFFF` |
-| `surfaceElevated` | `#EDE7DC` | `#303030` | `#EFF1F5` | `#F7F8FA` |
-| `primary` | `#CC785C` | `#3ECF8E` | `#1C1C1E` | `#176D95` |
-| `primaryDark` | `#A9583E` | `#24B47E` | `#1C1C1E` | `#176D95` |
-| `divider` | `#E5DEC9` | `#383838` | `#E0E2E8` | `#E8EAED` |
-| `selectedSurface` | `#EFE6D8` | `#193D2C` | `#FFF4C4` | `#14229ED9` |
-| `iconTile` | `#EFE6D8` | `#193D2C` | `#FFD02F` | `#E5F4FB` |
+| Role | `claude` (暖纸陶色) | `supabase` (深色翡翠) | `miro` (明黄工作台) | `soot` (灯黑炭色) | `prism` (棱镜流光) |
+|---|---|---|---|---|---|
+| `background` | `#FAF9F5` | `#1C1C1C` | `#FFFFFF` | `#13110F` | `#EAEBF3` |
+| `surface` | `#F5F2EA` | `#252525` | `#F7F8FA` | `#1E1C19` | `#66FFFFFF` |
+| `surfaceElevated` | `#EDE7DC` | `#303030` | `#EFF1F5` | `#272420` | `#F7F8FA` |
+| `primary` | `#CC785C` | `#3ECF8E` | `#1C1C1E` | `#EFEDE9` | `#176D95` |
+| `primaryDark` | `#A9583E` | `#24B47E` | `#1C1C1E` | `#DCD8D0` | `#176D95` |
+| `divider` | `#E5DEC9` | `#383838` | `#E0E2E8` | `#38342E` | `#E8EAED` |
+| `selectedSurface` | `#EFE6D8` | `#193D2C` | `#FFF4C4` | `#25221E` | `#14229ED9` |
+| `iconTile` | `#EFE6D8` | `#193D2C` | `#FFD02F` | `#2F2B26` | `#E5F4FB` |
 
-> **Pixel-Fingerprint Invariant**: All 5 skins maintain pairwise distinct outer-margin `background` colors (`< 97%` pixel match) on Settings pages for deterministic visual verification.
+> **Pixel-Fingerprint Invariant**: All 6 skins maintain pairwise distinct outer-margin `background` colors (`< 97%` pixel match) on Settings pages for deterministic visual verification.
 
 ---
 
@@ -57,7 +58,7 @@ Locus uses a disciplined **4-tier type scale** (`20sp` / `17sp` / `14sp` / `12sp
 
 | Role | Size / Line Height | Weight | Letter Spacing | Notes |
 |---|---|---|---|---|
-| **Page / Brand Title** | `20sp` / `26sp` | `SemiBold (600)` | `-0.3sp` | Serif on `claude`; Sans-serif elsewhere. Aligned cleanly with navigation icon without extra left offset. |
+| **Page / Brand Title** | `20sp` / `26sp` | `SemiBold (600)` | `-0.3sp` | Serif on `claude` and `soot`; Sans-serif elsewhere. Aligned cleanly with navigation icon without extra left offset. |
 | **Connection Card Hero** | `17sp` / `22sp` | `SemiBold (600)` | `-0.2sp` | Single-line ellipsis (`maxLines = 1`) so card height never jumps across nodes. |
 | **Row Title (Node / Setting / Policy)** | `14sp` / `20sp` | `Medium (500)` (`SemiBold` when selected) | `-0.1sp` | Unified across Home, Smart Routing, and Settings Hub. |
 | **Metadata / Group Chip / Latency / Caption** | `12sp` / `16sp` | `Medium (500)` or `Regular (400)` | `0sp` | Monospace (`FontFamily.Monospace`) for latency values, protocol tags, core names, and ports. |

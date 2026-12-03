@@ -37,7 +37,7 @@ class LauncherSkinTest {
                 assertTrue(info.icon!=0);assertNotNull(context.packageManager.getActivityIcon(ComponentName(context,info.name)))
                 icons+=info.icon
             }
-            assertEquals("五套皮肤应对应 4 个独立图标资源（linear 与 prism 共用主图标）",4,icons.size)
+            assertEquals("六套皮肤应对应 5 个独立图标资源（linear 与 prism 共用主图标）",5,icons.size)
         } finally {applyLauncherIcon(context,original)}
     }
     @Test fun failedPersistenceRestoresThePreviousLauncher() {
@@ -86,13 +86,14 @@ class LauncherSkinTest {
                 await {!vm.busy.value && vm.data.value.setting("uiSkin")=="claude" && enabledLauncherSkin(context)=="claude"}
                 assertLauncher("claude")
                 assertEquals("pixel",vm.store.snapshot().setting("launcherIcon"))
+                val lastSkin=uiSkinChoices.last().first
                 scenario.onActivity {repeat(5) {uiSkinChoices.forEach { (skin,_) -> vm.setting("uiSkin",skin)}}}
-                await {!vm.busy.value && vm.data.value.setting("uiSkin")=="miro" && enabledLauncherSkin(context)=="miro"}
-                assertLauncher("miro")
+                await {!vm.busy.value && vm.data.value.setting("uiSkin")==lastSkin && enabledLauncherSkin(context)==lastSkin}
+                assertLauncher(lastSkin)
                 scenario.recreate()
                 scenario.onActivity {vm=ViewModelProvider(it)[AppViewModel::class.java]}
-                await {!vm.busy.value && vm.data.value.setting("uiSkin")=="miro" && enabledLauncherSkin(context)=="miro"}
-                assertLauncher("miro")
+                await {!vm.busy.value && vm.data.value.setting("uiSkin")==lastSkin && enabledLauncherSkin(context)==lastSkin}
+                assertLauncher(lastSkin)
                 scenario.onActivity {vm.resetSettings()}
                 await {!vm.busy.value && !vm.data.value.settings.containsKey("uiSkin") && enabledLauncherSkin(context)=="linear"}
                 assertLauncher("linear")

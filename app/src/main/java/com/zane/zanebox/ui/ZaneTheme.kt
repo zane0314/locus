@@ -127,6 +127,18 @@ private val MiroLight = LinearLight.copy(
     chipSelectedBg=Color(0xFFFFD02F), monoNumbers=false,
     switchTrackOff=Color(0xFFD6D9E2),
 )
+internal val SootDark = LinearLight.copy(
+    name="soot", primary=Color(0xFFEFEDE9), primaryDark=Color(0xFFDCD8D0),
+    background=Color(0xFF13110F), surface=Color(0xFF1E1C19), surfaceElevated=Color(0xFF272420),
+    onSurface=Color(0xFFEFEDE9), secondaryText=Color(0xFFA8A49E), divider=Color(0xFF38342E),
+    iconTile=Color(0xFF2F2B26), selectedSurface=Color(0xFF25221E),
+    success=Color(0xFF47B881), warning=Color(0xFFEAB308), error=Color(0xFFF06A6A),
+    backdropStart=Color(0xFF13110F), backdropCenter=Color(0xFF13110F), backdropEnd=Color(0xFF13110F),
+    onPrimary=Color(0xFF13110F), dark=true,
+    hairlineStrong=Color(0xFF4E4942), textTertiary=Color(0xFF7C7770),
+    chipSelectedBg=Color(0xFF2F2B26), monoNumbers=true,
+    switchTrackOff=Color(0xFF38342E),
+)
 
 val LocalZaneSkin = compositionLocalOf { PrismLight }
 
@@ -192,7 +204,7 @@ fun ZaneTheme(data: AppData, content: @Composable () -> Unit) {
     val view=LocalView.current
     val context=LocalContext.current
     val skin=when(resolvedUiSkin(data.setting("uiSkin"))) {
-        "linear"->LinearLight; "claude"->ClaudeLight; "supabase"->SupabaseDark; "miro"->MiroLight; else->PrismLight
+        "linear"->LinearLight; "claude"->ClaudeLight; "supabase"->SupabaseDark; "miro"->MiroLight; "soot"->SootDark; else->PrismLight
     }
     SideEffect { (context as? android.app.Activity)?.window?.let{configureSystemBars(it,view,skin.dark)} }
     val inverseBg = if(skin.dark) skin.surfaceElevated else Color(0xFF1F2228)
@@ -216,7 +228,7 @@ fun ZaneTheme(data: AppData, content: @Composable () -> Unit) {
     CompositionLocalProvider(
         LocalZaneSkin provides skin,
     ) {
-        val typography=if(skin.name=="claude")ZaneTypography.copy(
+        val typography=if(skin.name=="claude" || skin.name=="soot")ZaneTypography.copy(
             headlineLarge=ZaneTypography.headlineLarge.copy(fontFamily=FontFamily.Serif),
             headlineMedium=ZaneTypography.headlineMedium.copy(fontFamily=FontFamily.Serif),
             headlineSmall=ZaneTypography.headlineSmall.copy(fontFamily=FontFamily.Serif),
@@ -227,6 +239,13 @@ fun ZaneTheme(data: AppData, content: @Composable () -> Unit) {
                 extraSmall=androidx.compose.foundation.shape.RoundedCornerShape(6.dp),
                 small=androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
                 medium=androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
+                large=androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                extraLarge=androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+            )
+            "soot"->ZaneShapes.copy(
+                extraSmall=androidx.compose.foundation.shape.RoundedCornerShape(6.dp),
+                small=androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
+                medium=androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
                 large=androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
                 extraLarge=androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
             )
