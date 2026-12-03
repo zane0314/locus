@@ -346,7 +346,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         if(running && signature!=ruleScheduleSignature) {ruleScheduleSignature=signature;startRuleUpdates()}
         Libcore.setNetworkChangeResetConnections(data.bool("networkReset"))
         if(!running || !data.bool("acquireWakeLock"))releaseWakeLock()
-        else if(wakeLock==null)wakeLock=(getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK,"zanebox:proxy").apply {setReferenceCounted(false);acquire()}
+        else acquireWakeLock()
     }
     private suspend fun applySubscription(payload:String) {
         val args=JSONObject(payload);val request=args.getString("request");val id=args.getLong("groupId")
@@ -1415,5 +1415,8 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         } finally {releaseWakeLock();runCatching {platform.close()};store.close()}
     }
 
-    private fun releaseWakeLock() { wakeLock?.let { if(it.isHeld)it.release() };wakeLock=null }
+    @Synchronized private fun acquireWakeLock() {
+        if(wakeLock==null) wakeLock=(getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK,"zanebox:proxy").apply {setReferenceCounted(false);acquire()}
+    }
+    @Synchronized private fun releaseWakeLock() { wakeLock?.let { if(it.isHeld)it.release() };wakeLock=null }
 }

@@ -105,7 +105,7 @@ class NativePlatform(
     }
     override fun autoDetectInterfaceControl(fd:Int) {
         if(tun!=null) check(vpn?.protect(fd)==true) { "代理套接字保护失败" }
-        underlying?.let { network -> ParcelFileDescriptor.fromFd(fd).use { network.bindSocket(it.fileDescriptor) } }
+        underlying?.let { network -> runCatching { ParcelFileDescriptor.fromFd(fd).use { network.bindSocket(it.fileDescriptor) } } }
     }
     override fun useProcFS()=Build.VERSION.SDK_INT<29
     override fun findConnectionOwner(ipProtocol:Int,sourceAddress:String,sourcePort:Int,destinationAddress:String,destinationPort:Int):Int {
