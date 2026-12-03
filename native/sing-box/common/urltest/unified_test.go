@@ -49,7 +49,7 @@ func TestUnifiedDelayActuallyReusesConnectionAndExcludesDial(t *testing.T) {
 			}
 			wantRequests := int32(1)
 			if enabled {
-				wantRequests = 2
+				wantRequests = 4 // 1 warm-up + 3 reused median samples
 				if delay >= 100 {
 					t.Fatalf("unified delay includes the 120ms dial: %dms", delay)
 				}
@@ -138,4 +138,65 @@ func TestUnifiedDelayRejectsColdFallbackAndKeepsDeadline(t *testing.T) {
 			t.Fatalf("explicit Connection: close should skip wasteful 2nd dial: requests=%d dials=%d", requests.Load(), dialer.dials.Load())
 		}
 	})
+}
+
+type directTestDialer struct{}
+
+func (*directTestDialer) DialContext(ctx context.Context, network string, address M.Socksaddr) (net.Conn, error) {
+	return (&net.Dialer{}).DialContext(ctx, network, address.String())
+}
+
+func (*directTestDialer) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	panic("not used")
+}
+
+func TestUnifiedDelayMedianAccuracyAndDispersion(t *testing.T) {
+	for _, targetMs := range []int32{50, 150, 300} {
+		t.Run(time.Duration(targetMs).String(), func(t *testing.T) {
+			var seq atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				n := seq.Add(1)
+				sleep := time.Duration(targetMs) * time.Millisecond
+				// Inject a single +120ms outlier spike on the 2nd request of each round (sample 1).
+				if n%4 == 2 {
+					sleep += 120 * time.Millisecond
+				}
+				time.Sleep(sleep)
+				w.WriteHeader(http.StatusNoContent)
+			}))
+			defer server.Close()
+
+			var results []int32
+			dialer := new(directTestDialer)
+			for round := 0; round < 5; round++ {
+				ctx, cancel := context.WithTimeout(WithUnifiedDelay(context.Background(), true), 4*time.Second)
+				delay, err := URLTest(ctx, server.URL, dialer)
+				cancel()
+				if err != nil {
+					t.Fatalf("round %d failed: %v", round, err)
+				}
+				diff := int32(delay) - targetMs
+				if diff < 0 {
+					diff = -diff
+				}
+				if diff > 25 {
+					t.Fatalf("target=%dms round=%d got %dms (diff=%dms > 25ms, spike not filtered)", targetMs, round, delay, diff)
+				}
+				results = append(results, int32(delay))
+			}
+			minVal, maxVal := results[0], results[0]
+			for _, v := range results[1:] {
+				if v < minVal {
+					minVal = v
+				}
+				if v > maxVal {
+					maxVal = v
+				}
+			}
+			if spread := maxVal - minVal; spread > 25 {
+				t.Fatalf("target=%dms dispersion too high: spread=%dms results=%v", targetMs, spread, results)
+			}
+			t.Logf("target=%dms results=%v spread=%dms", targetMs, results, maxVal-minVal)
+		})
+	}
 }

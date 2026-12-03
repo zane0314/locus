@@ -3,7 +3,7 @@ package com.zane.zanebox.data
 /** Shared catalog/runtime defaults. Saved user values always win. */
 internal object SettingDefaults {
     const val TEST_TIMEOUT_MS=4000
-    const val TEST_CONCURRENCY=12
+    const val TEST_CONCURRENCY=6
     val values=mapOf(
         "autoStart" to "false",
         "statsEnabled" to "true",

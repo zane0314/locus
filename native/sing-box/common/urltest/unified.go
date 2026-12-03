@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptrace"
+	"slices"
 	"sync/atomic"
 	"time"
 )
@@ -22,10 +23,13 @@ type DelayMeasurement struct {
 	LatencyMs   int32
 	FirstMs     int32
 	SecondMs    int32
+	Samples     []int32
 	Reused      bool
 	FirstClosed bool
 	Unified     bool
 }
+
+const unifiedTargetSamples = 3
 
 // Policy belongs to a box/request context, never a process-wide switch: test
 // instances and the running VPN may have different settings during a reload.
@@ -71,32 +75,80 @@ func MeasureDelayDetail(ctx context.Context, client *http.Client, request *http.
 		if err := ctx.Err(); err != nil {
 			return result, err
 		}
-		var reused atomic.Bool
-		trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused.Store(info.Reused) }}
-		second := request.Clone(httptrace.WithClientTrace(ctx, trace))
-		started = time.Now()
-		resp, err = client.Do(second)
-		if err != nil {
-			return result, err
+		samples := make([]int32, 0, unifiedTargetSamples)
+		for sampleIndex := 0; sampleIndex < unifiedTargetSamples; sampleIndex++ {
+			if sampleIndex > 0 {
+				if deadline, ok := ctx.Deadline(); ok {
+					remaining := time.Until(deadline)
+					budgetNeeded := time.Duration(samples[0])*time.Millisecond*2 + 40*time.Millisecond
+					if remaining <= budgetNeeded {
+						break
+					}
+				}
+				if ctx.Err() != nil {
+					break
+				}
+			}
+			var reused atomic.Bool
+			trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused.Store(info.Reused) }}
+			probeReq := request.Clone(httptrace.WithClientTrace(ctx, trace))
+			started = time.Now()
+			resp, err = client.Do(probeReq)
+			if err != nil {
+				if sampleIndex == 0 {
+					return result, err
+				}
+				break
+			}
+			_, copyErr = io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
+			_ = resp.Body.Close()
+			if copyErr != nil {
+				if sampleIndex == 0 {
+					return result, copyErr
+				}
+				break
+			}
+			if resp.StatusCode >= 500 {
+				if sampleIndex == 0 {
+					return result, fmt.Errorf("HTTP error %d", resp.StatusCode)
+				}
+				break
+			}
+			sampleDuration := time.Since(started)
+			sampleReused := reused.Load()
+			if sampleIndex == 0 {
+				result.SecondMs = clampPositiveMs(sampleDuration)
+				result.Reused = sampleReused
+				if !sampleReused {
+					return result, ErrUnifiedConnectionNotReused
+				}
+			} else if !sampleReused {
+				break
+			}
+			samples = append(samples, clampPositiveMs(sampleDuration))
+			if resp.Close {
+				break
+			}
 		}
-		_, copyErr = io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
-		_ = resp.Body.Close()
-		if copyErr != nil {
-			return result, copyErr
-		}
-		if resp.StatusCode >= 500 {
-			return result, fmt.Errorf("HTTP error %d", resp.StatusCode)
-		}
-		secondDuration := time.Since(started)
-		result.SecondMs = clampPositiveMs(secondDuration)
-		result.Reused = reused.Load()
-		if !result.Reused {
-			return result, ErrUnifiedConnectionNotReused
-		}
-		measured = secondDuration
+		result.Samples = samples
+		result.LatencyMs = medianInt32(samples)
+		return result, nil
 	}
 	result.LatencyMs = clampPositiveMs(measured)
 	return result, nil
+}
+
+func medianInt32(values []int32) int32 {
+	if len(values) == 0 {
+		return 0
+	}
+	sorted := slices.Clone(values)
+	slices.Sort(sorted)
+	mid := len(sorted) / 2
+	if len(sorted)%2 == 1 {
+		return sorted[mid]
+	}
+	return (sorted[mid-1] + sorted[mid]) / 2
 }
 
 func clampPositiveMs(d time.Duration) int32 {

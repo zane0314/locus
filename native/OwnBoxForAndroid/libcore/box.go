@@ -647,8 +647,15 @@ func splitURLTestTimeout(timeout int32) (primary int32, fallback int32) {
 	return timeout - fallback, fallback
 }
 
-func UrlTest(i *BoxInstance, link string, timeout int32) (latency int32, err error) {
-	defer device.DeferPanicToError("box.UrlTest", func(err_ error) { err = err_ })
+// UrlTestResult carries latency together with whether the fallback URL was used.
+type UrlTestResult struct {
+	Latency  int32
+	Fallback bool
+	Link     string
+}
+
+func UrlTestDetail(i *BoxInstance, link string, timeout int32) (res *UrlTestResult, err error) {
+	defer device.DeferPanicToError("box.UrlTestDetail", func(err_ error) { err = err_ })
 	if i == nil {
 		i = mainInstance.Load()
 	}
@@ -662,34 +669,51 @@ func UrlTest(i *BoxInstance, link string, timeout int32) (latency int32, err err
 	defer cancel()
 
 	primaryTimeout, fallbackTimeout := splitURLTestTimeout(timeout)
+	out := &UrlTestResult{Link: link}
 
 	if i == nil {
-		// 无实例：直连测试（单 GET，计时含拨号）
 		client := &http.Client{Timeout: time.Duration(primaryTimeout) * time.Millisecond}
-		latency, err = urlTestDirect(ctx, client, link)
+		out.Latency, err = urlTestDirect(ctx, client, link)
 		if err != nil {
 			fallback := getFallbackLink(link)
 			boxPlatformLogWriter.WriteMessage(sblog.LevelDebug, fmt.Sprintf("box.UrlTest direct failed: %v, trying fallback: %s", err, fallback))
 			fbClient := &http.Client{Timeout: time.Duration(fallbackTimeout) * time.Millisecond}
-			latency, err = urlTestDirect(ctx, fbClient, fallback)
+			out.Latency, err = urlTestDirect(ctx, fbClient, fallback)
+			if err == nil {
+				out.Fallback = true
+				out.Link = fallback
+			}
 		}
 	} else {
-		latency, err = urlTest(ctx, i, link, primaryTimeout)
+		out.Latency, err = urlTest(ctx, i, link, primaryTimeout)
 		if err != nil {
 			primaryErr := err
 			fallback := getFallbackLink(link)
 			boxPlatformLogWriter.WriteMessage(sblog.LevelDebug, fmt.Sprintf("box.UrlTest primary failed: %v, trying fallback: %s", err, fallback))
 			var fbErr error
-			latency, fbErr = urlTest(ctx, i, fallback, fallbackTimeout)
+			out.Latency, fbErr = urlTest(ctx, i, fallback, fallbackTimeout)
 			if fbErr != nil {
 				err = primaryErr
 			} else {
 				err = nil
+				out.Fallback = true
+				out.Link = fallback
 			}
 		}
 	}
-	boxPlatformLogWriter.WriteMessage(sblog.LevelDebug, fmt.Sprintf("box.UrlTest result latency=%dms err=%v", latency, err))
-	return
+	boxPlatformLogWriter.WriteMessage(sblog.LevelDebug, fmt.Sprintf("box.UrlTest result latency=%dms fallback=%t link=%s err=%v", out.Latency, out.Fallback, out.Link, err))
+	if err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func UrlTest(i *BoxInstance, link string, timeout int32) (latency int32, err error) {
+	res, err := UrlTestDetail(i, link, timeout)
+	if err != nil || res == nil {
+		return 0, err
+	}
+	return res.Latency, nil
 }
 
 // UrlTestFull uses the same per-instance measurement policy as UrlTest.

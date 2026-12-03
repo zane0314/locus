@@ -64,7 +64,13 @@ class SingBoxEngine(private val platform:NativePlatform) {
     }
     fun test(config:String,url:String,timeout:Int,prepared:(String)->Unit={},frontDelays:MutableMap<String,Int>?=null,singleAttempt:Boolean=false,active:()->Boolean={true}):Int {
         if(!active())throw kotlinx.coroutines.CancellationException("测速已取消")
-        fun runUrlTest(targetBox:BoxInstance):Int = if(singleAttempt) Libcore.urlTestSingle(targetBox,url,timeout) else Libcore.urlTest(targetBox,url,timeout)
+        fun runUrlTest(targetBox:BoxInstance):Int = if(singleAttempt) {
+            Libcore.urlTestSingle(targetBox,url,timeout)
+        } else {
+            val detail=Libcore.urlTestDetail(targetBox,url,timeout)
+            if(detail.fallback) android.util.Log.i("LinksUrlTest","fallback=true link=${detail.link} latency=${detail.latency}")
+            detail.latency
+        }
         val root=org.json.JSONObject(config)
         val plans=com.zane.zanebox.runtime.ChainProbePlan.read(config)
         val frontKeys=if(frontDelays!=null)com.zane.zanebox.runtime.chainProbeKeys(config)else emptyMap()

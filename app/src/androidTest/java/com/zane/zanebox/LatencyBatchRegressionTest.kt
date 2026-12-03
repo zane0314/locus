@@ -52,7 +52,7 @@ class LatencyBatchRegressionTest {
         }
         try {
             setFixtureDelay(20,180)
-            assertEquals("12",AppData().setting("testConcurrency"))
+            assertEquals("6",AppData().setting("testConcurrency"))
             assertEquals("4000",AppData().setting("testTimeout"))
             val mixed=(1L..24L).map { node(it,if(it%2L==0L)19082 else 19081) }
             store.replace(fixture(mixed,concurrency=4));client.connect()
