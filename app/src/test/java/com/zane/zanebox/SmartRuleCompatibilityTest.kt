@@ -41,4 +41,14 @@ class SmartRuleCompatibilityTest {
         val jsonRemote=empty.copy(settings=empty.settings+mapOf("smartUrl.ai" to "https://example.test/ai.json","smartRules.ai" to """{"version":1,"rules":[{"domain_suffix":["openai.com"]}]}"""))
         assertTrue(ConfigBuilder.warnings(jsonRemote).none { it.startsWith("ai：") })
     }
+    @Test fun disabledPoliciesAndMigratedMetaBuiltinEmitNoWarnings() {
+        val rawMeta=builtinSmartRuleText("meta",::read)
+        assertTrue(rawMeta.contains("IP-ASN,32934"))
+        val rawSaved=base.copy(settings=base.settings+mapOf("smart.meta.target" to "proxy","smartRules.meta" to rawMeta))
+        assertTrue(ConfigBuilder.warnings(rawSaved).any { it.startsWith("meta：") && it.contains("IP-ASN") })
+        val migrated=withBuiltinSmartRules(rawSaved,::read)
+        assertTrue(ConfigBuilder.warnings(migrated).none { it.startsWith("meta：") })
+        val disabled=base.copy(settings=base.settings+mapOf("smart.meta.target" to "off","smartRules.meta" to "IP-ASN,32934,no-resolve"))
+        assertTrue(ConfigBuilder.warnings(disabled).none { it.startsWith("meta：") })
+    }
 }

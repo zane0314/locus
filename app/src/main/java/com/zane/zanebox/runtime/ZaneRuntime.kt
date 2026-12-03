@@ -245,11 +245,11 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
                     val previous=appliedData
                     val base=if(current.get().connectionState==RuntimeState.CONNECTED)previous ?: before else before
                     val next=base.copy(settings=base.settings+("homeAutoSelect" to "true"))
-                    val config=runtimeConfig(next);engine.validate(config)
+                    val (effectiveNext,config)=prepareRuntimeConfig(next);engine.validate(config)
                     if(!before.bool("homeAutoSelect")) {
                         val running=current.get().connectionState==RuntimeState.CONNECTED
                         store.update { it.copy(settings=it.settings+("homeAutoSelect" to "true")) }
-                        try { if(running) { stopCore(terminal=false,syncSelection=false);startCore(next,config) };event("message","已启用自动选择") }
+                        try { if(running) { stopCore(terminal=false,syncSelection=false);startCore(next,config,effectiveNext) };event("message","已启用自动选择") }
                         catch(e:Exception) { store.update { it.copy(settings=it.settings+("homeAutoSelect" to before.setting("homeAutoSelect","false"))) };if(running)runCatching{startCore(previous)};throw e }
                     }
                 }
@@ -308,15 +308,20 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
     private fun hasClashController(config:String?):Boolean =
         !config.isNullOrBlank() && runCatching { JSONObject(config).optJSONObject("experimental")?.optJSONObject("clash_api")?.optString("external_controller").orEmpty().isNotBlank() }.getOrDefault(false)
 
-    private fun runtimeConfig(data:AppData):String {
-        val root=JSONObject(ConfigBuilder.build(com.zane.zanebox.config.withBuiltinSmartRules(data) { assets.open(it).bufferedReader().use { reader->reader.readText() } },Purpose.MAIN,runtimeSecret=ownerSecret(),installedPackages=packageManager.getInstalledApplications(0).map{it.packageName}.toSet()))
+    private fun normalizedSmartRules(data:AppData):AppData =
+        com.zane.zanebox.config.withBuiltinSmartRules(data) { assets.open(it).bufferedReader().use { reader->reader.readText() } }
+
+    private fun prepareRuntimeConfig(data:AppData):Pair<AppData,String> {
+        val effective=normalizedSmartRules(data)
+        val root=JSONObject(ConfigBuilder.build(effective,Purpose.MAIN,runtimeSecret=ownerSecret(),installedPackages=packageManager.getInstalledApplications(0).map{it.packageName}.toSet()))
         root.optJSONObject("experimental")?.optJSONObject("clash_api")?.apply {
             put("external_ui",File(filesDir,"core-assets/yacd").absolutePath)
             put("access_control_allow_origin",JSONArray().put("http://127.0.0.1:${data.setting("apiPort")}"))
             put("access_control_allow_private_network",false)
         }
-        return root.toString()
+        return effective to root.toString()
     }
+    private fun runtimeConfig(data:AppData):String = prepareRuntimeConfig(data).second
     private fun applyLiveSettings(data:AppData,running:Boolean=current.get().connectionState==RuntimeState.CONNECTED) {
         val signature=data.settings.filterKeys {it.startsWith("smartUrl.") || it in setOf("rulesUpdateInterval","rulesUpdateDelay")}.toString()
         if(running && signature!=ruleScheduleSignature) {ruleScheduleSignature=signature;startRuleUpdates()}
@@ -368,7 +373,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         if(automatic && !subscription && com.zane.zanebox.ui.hasManualSettingsPending(previous,incoming)) {
             event("message","存在需要手动应用的设置，请手动应用修改使配置生效");return false
         }
-        val next=try {runtimeConfig(incoming).also{engine.validate(it)}} catch(e:Exception) {
+        val (effectiveNext,next)=try {prepareRuntimeConfig(incoming).also{engine.validate(it.second)}} catch(e:Exception) {
             val detail=safeError(e)
             publish(current.get().copy(error=detail),incoming)
             event("message","配置校验失败，已保留原连接：$detail；请应用修改后重试");return false
@@ -381,7 +386,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         }
         try {
             stopCore(terminal=false,syncSelection=false)
-            startCore(incoming,next)
+            startCore(incoming,next,effectiveNext)
             event("message",if(automatic)"设置已自动应用" else "设置已应用")
         }
         catch(failure:Exception) {
@@ -400,14 +405,15 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         }
         return true
     }
-    private suspend fun startCore(overrideData:AppData?=null,preparedConfig:String?=null) {
+    private suspend fun startCore(overrideData:AppData?=null,preparedConfig:String?=null,preparedEffectiveData:AppData?=null) {
         val previous=current.get();publish(RuntimeSnapshot(state=RuntimeState.STARTING.code,generation=previous.generation+1));notification("正在连接")
         try {
             check(vpn==null || VpnService.prepare(this)==null) { "请先授权VPN" }
             // InitCore extracts geoip/geosite databases and then YACD asynchronously; YACD's index marks the end.
             // Local geo rule-sets and the panel both need these files, so this only waits on a first run.
             withTimeout(30000) { while(!File(filesDir,"core-assets/yacd/index.html").isFile)delay(50) }
-            val data=overrideData ?: store.snapshot();val config=preparedConfig ?: runtimeConfig(data)
+            val data=overrideData ?: store.snapshot()
+            val (effectiveData,config)=if(preparedConfig!=null && preparedEffectiveData!=null) preparedEffectiveData to preparedConfig else prepareRuntimeConfig(data)
             platform.metered=data.bool("meteredNetwork")
             val httpProxy=data.bool("appendHttpProxy")
             require(!httpProxy || !data.bool("disableMixedInbound")) { "追加 HTTP 代理需要开启本地 mixed 入口" }
@@ -433,7 +439,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
             armAutoTestAlarm()
             armSubscriptionAlarm()
             startRuleUpdates()
-            val warnings=ConfigBuilder.warnings(data)+restoreWarnings
+            val warnings=ConfigBuilder.warnings(effectiveData)+restoreWarnings
             if(warnings.isNotEmpty()) event("message",warnings.joinToString("\n")) else event("message","已连接")
         } catch(e:Exception) { failed(e);throw e }
     }

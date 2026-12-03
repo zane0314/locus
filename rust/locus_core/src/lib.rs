@@ -740,6 +740,32 @@ proxies:
         assert!(warns.iter().any(|w| w.contains("GEOIP")));
         assert!(warns.iter().any(|w| w.contains("YAML")));
 
+        // Disabled ("off") smart policies must not emit compatibility warnings or routes.
+        let mut meta_off = data.clone();
+        meta_off.settings.insert("smart.meta.target".into(), "off".into());
+        meta_off
+            .settings
+            .insert("smartRules.meta".into(), "IP-ASN,32934,no-resolve\nDOMAIN-SUFFIX,facebook.com".into());
+        assert!(warnings(&meta_off).iter().all(|w| !w.starts_with("meta：")));
+        let meta_off_val: Value =
+            serde_json::from_str(&build_config(&meta_off, Purpose::Main, 0, "sec", None).unwrap())
+                .unwrap();
+        assert!(!meta_off_val["route"]["rules"].as_array().unwrap().iter().any(|r| {
+            r.get("domain_suffix")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|v| v == "facebook.com"))
+        }));
+        meta_off.settings.insert("smart.meta.target".into(), "proxy".into());
+        assert!(warnings(&meta_off).iter().any(|w| w.starts_with("meta：") && w.contains("IP-ASN")));
+        let meta_on_val: Value =
+            serde_json::from_str(&build_config(&meta_off, Purpose::Main, 0, "sec", None).unwrap())
+                .unwrap();
+        assert!(meta_on_val["route"]["rules"].as_array().unwrap().iter().any(|r| {
+            r.get("domain_suffix")
+                .and_then(Value::as_array)
+                .is_some_and(|a| a.iter().any(|v| v == "facebook.com"))
+        }));
+
         // Item 4: google precedes ai in default policy order so Gemini stays on Google routing.
         let order = smart_policy_keys(&AppData::default());
         let google_pos = order.iter().position(|k| k == "google").unwrap();

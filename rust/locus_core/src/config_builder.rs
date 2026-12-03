@@ -282,6 +282,9 @@ pub fn warnings(data: &AppData) -> Vec<String> {
     }
     out.extend(target_warnings(data));
     for service in smart_policy_keys(data) {
+        if smart_target(data, &service) == "off" {
+            continue;
+        }
         let smart_url = data.setting(&format!("smartUrl.{service}"));
         if !rule_set_format(smart_url).is_empty() {
             continue;

@@ -67,11 +67,21 @@ private data class RuleCatalogEntry(val name:String,val url:String,val page:Stri
     val testing by vm.service.testingNodes.collectAsStateWithLifecycle()
     val runtime by vm.service.snapshot.collectAsStateWithLifecycle()
     val reload=LocalUiReload.current
+    val bundledAssetCache=remember{java.util.concurrent.ConcurrentHashMap<String,String>()}
     val warningsKey=remember(data.groups,data.merges,data.settings,data.nodes){
-        listOf(data.groups,data.merges,data.settings,data.nodes.map{listOf(it.id,it.groupId,it.name,it.outbound,it.metadata)})
+        val smartSettings=data.settings.filterKeys{
+            it.startsWith("smart.") || it.startsWith("smartRules.") || it.startsWith("smartUrl.") || it.startsWith("smartCustom.") || it=="smartPolicyOrder"
+        }
+        listOf(data.groups,data.merges,smartSettings,data.nodes.map{listOf(it.id,it.groupId,it.name,it.outbound,it.metadata)})
     }
     val configWarnings by produceState<List<String>>(emptyList(),warningsKey){
-        value=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default){com.zane.zanebox.config.ConfigBuilder.warnings(data)}
+        value=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO){
+            val assets=vm.getApplication<android.app.Application>().assets
+            val effective=com.zane.zanebox.config.withBuiltinSmartRules(data){path->
+                bundledAssetCache.getOrPut(path){assets.open(path).bufferedReader().use{it.readText()}}
+            }
+            com.zane.zanebox.config.ConfigBuilder.warnings(effective)
+        }
     }
     val summary=remember(data,testing){smartPanelSummary(data,testing)}
     val policyOrder=summary.policyOrder

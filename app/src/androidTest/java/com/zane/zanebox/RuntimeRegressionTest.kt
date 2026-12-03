@@ -7,6 +7,7 @@ import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.zane.zanebox.data.*
 import com.zane.zanebox.runtime.*
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.junit.Assert.*
 import org.junit.Test
@@ -135,6 +136,58 @@ class RuntimeRegressionTest {
         } finally {
             File(context.getExternalFilesDir(null),"runtime-regression-result.json").writeText(evidence.toString(2))
             client.stop();Thread.sleep(500);client.close();scenario?.close();store.close()
+        }
+    }
+
+    @Test fun metaBuiltinNormalizedAndCustomWarnedAtRuntime() {
+        val store=ZaneStore(context)
+        val rawMeta=com.zane.zanebox.config.builtinSmartRuleText("meta") { path ->
+            context.assets.open(path).bufferedReader().use { it.readText() }
+        }
+        assertTrue(rawMeta.contains("IP-ASN,32934"))
+        val baseSettings=mapOf(
+            "serviceMode" to "proxy",
+            "selectedNodeId" to "1",
+            "selectedGroupId" to "1",
+            "sniff" to "false",
+            "dnsRemote" to "local",
+        )
+        val baseData=AppData(
+            nodes=listOf(Node(1,1,"fixture A","{\"type\":\"socks\",\"server\":\"10.0.2.2\",\"server_port\":19081}")),
+            groups=listOf(Group(1,"fixture")),
+            settings=baseSettings+mapOf("smart.meta.target" to "proxy","smartRules.meta" to rawMeta),
+        )
+        store.replace(baseData)
+        val client=ServiceClient(context)
+        val received=java.util.concurrent.CopyOnWriteArrayList<String>()
+        val scope=kotlinx.coroutines.CoroutineScope(kotlinx.coroutines.Dispatchers.IO)
+        val job=scope.launch { client.events.collect { received.add(it) } }
+        client.connect()
+        try {
+            // 1. Raw bundled meta rules (with IP-ASN) must normalize cleanly at connect time without warning.
+            client.start()
+            waitFor("原始内置meta连接完成") { client.snapshot.value.state==2 && received.isNotEmpty() }
+            assertEquals("已连接",received.last())
+            assertTrue(received.none { it.contains("IP-ASN") || it.contains("meta：") })
+            client.stop();waitFor("停止1") { client.snapshot.value.state==0 }
+
+            // 2. Disabled ("off") custom meta rules with IP-ASN must not emit warning.
+            received.clear()
+            store.replace(baseData.copy(settings=baseSettings+mapOf("smart.meta.target" to "off","smartRules.meta" to "IP-ASN,32934,no-resolve\nDOMAIN-SUFFIX,facebook.com")))
+            client.start()
+            waitFor("关闭meta连接完成") { client.snapshot.value.state==2 && received.isNotEmpty() }
+            assertEquals("已连接",received.last())
+            assertTrue(received.none { it.contains("IP-ASN") || it.contains("meta：") })
+            client.stop();waitFor("停止2") { client.snapshot.value.state==0 }
+
+            // 3. Enabled custom meta rules with IP-ASN must still emit warning.
+            received.clear()
+            store.replace(baseData.copy(settings=baseSettings+mapOf("smart.meta.target" to "proxy","smartRules.meta" to "IP-ASN,32934,no-resolve\nDOMAIN-SUFFIX,facebook.com")))
+            client.start()
+            waitFor("自定义meta告警") { client.snapshot.value.state==2 && received.any { it.contains("meta：") && it.contains("IP-ASN") } }
+        } finally {
+            job.cancel()
+            client.stop();Thread.sleep(500);client.close();store.close()
         }
     }
 }
