@@ -610,4 +610,304 @@ proxies:
         assert_eq!(proxy["obfs-min-packet-size"], 560);
         assert_eq!(proxy["obfs-max-packet-size"], 1180);
     }
+
+    #[test]
+    fn smart_routing_skips_unsupported_warns_unavailable_strips_prefix_and_follows_google_play() {
+        use crate::config_builder::warnings;
+        use crate::models::{MergeGroup, RouteRule};
+        use crate::route_rules::smart_policy_keys;
+        let mut data = AppData {
+            groups: vec![
+                Group {
+                    id: 1,
+                    name: "Enabled".into(),
+                    subscription_url: "".into(),
+                    enabled: true,
+                    order: 0,
+                    updated_at: 0,
+                    options: "{}".into(),
+                    user_info: "".into(),
+                    front_proxy: 0,
+                    landing_proxy: 0,
+                },
+                Group {
+                    id: 2,
+                    name: "Disabled".into(),
+                    subscription_url: "".into(),
+                    enabled: false,
+                    order: 1,
+                    updated_at: 0,
+                    options: "{}".into(),
+                    user_info: "".into(),
+                    front_proxy: 0,
+                    landing_proxy: 0,
+                },
+            ],
+            nodes: vec![
+                Node {
+                    id: 1,
+                    group_id: 1,
+                    name: "A".into(),
+                    outbound: r#"{"type":"socks","server":"127.0.0.1","server_port":1080}"#.into(),
+                    share_link: "".into(),
+                    ping: 20,
+                    tx: 0,
+                    rx: 0,
+                    order: 0,
+                    status: 1,
+                    metadata: "{}".into(),
+                },
+                Node {
+                    id: 2,
+                    group_id: 1,
+                    name: "B".into(),
+                    outbound: r#"{"type":"socks","server":"127.0.0.1","server_port":1081}"#.into(),
+                    share_link: "".into(),
+                    ping: 30,
+                    tx: 0,
+                    rx: 0,
+                    order: 1,
+                    status: 1,
+                    metadata: "{}".into(),
+                },
+                Node {
+                    id: 3,
+                    group_id: 2,
+                    name: "DisabledNode".into(),
+                    outbound: r#"{"type":"socks","server":"127.0.0.1","server_port":1082}"#.into(),
+                    share_link: "".into(),
+                    ping: 40,
+                    tx: 0,
+                    rx: 0,
+                    order: 2,
+                    status: 1,
+                    metadata: "{}".into(),
+                },
+            ],
+            rules: vec![RouteRule {
+                id: 3,
+                name: "中国 Play 服务".into(),
+                domains: "googleapis.cn".into(),
+                packages: "".into(),
+                ip_cidrs: "".into(),
+                outbound: "proxy".into(),
+                enabled: true,
+                order: 0,
+                advanced: "{}".into(),
+                prioritize: true,
+            }],
+            ..AppData::default()
+        };
+        data.settings.insert("selectedNodeId".into(), "1".into());
+        data.settings.insert("smart.google.target".into(), "node:2".into());
+        data.settings.insert("smart.netflix.target".into(), "node:3".into());
+        data.settings.insert("smart.disney.target".into(), "group:2".into());
+        data.settings.insert("smart.spotify.target".into(), "auto".into());
+        data.settings.insert("smart.x.target".into(), "node:2".into());
+        data.settings.insert(
+            "smartRules.x".into(),
+            "DOMAIN-REGEX,.*bad.*\nDOMAIN-WILDCARD,*.wild.example\nGEOIP,CN\npayload:\n  - '+.yaml.example'\n+.x.com\n.twimg.com\nDOMAIN-SUFFIX,+.example.org".into(),
+        );
+
+        // Item 1 & 3: unsupported lines are skipped (build succeeds) and +. / . prefixes are stripped.
+        let cfg = build_config(&data, Purpose::Main, 0, "sec", None).unwrap();
+        let val: Value = serde_json::from_str(&cfg).unwrap();
+        let rules = val["route"]["rules"].as_array().unwrap();
+        let x_domain_rule = rules
+            .iter()
+            .find(|r| {
+                r["outbound"] == "node-2"
+                    && r.get("domain_suffix")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| a.iter().any(|v| v == "x.com"))
+            })
+            .expect("x.com rule must exist");
+        let suffixes: Vec<&str> = x_domain_rule["domain_suffix"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(suffixes, vec!["x.com", "twimg.com", "example.org"]);
+
+        // Item 1 & 2: warnings include both unavailable targets and unsupported rule types.
+        let warns = warnings(&data);
+        assert!(warns.iter().any(|w| w.contains("netflix") && w.contains("目标节点不可用")));
+        assert!(warns.iter().any(|w| w.contains("disney") && w.contains("目标节点不可用")));
+        assert!(warns.iter().any(|w| w.contains("spotify") && w.contains("目标节点不可用")));
+        assert!(warns.iter().any(|w| w.contains("DOMAIN-REGEX")));
+        assert!(warns.iter().any(|w| w.contains("DOMAIN-WILDCARD")));
+        assert!(warns.iter().any(|w| w.contains("GEOIP")));
+        assert!(warns.iter().any(|w| w.contains("YAML")));
+
+        // Item 4: google precedes ai in default policy order so Gemini stays on Google routing.
+        let order = smart_policy_keys(&AppData::default());
+        let google_pos = order.iter().position(|k| k == "google").unwrap();
+        let ai_pos = order.iter().position(|k| k == "ai").unwrap();
+        assert!(google_pos < ai_pos);
+
+        // Item 6: 「中国 Play 服务」 follows google smart target (node:2) when google is active.
+        let play_cn = rules
+            .iter()
+            .find(|r| {
+                r.get("domain_suffix")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().any(|v| v == "googleapis.cn"))
+            })
+            .expect("googleapis.cn rule must exist");
+        assert_eq!(play_cn["outbound"], "node-2");
+
+        // Item 6 fallback: when google smart target is off, 「中国 Play 服务」 uses proxy.
+        let mut off_data = data.clone();
+        off_data.settings.insert("smart.google.target".into(), "off".into());
+        let off_cfg = build_config(&off_data, Purpose::Main, 0, "sec", None).unwrap();
+        let off_val: Value = serde_json::from_str(&off_cfg).unwrap();
+        let off_play = off_val["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r.get("domain_suffix")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().any(|v| v == "googleapis.cn"))
+            })
+            .unwrap();
+        assert_eq!(off_play["outbound"], "proxy");
+
+        // Review fixes: invalid CIDR skipped with warning, broken chain target skipped & Play CN falls back in route+DNS,
+        // and native .json rule-set does not trigger text-rule compatibility warnings.
+        let mut rev_data = data.clone();
+        rev_data.nodes.push(Node {
+            id: 4,
+            group_id: 1,
+            name: "BrokenChain".into(),
+            outbound: r#"{"type":"chain","node_ids":[999]}"#.into(),
+            share_link: "".into(),
+            ping: 0,
+            tx: 0,
+            rx: 0,
+            order: 3,
+            status: 1,
+            metadata: "{}".into(),
+        });
+        rev_data.merges.push(MergeGroup {
+            id: 10,
+            name: "MixedMerge".into(),
+            node_ids: vec![2, 4],
+            group_ids: vec![],
+            mode: "selector".into(),
+            selected_id: 4,
+        });
+        rev_data.merges.push(MergeGroup {
+            id: 11,
+            name: "AllBrokenMerge".into(),
+            node_ids: vec![4],
+            group_ids: vec![],
+            mode: "selector".into(),
+            selected_id: 4,
+        });
+        rev_data.rules.push(RouteRule {
+            id: 99,
+            name: "RuleToBrokenMerge".into(),
+            domains: "geosite:nonexistent-broken-merge".into(),
+            packages: "".into(),
+            ip_cidrs: "".into(),
+            outbound: "merge:11".into(),
+            enabled: true,
+            order: 5,
+            advanced: "{}".into(),
+            prioritize: false,
+        });
+        rev_data.rules.push(RouteRule {
+            id: 100,
+            name: "中国 Play 服务".into(),
+            domains: "googleapis.cn".into(),
+            packages: "".into(),
+            ip_cidrs: "".into(),
+            outbound: "proxy".into(),
+            enabled: true,
+            order: 6,
+            advanced: r#"{"port":[443]}"#.into(),
+            prioritize: true,
+        });
+        rev_data.settings.insert("smart.google.target".into(), "node:4".into());
+        rev_data.settings.insert("smart.youtube.target".into(), "merge:10".into());
+        rev_data.settings.insert(
+            "smartRules.x".into(),
+            "IP-CIDR,192.0.2.0/33\nIP-CIDR,192.0.2.0/024\nIP-CIDR,192.0.2.0/+24\nIP-CIDR,192.0.2.0/24".into(),
+        );
+        rev_data
+            .settings
+            .insert("smartUrl.ai".into(), "https://example.test/ai.json".into());
+        rev_data
+            .settings
+            .insert("smartRules.ai".into(), r#"{"version":1,"rules":[{"domain_suffix":["openai.com"]}]}"#.into());
+        rev_data.settings.insert("fakeDns".into(), "false".into());
+        let rev_cfg = build_config(&rev_data, Purpose::Main, 0, "sec", None).unwrap();
+        let rev_val: Value = serde_json::from_str(&rev_cfg).unwrap();
+        let merge_out = rev_val["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|o| o["tag"] == "merge-10")
+            .expect("merge-10 must exist with healthy member");
+        assert_eq!(merge_out["outbounds"], serde_json::json!(["node-2"]));
+        assert!(merge_out.get("default").is_none());
+        let rev_rules = rev_val["route"]["rules"].as_array().unwrap();
+        let x_ip_rule = rev_rules
+            .iter()
+            .find(|r| r["outbound"] == "node-2" && r.get("ip_cidr").is_some())
+            .expect("valid CIDR must remain");
+        assert_eq!(x_ip_rule["ip_cidr"], serde_json::json!(["192.0.2.0/24"]));
+        let play_route = rev_rules
+            .iter()
+            .find(|r| {
+                r.get("domain_suffix")
+                    .and_then(Value::as_array)
+                    .is_some_and(|a| a.iter().any(|v| v == "googleapis.cn"))
+            })
+            .unwrap();
+        assert_eq!(play_route["outbound"], "proxy");
+        let play_dns = rev_val["dns"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r["action"] == "route"
+                    && r.get("domain_suffix")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| a.iter().any(|v| v == "googleapis.cn"))
+            })
+            .unwrap();
+        assert_eq!(play_dns["server"], "dns-route-proxy");
+        let rev_warns = warnings(&rev_data);
+        assert!(rev_warns.iter().any(|w| w.contains("google") && w.contains("目标节点不可用")));
+        assert!(rev_warns.iter().any(|w| w.contains("x：") && w.contains("IP-CIDR")));
+        assert!(!rev_warns.iter().any(|w| w.starts_with("ai：")));
+        assert!(!rev_val["route"]["rule_set"]
+            .as_array()
+            .unwrap_or(&vec![])
+            .iter()
+            .any(|rs| rs["tag"] == "geosite:nonexistent-broken-merge"));
+
+        // Customized 「中国 Play 服务」 with advanced matcher keeps explicit proxy outbound even when google is direct.
+        let mut custom_play_data = rev_data.clone();
+        custom_play_data
+            .settings
+            .insert("smart.google.target".into(), "direct".into());
+        let custom_play_cfg = build_config(&custom_play_data, Purpose::Main, 0, "sec", None).unwrap();
+        let custom_play_val: Value = serde_json::from_str(&custom_play_cfg).unwrap();
+        let custom_play_rule = custom_play_val["route"]["rules"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|r| {
+                r.get("port") == Some(&serde_json::json!([443]))
+                    && r.get("domain_suffix")
+                        .and_then(Value::as_array)
+                        .is_some_and(|a| a.iter().any(|v| v == "googleapis.cn"))
+            })
+            .expect("custom Play CN rule with port 443 must exist");
+        assert_eq!(custom_play_rule["outbound"], "proxy");
+    }
 }

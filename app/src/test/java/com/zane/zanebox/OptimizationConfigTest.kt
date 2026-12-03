@@ -64,11 +64,26 @@ class OptimizationConfigTest {
         assertEquals(listOf("com.android.vending","com.android.providers.downloads"),pkgs)
         assertEquals("BackupandSync",procRule.getJSONArray("process_name").getString(0))
     }
-    @Test fun bundledGoogleListIncludesPlayDownloadDomainsAndDownloader() {
+    @Test fun bundledGoogleListIncludesPlayDomainsWithoutSystemDownloader() {
         val googleList=java.io.File("src/main/assets/anybox-rules/Google.list").readText().lines().map { it.trim() }.toSet()
         assertTrue("DOMAIN-SUFFIX,gvt1.com" in googleList)
         assertTrue("DOMAIN-SUFFIX,gvt2.com" in googleList)
-        assertTrue("PROCESS-NAME,com.android.providers.downloads" in googleList)
+        assertTrue("PROCESS-NAME,com.android.vending" in googleList)
+        assertFalse("PROCESS-NAME,com.android.providers.downloads" in googleList)
+        assertFalse("PROCESS-NAME,com.android.providers.downloads.ui" in googleList)
+    }
+    @Test fun bundledSpeedAndAiListsAvoidOverlapAndKeepGeminiOnGoogle() {
+        val speedList=java.io.File("src/main/assets/anybox-rules/Speed.list").readText().lines().map { it.trim() }.toSet()
+        assertFalse("DOMAIN,challenges.cloudflare.com" in speedList)
+        assertFalse("DOMAIN-SUFFIX,workers.dev" in speedList)
+        assertFalse("DOMAIN-SUFFIX,l.google.com" in speedList)
+        assertFalse("DOMAIN-SUFFIX,fast.com" in speedList)
+        val aiList=java.io.File("src/main/assets/anybox-rules/OpenAI.list").readText().lines().map { it.trim() }.toSet()
+        assertFalse("DOMAIN,static.cloudflareinsights.com" in aiList)
+        assertTrue("DOMAIN-SUFFIX,claude.ai" in aiList)
+        assertTrue("DOMAIN-SUFFIX,anthropic.com" in aiList)
+        assertFalse("DOMAIN,gemini.google.com" in aiList)
+        assertFalse("DOMAIN,aistudio.google.com" in aiList)
     }
 
 }

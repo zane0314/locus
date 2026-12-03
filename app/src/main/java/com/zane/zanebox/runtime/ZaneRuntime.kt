@@ -286,7 +286,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         try { repeat(n) { runCatching { callbacks.getBroadcastItem(it).onEvent(kind,payload) } } } finally { callbacks.finishBroadcast() }
     }
     private fun publish(snapshot:RuntimeSnapshot,data:AppData=store.snapshot()) {
-        val value=snapshot.copy(pendingManual=snapshot.connectionState==RuntimeState.CONNECTED && appliedData?.let { com.zane.zanebox.ui.hasManualSettingsPending(it,data) }==true)
+        val value=snapshot.copy(pendingManual=snapshot.connectionState==RuntimeState.CONNECTED && appliedData?.let { com.zane.zanebox.ui.hasManualSettingsPending(it,data) || it.settings["smartPolicyOrder"]!=data.settings["smartPolicyOrder"] }==true)
         current.set(value)
         // Rate samples republish every second; the tile and persisted flags only need connection transitions.
         val flags="${value.connectionState==RuntimeState.CONNECTED}|${vpn==null}"
@@ -335,7 +335,10 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
                 try {
                     access.withLock {subscriptionApplying=true;syncIdle()}
                     applyThenMeasure(7*60000L,
-                        apply={access.withLock {check(reloadCore(automatic=true,subscription=true)) {"订阅已保存，但内核应用失败，原连接已保留"}}},
+                        apply={access.withLock {check(reloadCore(automatic=true,subscription=true)) {
+                            if(current.get().connectionState==RuntimeState.CONNECTED)"订阅已保存，但内核应用失败，原连接已保留"
+                            else "订阅已保存，但内核应用失败：${current.get().error.ifBlank { "原连接恢复失败" }}"
+                        }}},
                         onApplied={completed();applied=true},
                         measure={
                             val data=store.snapshot()
@@ -361,23 +364,38 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         if(current.get().connectionState!=RuntimeState.CONNECTED){event("message","设置已保存，下次连接时应用");return true}
         val previous=appliedData ?: error("运行配置不可用")
         val saved=store.snapshot()
-        val incoming=if(subscription)saved.copy(settings=saved.settings+com.zane.zanebox.ui.manualApplyDefaults.mapValues { (key,default)->previous.setting(key,default) }) else saved
+        val incoming=if(subscription)com.zane.zanebox.ui.preserveManualSettings(previous,saved) else saved
         if(automatic && !subscription && com.zane.zanebox.ui.hasManualSettingsPending(previous,incoming)) {
             event("message","存在需要手动应用的设置，请手动应用修改使配置生效");return false
         }
         val next=try {runtimeConfig(incoming).also{engine.validate(it)}} catch(e:Exception) {
-            event("message","配置校验失败，已保留原连接：${safeError(e)}；请应用修改后重试");return false
+            val detail=safeError(e)
+            publish(current.get().copy(error=detail),incoming)
+            event("message","配置校验失败，已保留原连接：$detail；请应用修改后重试");return false
         }
         if(automatic && next==appliedConfig) {
             applyLiveSettings(incoming);appliedData=incoming
+            if(current.get().error.isNotBlank())publish(current.get().copy(error=""),incoming)
             armAutoTestAlarm()
             event("message","设置已应用，无需重启");return true
         }
-        stopCore(terminal=false,syncSelection=false)
-        try {startCore(incoming,next);event("message",if(automatic)"设置已自动应用" else "设置已应用")}
+        try {
+            stopCore(terminal=false,syncSelection=false)
+            startCore(incoming,next)
+            event("message",if(automatic)"设置已自动应用" else "设置已应用")
+        }
         catch(failure:Exception) {
-            try {startCore(previous);event("message","重载失败，已恢复原连接；保存设置仍待应用修改：${safeError(failure)}")}
-            catch(recovery:Exception) {event("message","重载失败，恢复原连接也失败：${safeError(recovery)}")}
+            val detail=safeError(failure)
+            try {
+                startCore(previous)
+                publish(current.get().copy(error="重载失败，已恢复原连接：$detail"),incoming)
+                event("message","重载失败，已恢复原连接；保存设置仍待应用修改：$detail")
+            } catch(recovery:Exception) {
+                val rec=safeError(recovery)
+                val combined="重载失败（$detail），恢复原连接也失败（$rec）"
+                publish(current.get().copy(error=combined),incoming)
+                event("message",combined)
+            }
             return false
         }
         return true
@@ -415,7 +433,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
             armAutoTestAlarm()
             armSubscriptionAlarm()
             startRuleUpdates()
-            val warnings=ConfigBuilder.targetWarnings(data)+restoreWarnings
+            val warnings=ConfigBuilder.warnings(data)+restoreWarnings
             if(warnings.isNotEmpty()) event("message",warnings.joinToString("\n")) else event("message","已连接")
         } catch(e:Exception) { failed(e);throw e }
     }

@@ -51,30 +51,30 @@ class LinkRoutingTest {
     }
 
     @Test fun dnsOrderingFollowsSpeedThenOtherPolicies() {
-        val enabled=data.copy(settings=mapOf("fakeDns" to "false","smart.speed.target" to "node:2","smart.netflix.target" to "direct"))
+        val enabled=data.copy(settings=mapOf("fakeDns" to "false","smart.speed.target" to "node:2","smart.netflix.target" to "direct","smartRules.netflix" to "DOMAIN-SUFFIX,speedtest.net"))
         val root=JSONObject(ConfigBuilder.build(withBuiltinSmartRules(enabled){File("src/main/assets/$it").readText()}))
         val array=root.getJSONObject("dns").getJSONArray("rules");val rules=(0 until array.length()).map{array.getJSONObject(it)}
-        val matched=rules.filter{suffix(it,"fast.com") && it.optString("action")=="route"}
+        val matched=rules.filter{suffix(it,"speedtest.net") && it.optString("action")=="route"}
         assertEquals(listOf("dns-route-node-2","dns-direct"),matched.map{it.getString("server")})
         val servers=root.getJSONObject("dns").getJSONArray("servers")
         assertEquals("node-2",(0 until servers.length()).map{servers.getJSONObject(it)}.single{it.getString("tag")=="dns-route-node-2"}.getString("detour"))
     }
 
     @Test fun persistedPolicyOrderControlsBothRouteAndDns() {
-        val enabled=data.copy(settings=mapOf("fakeDns" to "false","smart.speed.target" to "node:2","smart.netflix.target" to "direct","smartPolicyOrder" to "netflix\nspeed\nnetflix\nmissing"))
+        val enabled=data.copy(settings=mapOf("fakeDns" to "false","smart.speed.target" to "node:2","smart.netflix.target" to "direct","smartRules.netflix" to "DOMAIN-SUFFIX,speedtest.net","smartPolicyOrder" to "netflix\nspeed\nnetflix\nmissing"))
         assertEquals(listOf("netflix","speed"),smartPolicyKeys(enabled).take(2))
         val root=JSONObject(ConfigBuilder.build(withBuiltinSmartRules(enabled){File("src/main/assets/$it").readText()}))
-        fun matches(array:org.json.JSONArray)= (0 until array.length()).map{array.getJSONObject(it)}.filter{suffix(it,"fast.com") && it.optString("action")=="route"}
+        fun matches(array:org.json.JSONArray)= (0 until array.length()).map{array.getJSONObject(it)}.filter{suffix(it,"speedtest.net") && it.optString("action")=="route"}
         assertEquals(listOf("direct","node-2"),matches(root.getJSONObject("route").getJSONArray("rules")).map{it.getString("outbound")})
         assertEquals(listOf("dns-direct","dns-route-node-2"),matches(root.getJSONObject("dns").getJSONArray("rules")).map{it.getString("server")})
     }
 
     @Test fun frontAndRearRouteRulesSurroundTheOrderedPolicies() {
-        val enabled=data.copy(rules=listOf(RouteRule(1,"前置",domains="fast.com",outbound="direct",prioritize=true),RouteRule(2,"后置",domains="fast.com",outbound="node:1")),settings=mapOf("fakeDns" to "false","smart.speed.target" to "node:2"))
+        val enabled=data.copy(rules=listOf(RouteRule(1,"前置",domains="speedtest.net",outbound="direct",prioritize=true),RouteRule(2,"后置",domains="speedtest.net",outbound="node:1")),settings=mapOf("fakeDns" to "false","smart.speed.target" to "node:2"))
         val root=JSONObject(ConfigBuilder.build(withBuiltinSmartRules(enabled){File("src/main/assets/$it").readText()}))
-        fun matching(array:org.json.JSONArray)=(0 until array.length()).map{array.getJSONObject(it)}.filter{suffix(it,"fast.com") && it.optString("action")=="route"}
-        assertEquals(listOf("direct","node-2","proxy","node-1"),matching(root.getJSONObject("route").getJSONArray("rules")).map{it.getString("outbound")})
-        assertEquals(listOf("dns-direct","dns-route-node-2","dns-route-proxy","dns-route-node-1"),matching(root.getJSONObject("dns").getJSONArray("rules")).map{it.getString("server")})
+        fun matching(array:org.json.JSONArray)=(0 until array.length()).map{array.getJSONObject(it)}.filter{suffix(it,"speedtest.net") && it.optString("action")=="route"}
+        assertEquals(listOf("direct","node-2","node-1"),matching(root.getJSONObject("route").getJSONArray("rules")).map{it.getString("outbound")})
+        assertEquals(listOf("dns-direct","dns-route-node-2","dns-route-node-1"),matching(root.getJSONObject("dns").getJSONArray("rules")).map{it.getString("server")})
     }
 
     @Test fun factoryRulesAreClassifiedDisabledAndDoNotOverwriteExistingRules() {
@@ -100,7 +100,7 @@ class LinkRoutingTest {
             val root=JSONObject(ConfigBuilder.build(withBuiltinSmartRules(enabled){File("src/main/assets/$it").readText()}))
             assertTrue(root.getJSONObject("dns").getBoolean("reverse_mapping"))
             val rules=root.getJSONObject("dns").getJSONArray("rules")
-            val matches=(0 until rules.length()).map{rules.getJSONObject(it)}.filter{suffix(it,"fast.com")}
+            val matches=(0 until rules.length()).map{rules.getJSONObject(it)}.filter{suffix(it,"speedtest.net")}
             assertEquals("predefined",matches.first().getString("action"));assertEquals(family,matches.first().getJSONArray("query_type").getString(0))
             assertEquals("dns-route-node-2",matches[1].getString("server"))
         }

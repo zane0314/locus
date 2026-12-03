@@ -30,12 +30,15 @@ class SmartRuleCompatibilityTest {
         assertEquals(custom.settings,withBuiltinSmartRules(custom,::read).settings)
         assertTrue(ConfigBuilder.warnings(custom).any{it.contains("USER-AGENT")})
         assertTrue(ConfigBuilder.targetWarnings(custom).isEmpty())
-        assertTrue(ConfigBuilder.targetWarnings(custom.copy(settings=custom.settings+("smart.youtube.target" to "auto"))).any{it.contains("没有可用节点")})
+        assertTrue(ConfigBuilder.targetWarnings(custom.copy(settings=custom.settings+("smart.youtube.target" to "auto"))).any{it.contains("目标节点不可用")})
+        assertTrue(ConfigBuilder.targetWarnings(custom.copy(settings=custom.settings+("smart.youtube.target" to "node:999"))).any{it.contains("目标节点不可用")})
     }
     @Test fun explicitEmptyAndRemoteRulesArePreserved() {
         val empty=base.copy(settings=base.settings+builtinSmartRuleFiles.keys.associate{"smartRules.$it" to ""}+mapOf("smart.youtube.target" to "proxy"))
         assertEquals("",withBuiltinSmartRules(empty,::read).setting("smartRules.youtube"))
         val remote=empty.copy(settings=empty.settings+mapOf("smartUrl.youtube" to "https://example.test/youtube.list","smartRules.youtube" to read("anybox-rules/YouTube.list")))
         assertEquals(remote.settings,withBuiltinSmartRules(remote,::read).settings)
+        val jsonRemote=empty.copy(settings=empty.settings+mapOf("smartUrl.ai" to "https://example.test/ai.json","smartRules.ai" to """{"version":1,"rules":[{"domain_suffix":["openai.com"]}]}"""))
+        assertTrue(ConfigBuilder.warnings(jsonRemote).none { it.startsWith("ai：") })
     }
 }

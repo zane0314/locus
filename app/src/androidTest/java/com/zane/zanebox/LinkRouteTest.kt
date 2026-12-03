@@ -28,7 +28,7 @@ class LinkRouteTest {
             apply(base.copy(settings=base.settings+mapOf("smart.youtube.target" to "region:jp","smartRules.youtube" to "IP-CIDR,203.0.113.9/32")));probe("EXIT_A")
             apply(base.copy(settings=base.settings+mapOf("smart.youtube.target" to "node:2","smartCustom.youtube.packages" to "com.zane.probe","smartRules.youtube" to "")));probe("EXIT_B")
             apply(base.copy(settings=base.settings+mapOf("smart.youtube.target" to "direct","smartCustom.youtube.packages" to "com.zane.probe","smartRules.youtube" to "")));probe("DIRECT","http://10.0.2.2:19080/probe")
-            val dnsPolicy=base.copy(settings=base.settings+mapOf("dnsDirect" to "tcp://10.0.2.2:19087","dnsRemote" to "tcp://10.0.2.2:19087","smart.speed.target" to "node:2","smart.netflix.target" to "direct"))
+            val dnsPolicy=base.copy(settings=base.settings+mapOf("dnsDirect" to "tcp://10.0.2.2:19087","dnsRemote" to "tcp://10.0.2.2:19087","smart.speed.target" to "node:2","smartRules.speed" to "DOMAIN-SUFFIX,fast.com","smart.netflix.target" to "direct"))
             apply(dnsPolicy);probe("EXIT_B","http://one.fast.com:19080/probe","10.0.2.3")
             apply(dnsPolicy.copy(rules=listOf(RouteRule(21,"前置例外",domains="two.fast.com",outbound="direct",prioritize=true))))
             probe("DIRECT","http://two.fast.com:19080/probe","10.0.2.2")

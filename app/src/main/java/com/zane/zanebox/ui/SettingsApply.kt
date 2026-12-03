@@ -24,4 +24,15 @@ internal fun settingsApply(key:String):SettingsApply=when {
     key in autoSettings -> SettingsApply.AUTO
     else -> SettingsApply.MANUAL
 }
-internal fun hasManualSettingsPending(applied:AppData,pending:AppData)=manualApplyDefaults.any { (key,default)->applied.setting(key,default)!=pending.setting(key,default) }
+private fun isSmartSettingKey(key:String)=key.startsWith("smart.") || key.startsWith("smartRules.") || key.startsWith("smartCustom.") || key.startsWith("smartUrl.")
+
+internal fun hasManualSettingsPending(applied:AppData,pending:AppData)=
+    manualApplyDefaults.any { (key,default)->applied.setting(key,default)!=pending.setting(key,default) } ||
+    (applied.settings.keys+pending.settings.keys).any { key -> isSmartSettingKey(key) && applied.settings[key]!=pending.settings[key] }
+
+internal fun preserveManualSettings(previous:AppData,saved:AppData):AppData {
+    val base=saved.settings.filterKeys { !isSmartSettingKey(it) && it!="smartPolicyOrder" }
+    val prevSmart=previous.settings.filterKeys { isSmartSettingKey(it) || it=="smartPolicyOrder" }
+    val prevManual=manualApplyDefaults.mapValues { (key,default)->previous.setting(key,default) }
+    return saved.copy(settings=base+prevSmart+prevManual)
+}

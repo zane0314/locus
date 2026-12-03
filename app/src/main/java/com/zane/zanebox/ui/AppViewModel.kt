@@ -347,7 +347,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun updateSmart(key:String) = task { val d=store.snapshot(); val content=SubscriptionClient.fetchSmartRules(d.setting("smartUrl.$key"),d.settings);store.update { com.zane.zanebox.config.applySmartRuleUpdate(it,key,d,content) };message.value="分流列表已更新，请点击应用修改" }
     fun reorderSmartPolicies(keys:List<String>)=edit { it.reorderSmartPolicies(keys) }
-    fun selectSmartTarget(key:String,value:String)=edit { d ->
+    fun selectSmartTarget(key:String,value:String)=edit(autoApply=false) { d ->
         com.zane.zanebox.config.withBuiltinSmartRules(d.copy(settings=d.settings+("smart.$key.target" to value))) { path ->
             getApplication<Application>().assets.open(path).bufferedReader().use { it.readText() }
         }

@@ -61,9 +61,29 @@ internal fun smartTarget(data: AppData, key: String): String =
 internal val unsupportedSmartRuleTypes = setOf("USER-AGENT", "IP-ASN", "OR")
 internal fun builtinSmartRuleText(key: String, read: (String) -> String): String = builtinSmartRuleFiles[key].orEmpty().joinToString("\n") { read("anybox-rules/$it.list") }
 internal fun supportedBuiltinSmartRules(raw: String): String = raw.lines().filter { it.substringBefore(',').trim().uppercase() !in unsupportedSmartRuleTypes }.joinToString("\n")
-internal fun isBuiltinSmartRuleText(value: String, bundled: String): Boolean {
+private val legacyBuiltinSmartRuleHashes = mapOf(
+    "google" to setOf(
+        "11142b76e2b6ece8cb2bade513a9bb1f27773709f171aae3b1dca3ec710553a7", // 1.0.7 Google.list raw
+        "b129b6520ed412a562bed1cb9ecba1095dfbeee9faa40007b7641d6c86f01de4", // 1.0.7 Google.list filtered
+        "af7f410ddf654a4954771037eac5a2505a0d51a5ccda29d73fe6cf925a229339", // 1.0.8 Google.list raw
+        "e8ba6d51ffafb0676ea50a3783c7540af5572c9583c506330a615f2ffd5dfa37", // 1.0.8 Google.list filtered
+    ),
+    "speed" to setOf(
+        "e4fd9a09eab1fa195667544d17b6907fcee604d0f16dc88a9d7b255cfbda5464", // 1.0.8 Speed.list
+    ),
+    "ai" to setOf(
+        "93bbd7b0057adfad79f4a4807e240bfb78c346f8e09ffe08413ff59ec824327f", // 1.0.8 OpenAI.list raw
+        "607838dc21a157555dff78600cbb58f71b909235ac3eb43b2d648553369b4a8d", // 1.0.8 OpenAI.list filtered
+    ),
+)
+private fun sha256Hex(text: String): String =
+    java.security.MessageDigest.getInstance("SHA-256").digest(text.toByteArray()).joinToString("") { "%02x".format(it) }
+
+internal fun isBuiltinSmartRuleText(value: String, bundled: String, serviceKey: String = ""): Boolean {
     fun normalized(text: String) = text.replace("\r\n", "\n").trim()
-    return normalized(value) == normalized(bundled) || normalized(value) == normalized(supportedBuiltinSmartRules(bundled))
+    val norm = normalized(value)
+    if (norm == normalized(bundled) || norm == normalized(supportedBuiltinSmartRules(bundled))) return true
+    return serviceKey.isNotEmpty() && sha256Hex(norm) in legacyBuiltinSmartRuleHashes[serviceKey].orEmpty()
 }
 
 /** Missing defaults use bundled rules; an explicitly saved empty rule list stays empty. */
@@ -73,7 +93,7 @@ internal fun withBuiltinSmartRules(data: AppData, read: (String) -> String): App
             val stored = data.settings["smartRules.$key"]
             if (stored != null && stored.isBlank()) return@mapNotNull null
             val bundled = builtinSmartRuleText(key, read)
-            if (stored != null && !isBuiltinSmartRuleText(stored, bundled)) null
+            if (stored != null && !isBuiltinSmartRuleText(stored, bundled, key)) null
             else supportedBuiltinSmartRules(bundled).let { compatible -> if (stored == compatible) null else "smartRules.$key" to compatible }
         }.toMap()
     return if (defaults.isEmpty()) data else data.copy(settings = data.settings + defaults)

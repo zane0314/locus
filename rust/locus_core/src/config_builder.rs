@@ -7,8 +7,9 @@ use crate::models::{AppData, Group, Node};
 use crate::multicore_planner::{normalize_core_kind, CORE_SING_BOX, EXPERIMENTAL_CORE_KEY};
 use crate::route_math::subtract_routes as subtract_cidrs;
 use crate::route_rules::{
-    effective_smart_packages, is_valid_package_name, rule_compatibility_warning_types,
-    rule_set_format, smart_policy_keys, smart_target, UNSUPPORTED_SMART_RULE_TYPES,
+    effective_smart_packages, is_valid_package_name, parse_smart_rule_line,
+    rule_compatibility_warning_types, rule_set_format, smart_policy_keys, smart_target,
+    SmartRuleLine,
 };
 use crate::runtime_logic::smart_target_node_ids;
 use crate::subscription_ops::apply_subscription_dns_options;
@@ -203,23 +204,70 @@ pub fn normalize_advanced(rule: &mut Map<String, Value>) -> Result<(), String> {
 }
 
 pub fn target_warnings(data: &AppData) -> Vec<String> {
+    let enabled_groups: HashSet<i64> = data
+        .groups
+        .iter()
+        .filter(|g| g.enabled)
+        .map(|g| g.id)
+        .collect();
     let sub_groups: HashSet<i64> = data
         .groups
         .iter()
         .filter(|g| g.enabled && !g.subscription_url.trim().is_empty())
         .map(|g| g.id)
         .collect();
-    let empty = !data.nodes.iter().any(|n| {
-        sub_groups.contains(&n.group_id)
-            && serde_json::from_str::<Value>(&n.outbound)
-                .ok()
-                .and_then(|v| v.get("type").and_then(Value::as_str).map(|s| s != "custom"))
-                .unwrap_or(true)
-    });
+    let eligible_nodes: Vec<&Node> = data
+        .nodes
+        .iter()
+        .filter(|n| {
+            enabled_groups.contains(&n.group_id)
+                && chain_unavailable_reason(data, n).is_none()
+                && serde_json::from_str::<Value>(&n.outbound)
+                    .ok()
+                    .and_then(|v| v.get("type").and_then(Value::as_str).map(|s| s != "custom"))
+                    .unwrap_or(true)
+        })
+        .collect();
+    let auto_empty = !eligible_nodes
+        .iter()
+        .any(|n| sub_groups.contains(&n.group_id));
     let mut out = Vec::new();
     for service in smart_policy_keys(data) {
-        if smart_target(data, &service) == "auto" && empty {
-            out.push(format!("{service}: 分流目标没有可用节点，当前使用代理"));
+        let choice = smart_target(data, &service);
+        if matches!(choice.as_str(), "off" | "proxy" | "direct" | "block") {
+            continue;
+        }
+        let unavailable = if choice == "auto" {
+            auto_empty
+        } else if let Some(rest) = choice.strip_prefix("group:") {
+            match rest.parse::<i64>() {
+                Ok(gid) if gid > 0 => !eligible_nodes.iter().any(|n| n.group_id == gid),
+                _ => true,
+            }
+        } else if let Some(rest) = choice.strip_prefix("node:") {
+            match rest.parse::<i64>() {
+                Ok(nid) if nid > 0 => !eligible_nodes.iter().any(|n| n.id == nid),
+                _ => true,
+            }
+        } else if let Some(rest) = choice.strip_prefix("merge:") {
+            match rest.parse::<i64>() {
+                Ok(mid) if mid > 0 => data
+                    .merges
+                    .iter()
+                    .find(|mg| mg.id == mid)
+                    .map(|mg| {
+                        !eligible_nodes
+                            .iter()
+                            .any(|n| mg.node_ids.contains(&n.id) || mg.group_ids.contains(&n.group_id))
+                    })
+                    .unwrap_or(true),
+                _ => true,
+            }
+        } else {
+            true
+        };
+        if unavailable {
+            out.push(format!("{service}：目标节点不可用（没有可用节点），规则已跳过"));
         }
     }
     out
@@ -234,6 +282,10 @@ pub fn warnings(data: &AppData) -> Vec<String> {
     }
     out.extend(target_warnings(data));
     for service in smart_policy_keys(data) {
+        let smart_url = data.setting(&format!("smartUrl.{service}"));
+        if !rule_set_format(smart_url).is_empty() {
+            continue;
+        }
         let rules = data.setting(&format!("smartRules.{service}"));
         for t in rule_compatibility_warning_types(rules) {
             out.push(format!(
@@ -1104,6 +1156,7 @@ pub fn build_config(
             let mut members_set = IndexSet::new();
             for &n in &eligible {
                 if (mg.node_ids.contains(&n.id) || mg.group_ids.contains(&n.group_id))
+                    && chain_unavailable_reason(data, n).is_none()
                     && beans[&n.id].get("type").and_then(Value::as_str) != Some("custom")
                 {
                     members_set.insert(format!("node-{}", n.id));
@@ -1312,12 +1365,129 @@ pub fn build_config(
         }
         Ok(resolved)
     };
+    let resolve_smart_dest = |service: &str,
+                              choice: &str,
+                              data: &AppData,
+                              candidate_nodes: &[&Node],
+                              sub_groups: &HashSet<i64>,
+                              eligible_by_group: &HashMap<i64, Vec<&Node>>,
+                              beans: &HashMap<i64, Map<String, Value>>,
+                              out: &mut Vec<Value>,
+                              tags: &mut HashSet<String>|
+     -> Result<Option<String>, String> {
+        if choice == "auto" {
+            let cands: Vec<&Node> = candidate_nodes
+                .iter()
+                .copied()
+                .filter(|n| {
+                    sub_groups.contains(&n.group_id) && chain_unavailable_reason(data, n).is_none()
+                })
+                .collect();
+            if cands.is_empty() {
+                return Ok(None);
+            }
+            let tag = format!("smart-{service}");
+            if !tags.contains(&tag) {
+                let mut ut = Map::new();
+                ut.insert("type".into(), Value::String("urltest".to_string()));
+                ut.insert("tag".into(), Value::String(tag.clone()));
+                ut.insert(
+                    "outbounds".into(),
+                    Value::Array(
+                        cands
+                            .iter()
+                            .map(|n| Value::String(format!("node-{}", n.id)))
+                            .collect(),
+                    ),
+                );
+                url_test_options(&mut ut, data)?;
+                out.push(Value::Object(ut));
+                tags.insert(tag.clone());
+            }
+            Ok(Some(tag))
+        } else if let Some(rest) = choice.strip_prefix("group:") {
+            let Ok(gid) = rest.parse::<i64>() else {
+                return Ok(None);
+            };
+            if gid <= 0 {
+                return Ok(None);
+            }
+            let members: Vec<String> = eligible_by_group
+                .get(&gid)
+                .map(|list| {
+                    list.iter()
+                        .filter(|n| {
+                            chain_unavailable_reason(data, n).is_none()
+                                && beans[&n.id].get("type").and_then(Value::as_str) != Some("custom")
+                        })
+                        .map(|n| format!("node-{}", n.id))
+                        .collect()
+                })
+                .unwrap_or_default();
+            if members.is_empty() {
+                return Ok(None);
+            }
+            let tag = format!("smart-group-{gid}");
+            if !tags.contains(&tag) {
+                let mut ut = Map::new();
+                ut.insert("type".into(), Value::String("urltest".to_string()));
+                ut.insert("tag".into(), Value::String(tag.clone()));
+                ut.insert(
+                    "outbounds".into(),
+                    Value::Array(members.into_iter().map(Value::String).collect()),
+                );
+                url_test_options(&mut ut, data)?;
+                out.push(Value::Object(ut));
+                tags.insert(tag.clone());
+            }
+            Ok(Some(tag))
+        } else {
+            if let Some(rest) = choice.strip_prefix("node:") {
+                if !candidate_nodes
+                    .iter()
+                    .any(|n| n.id.to_string() == rest && chain_unavailable_reason(data, n).is_none())
+                {
+                    return Ok(None);
+                }
+            } else if let Some(rest) = choice.strip_prefix("merge:") {
+                let has_usable = rest
+                    .parse::<i64>()
+                    .ok()
+                    .and_then(|mid| data.merges.iter().find(|mg| mg.id == mid))
+                    .is_some_and(|mg| {
+                        candidate_nodes.iter().any(|n| {
+                            chain_unavailable_reason(data, n).is_none()
+                                && (mg.node_ids.contains(&n.id)
+                                    || mg.group_ids.contains(&n.group_id))
+                        })
+                    });
+                if !has_usable {
+                    return Ok(None);
+                }
+            }
+            Ok(resolve_target(choice, tags).ok())
+        }
+    };
 
     let code_re = Regex::new(r"^[a-zA-Z0-9_-]+$").unwrap();
     if !testing && mode == "rule" {
         let mut enabled_rules: Vec<_> = data.rules.iter().filter(|r| r.enabled).collect();
         enabled_rules.sort_by_key(|r| r.order);
         for r in enabled_rules {
+            let mut dest = match resolve_target(&r.outbound, &tags) {
+                Ok(d) => d,
+                Err(e) => {
+                    let known_empty_merge = r
+                        .outbound
+                        .strip_prefix("merge:")
+                        .and_then(|s| s.parse::<i64>().ok())
+                        .is_some_and(|mid| data.merges.iter().any(|mg| mg.id == mid));
+                    if known_empty_merge {
+                        continue;
+                    }
+                    return Err(e);
+                }
+            };
             let mut rule = parse_obj(&r.advanced)?;
             normalize_advanced(&mut rule)?;
             let custom_rule = rule
@@ -1427,7 +1597,33 @@ pub fn build_config(
             if rule.is_empty() && custom_rule.is_none() {
                 return Err(format!("规则 {} 没有匹配条件", r.name));
             }
-            let dest = resolve_target(&r.outbound, &tags)?;
+            if !testing
+                && mode == "rule"
+                && r.prioritize
+                && r.name == "中国 Play 服务"
+                && r.outbound == "proxy"
+                && r.domains.trim() == "googleapis.cn"
+                && r.packages.trim().is_empty()
+                && r.ip_cidrs.trim().is_empty()
+                && matches!(r.advanced.trim(), "" | "{}")
+            {
+                let google_choice = smart_target(data, "google");
+                if google_choice != "off" {
+                    if let Some(google_dest) = resolve_smart_dest(
+                        "google",
+                        &google_choice,
+                        data,
+                        &candidate_nodes,
+                        &sub_groups,
+                        &eligible_by_group,
+                        &beans,
+                        &mut out,
+                        &mut tags,
+                    )? {
+                        dest = google_dest;
+                    }
+                }
+            }
             if dest == "block" {
                 rule.insert("action".into(), Value::String("reject".to_string()));
             } else if rule
@@ -1466,77 +1662,18 @@ pub fn build_config(
             if choice == "off" {
                 continue;
             }
-            let dest = if choice == "auto" {
-                let cands: Vec<&Node> = candidate_nodes
-                    .iter()
-                    .copied()
-                    .filter(|n| sub_groups.contains(&n.group_id))
-                    .collect();
-                if cands.is_empty() {
-                    continue;
-                }
-                let tag = format!("smart-{service}");
-                let mut ut = Map::new();
-                ut.insert("type".into(), Value::String("urltest".to_string()));
-                ut.insert("tag".into(), Value::String(tag.clone()));
-                ut.insert(
-                    "outbounds".into(),
-                    Value::Array(
-                        cands
-                            .iter()
-                            .map(|n| Value::String(format!("node-{}", n.id)))
-                            .collect(),
-                    ),
-                );
-                url_test_options(&mut ut, data)?;
-                out.push(Value::Object(ut));
-                tags.insert(tag.clone());
-                tag
-            } else if let Some(rest) = choice.strip_prefix("group:") {
-                let Ok(gid) = rest.parse::<i64>() else {
-                    continue;
-                };
-                if gid <= 0 {
-                    continue;
-                }
-                let members: Vec<String> = eligible_by_group
-                    .get(&gid)
-                    .map(|list| {
-                        list.iter()
-                            .filter(|n| {
-                                beans[&n.id].get("type").and_then(Value::as_str) != Some("custom")
-                            })
-                            .map(|n| format!("node-{}", n.id))
-                            .collect()
-                    })
-                    .unwrap_or_default();
-                if members.is_empty() {
-                    continue;
-                }
-                let tag = format!("smart-group-{gid}");
-                if !tags.contains(&tag) {
-                    let mut ut = Map::new();
-                    ut.insert("type".into(), Value::String("urltest".to_string()));
-                    ut.insert("tag".into(), Value::String(tag.clone()));
-                    ut.insert(
-                        "outbounds".into(),
-                        Value::Array(members.into_iter().map(Value::String).collect()),
-                    );
-                    url_test_options(&mut ut, data)?;
-                    out.push(Value::Object(ut));
-                    tags.insert(tag.clone());
-                }
-                tag
-            } else {
-                if let Some(rest) = choice.strip_prefix("node:") {
-                    if !candidate_nodes.iter().any(|n| n.id.to_string() == rest) {
-                        continue;
-                    }
-                }
-                match resolve_target(&choice, &tags) {
-                    Ok(d) => d,
-                    Err(_) => continue,
-                }
+            let Some(dest) = resolve_smart_dest(
+                &service,
+                &choice,
+                data,
+                &candidate_nodes,
+                &sub_groups,
+                &eligible_by_group,
+                &beans,
+                &mut out,
+                &mut tags,
+            )? else {
+                continue;
             };
 
             let mut add_smart = |mut rule: Map<String, Value>| -> Result<(), String> {
@@ -1605,51 +1742,30 @@ pub fn build_config(
 
             let mut grouped: IndexMap<&'static str, Map<String, Value>> = IndexMap::new();
             let raw_rules = data.setting_or(&format!("smartRules.{service}"), "");
+            let push = |rule: &mut Map<String, Value>, k: &str, v: &str| {
+                let arr = rule
+                    .entry(k.to_string())
+                    .or_insert_with(|| Value::Array(Vec::new()));
+                if let Value::Array(vec) = arr {
+                    vec.push(Value::String(v.to_string()));
+                }
+            };
             for line in raw_rules.lines() {
-                let trimmed = line.trim();
-                if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
-                    continue;
-                }
-                let head = trimmed
-                    .split(',')
-                    .next()
-                    .unwrap_or("")
-                    .trim()
-                    .to_ascii_uppercase();
-                if UNSUPPORTED_SMART_RULE_TYPES.contains(&head.as_str()) {
-                    continue;
-                }
-                let fields: Vec<&str> = trimmed.split(',').map(str::trim).collect();
-                let val = fields.get(1).copied().unwrap_or(fields[0]);
-                let is_android_package =
-                    head == "PROCESS-NAME" && val.contains('.') && is_valid_package_name(val);
-                let kind = match head.as_str() {
-                    "IP-CIDR" | "IP-CIDR6" => "ip",
-                    "PROCESS-NAME" if is_android_package => "package",
-                    "PROCESS-NAME" => "process",
-                    _ => "domain",
-                };
-                let rule = grouped.entry(kind).or_default();
-                let push = |rule: &mut Map<String, Value>, k: &str, v: &str| {
-                    let arr = rule
-                        .entry(k.to_string())
-                        .or_insert_with(|| Value::Array(Vec::new()));
-                    if let Value::Array(vec) = arr {
-                        vec.push(Value::String(v.to_string()));
+                match parse_smart_rule_line(line) {
+                    SmartRuleLine::Ignore | SmartRuleLine::Unsupported(_) => continue,
+                    SmartRuleLine::Domain(v) => push(grouped.entry("domain").or_default(), "domain", v),
+                    SmartRuleLine::DomainSuffix(v) => {
+                        push(grouped.entry("domain").or_default(), "domain_suffix", v)
                     }
-                };
-                match head.as_str() {
-                    "DOMAIN" => push(rule, "domain", val),
-                    "DOMAIN-SUFFIX" => push(rule, "domain_suffix", val),
-                    "DOMAIN-KEYWORD" => push(rule, "domain_keyword", val),
-                    "IP-CIDR" | "IP-CIDR6" => push(rule, "ip_cidr", val),
-                    "PROCESS-NAME" if is_android_package => push(rule, "package_name", val),
-                    "PROCESS-NAME" => push(rule, "process_name", val),
-                    _ => {
-                        if fields.len() != 1 {
-                            return Err(format!("智能规则格式不支持: {}", fields[0]));
-                        }
-                        push(rule, "domain_suffix", val);
+                    SmartRuleLine::DomainKeyword(v) => {
+                        push(grouped.entry("domain").or_default(), "domain_keyword", v)
+                    }
+                    SmartRuleLine::IpCidr(v) => push(grouped.entry("ip").or_default(), "ip_cidr", v),
+                    SmartRuleLine::PackageName(v) => {
+                        push(grouped.entry("package").or_default(), "package_name", v)
+                    }
+                    SmartRuleLine::ProcessName(v) => {
+                        push(grouped.entry("process").or_default(), "process_name", v)
                     }
                 }
             }

@@ -3,6 +3,7 @@ use indexmap::IndexSet;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::HashSet;
+use std::net::IpAddr;
 use url::Url;
 
 pub const BUILTIN_SMART_KEYS: &[&str] = &[
@@ -11,6 +12,140 @@ pub const BUILTIN_SMART_KEYS: &[&str] = &[
 ];
 
 pub const UNSUPPORTED_SMART_RULE_TYPES: &[&str] = &["USER-AGENT", "IP-ASN", "OR"];
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum SmartRuleLine<'a> {
+    Ignore,
+    Domain(&'a str),
+    DomainSuffix(&'a str),
+    DomainKeyword(&'a str),
+    IpCidr(&'a str),
+    PackageName(&'a str),
+    ProcessName(&'a str),
+    Unsupported(String),
+}
+
+pub fn clean_smart_domain(raw: &str) -> &str {
+    let mut s = raw.trim();
+    if let Some(rest) = s.strip_prefix("+.") {
+        s = rest;
+    }
+    s.trim_start_matches('.')
+}
+
+fn is_valid_bare_domain(s: &str) -> bool {
+    if s.is_empty() || s.starts_with('-') || s.ends_with('-') || s.ends_with('.') {
+        return false;
+    }
+    s.contains('.')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+fn is_valid_ip_cidr(val: &str, v6_only: bool) -> bool {
+    match val.split_once('/') {
+        Some((ip_part, prefix_part)) => {
+            if prefix_part.is_empty()
+                || !prefix_part.bytes().all(|b| b.is_ascii_digit())
+                || (prefix_part.len() > 1 && prefix_part.starts_with('0'))
+            {
+                return false;
+            }
+            let Ok(ip) = ip_part.parse::<IpAddr>() else {
+                return false;
+            };
+            let Ok(prefix) = prefix_part.parse::<u8>() else {
+                return false;
+            };
+            match ip {
+                IpAddr::V4(_) => !v6_only && prefix <= 32,
+                IpAddr::V6(_) => prefix <= 128,
+            }
+        }
+        None => match val.parse::<IpAddr>() {
+            Ok(IpAddr::V4(_)) => !v6_only,
+            Ok(IpAddr::V6(_)) => true,
+            Err(_) => false,
+        },
+    }
+}
+
+pub fn parse_smart_rule_line(line: &str) -> SmartRuleLine<'_> {
+    let trimmed = line.trim();
+    if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with("//") {
+        return SmartRuleLine::Ignore;
+    }
+    let fields: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    if fields.len() == 1 {
+        let cleaned = clean_smart_domain(fields[0]);
+        if is_valid_bare_domain(cleaned) {
+            return SmartRuleLine::DomainSuffix(cleaned);
+        }
+        let label = if trimmed.starts_with('-') || trimmed.ends_with(':') {
+            "YAML".to_string()
+        } else {
+            trimmed.to_string()
+        };
+        return SmartRuleLine::Unsupported(label);
+    }
+    let head = fields[0].to_ascii_uppercase();
+    let val = fields.get(1).copied().unwrap_or("");
+    if val.is_empty() {
+        return SmartRuleLine::Unsupported(if head.starts_with('-') {
+            "YAML".to_string()
+        } else {
+            head
+        });
+    }
+    match head.as_str() {
+        "DOMAIN" => {
+            let cleaned = clean_smart_domain(val);
+            if cleaned.is_empty() {
+                SmartRuleLine::Unsupported(head)
+            } else {
+                SmartRuleLine::Domain(cleaned)
+            }
+        }
+        "DOMAIN-SUFFIX" => {
+            let cleaned = clean_smart_domain(val);
+            if cleaned.is_empty() {
+                SmartRuleLine::Unsupported(head)
+            } else {
+                SmartRuleLine::DomainSuffix(cleaned)
+            }
+        }
+        "DOMAIN-KEYWORD" => SmartRuleLine::DomainKeyword(val),
+        "IP-CIDR" => {
+            if is_valid_ip_cidr(val, false) {
+                SmartRuleLine::IpCidr(val)
+            } else {
+                SmartRuleLine::Unsupported(head)
+            }
+        }
+        "IP-CIDR6" => {
+            if is_valid_ip_cidr(val, true) {
+                SmartRuleLine::IpCidr(val)
+            } else {
+                SmartRuleLine::Unsupported(head)
+            }
+        }
+        "PROCESS-NAME" => {
+            if val.contains('.') && is_valid_package_name(val) {
+                SmartRuleLine::PackageName(val)
+            } else {
+                SmartRuleLine::ProcessName(val)
+            }
+        }
+        _ => {
+            let label = if head.starts_with('-') {
+                "YAML".to_string()
+            } else {
+                head
+            };
+            SmartRuleLine::Unsupported(label)
+        }
+    }
+}
 
 pub fn factory_route_rules(country: &str) -> Vec<RouteRule> {
     let mut rules = vec![
@@ -184,10 +319,7 @@ pub fn reorder_smart_policies(data: &AppData, requested: &[String]) -> Result<Ap
 pub fn supported_builtin_smart_rules(raw: &str) -> String {
     raw.split('\n')
         .map(|line| line.strip_suffix('\r').unwrap_or(line))
-        .filter(|line| {
-            let head = line.split(',').next().unwrap_or("").trim().to_ascii_uppercase();
-            !UNSUPPORTED_SMART_RULE_TYPES.contains(&head.as_str())
-        })
+        .filter(|line| !matches!(parse_smart_rule_line(line), SmartRuleLine::Unsupported(_)))
         .collect::<Vec<_>>()
         .join("\n")
 }
@@ -222,9 +354,8 @@ pub fn rule_set_format(url: &str) -> &'static str {
 pub fn rule_compatibility_warning_types(rules: &str) -> Vec<String> {
     let mut out = IndexSet::new();
     for line in rules.lines() {
-        let head = line.split(',').next().unwrap_or("").trim().to_ascii_uppercase();
-        if UNSUPPORTED_SMART_RULE_TYPES.contains(&head.as_str()) {
-            out.insert(head);
+        if let SmartRuleLine::Unsupported(label) = parse_smart_rule_line(line) {
+            out.insert(label);
         }
     }
     out.into_iter().collect()

@@ -38,10 +38,18 @@ import org.json.JSONArray
 internal fun smartDomainRule(line:String):Pair<String,String>? {
     val text=line.trim()
     if(text.isBlank() || text.startsWith('#') || text.startsWith("//"))return null
+    fun cleanDomain(raw:String)=raw.trim().removePrefix("+.").trimStart('.')
     val fields=text.split(',').map{it.trim()}
     return when {
-        fields.size>=2 && fields[0].uppercase() in listOf("DOMAIN","DOMAIN-SUFFIX","DOMAIN-KEYWORD")->fields[0].uppercase() to fields[1]
-        fields.size==1 && text.matches(Regex("[\\p{L}\\p{N}*_.-]+"))->"DOMAIN-SUFFIX" to text
+        fields.size>=2 && fields[0].uppercase() in listOf("DOMAIN","DOMAIN-SUFFIX") -> {
+            val cleaned=cleanDomain(fields[1])
+            if(cleaned.isNotBlank())fields[0].uppercase() to cleaned else null
+        }
+        fields.size>=2 && fields[0].uppercase()=="DOMAIN-KEYWORD" && fields[1].isNotBlank() -> "DOMAIN-KEYWORD" to fields[1]
+        fields.size==1 -> {
+            val cleaned=cleanDomain(text)
+            if(cleaned.isNotBlank() && cleaned.contains('.') && cleaned.matches(Regex("[\\p{L}\\p{N}_.-]+")))"DOMAIN-SUFFIX" to cleaned else null
+        }
         else->null
     }
 }
@@ -57,6 +65,14 @@ private data class RuleCatalogEntry(val name:String,val url:String,val page:Stri
     var detailKey by remember{mutableStateOf("")}
     val builtIn=remember{listOf("speed" to "Speed · IP / DNS / 测速","youtube" to "YouTube","telegram" to "Telegram","netflix" to "Netflix","disney" to "Disney+","tiktok" to "TikTok","x" to "X","meta" to "Instagram / Facebook","spotify" to "Spotify","google" to "Google","ai" to "AI 应用")}
     val testing by vm.service.testingNodes.collectAsStateWithLifecycle()
+    val runtime by vm.service.snapshot.collectAsStateWithLifecycle()
+    val reload=LocalUiReload.current
+    val warningsKey=remember(data.groups,data.merges,data.settings,data.nodes){
+        listOf(data.groups,data.merges,data.settings,data.nodes.map{listOf(it.id,it.groupId,it.name,it.outbound,it.metadata)})
+    }
+    val configWarnings by produceState<List<String>>(emptyList(),warningsKey){
+        value=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default){com.zane.zanebox.config.ConfigBuilder.warnings(data)}
+    }
     val summary=remember(data,testing){smartPanelSummary(data,testing)}
     val policyOrder=summary.policyOrder
     val custom=remember(data.settings){data.settings.filterKeys{it.startsWith("smartCustom.") && it.endsWith(".name")}.map{it.key.removePrefix("smartCustom.").removeSuffix(".name") to it.value}}
@@ -71,6 +87,39 @@ private data class RuleCatalogEntry(val name:String,val url:String,val page:Stri
     val dragKeys=remember(policyOrder){policyOrder.map{"smart-policy-$it"}}
     val drag=rememberDragSort(dragKeys,listState){keys->vm.reorderSmartPolicies(keys.map{it.toString().removePrefix("smart-policy-")})}
     LazyColumn(modifier.fillMaxSize().testTag("page_list"),state=listState,contentPadding=PaddingValues(start=16.dp,end=16.dp,top=4.dp,bottom=16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+        if(reload!=null) {
+            item(key="smart-apply-banner",contentType="smart-banner") {
+                Surface(color=MaterialTheme.colorScheme.primaryContainer,shape=MaterialTheme.shapes.medium,modifier=Modifier.fillMaxWidth().testTag("smart_apply_banner")) {
+                    Row(Modifier.fillMaxWidth().padding(horizontal=14.dp,vertical=10.dp),verticalAlignment=Alignment.CenterVertically) {
+                        Icon(Icons.Outlined.Info,null,Modifier.size(18.dp),tint=MaterialTheme.colorScheme.onPrimaryContainer)
+                        Spacer(Modifier.width(10.dp))
+                        Text(uiText("有未应用的配置修改，点击后生效"),Modifier.weight(1f),fontSize=13.sp,color=MaterialTheme.colorScheme.onPrimaryContainer)
+                        Spacer(Modifier.width(8.dp))
+                        Button(onClick=reload,contentPadding=PaddingValues(horizontal=12.dp,vertical=4.dp),modifier=Modifier.heightIn(min=32.dp).testTag("smart_apply_now")) {
+                            Text(uiText("应用修改"),fontSize=12.sp)
+                        }
+                    }
+                }
+            }
+        }
+        if(runtime.error.isNotBlank()) {
+            item(key="smart-runtime-error",contentType="smart-banner") {
+                Surface(color=MaterialTheme.colorScheme.errorContainer,shape=MaterialTheme.shapes.medium,modifier=Modifier.fillMaxWidth().testTag("smart_runtime_error")) {
+                    Text(runtime.error,fontSize=12.sp,lineHeight=16.sp,color=MaterialTheme.colorScheme.onErrorContainer,modifier=Modifier.padding(horizontal=14.dp,vertical=10.dp))
+                }
+            }
+        }
+        if(configWarnings.isNotEmpty()) {
+            item(key="smart-warnings-banner",contentType="smart-banner") {
+                UiCard(Modifier.testTag("smart_warnings_banner")) {
+                    Column(Modifier.fillMaxWidth().padding(horizontal=14.dp,vertical=10.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
+                        configWarnings.forEach { warning ->
+                            Text(warning,fontSize=12.sp,lineHeight=16.sp,color=skinWarning)
+                        }
+                    }
+                }
+            }
+        }
         item(key="smart-rules-section",contentType="smart-section"){UiSection("路由规则")}
         item(key="smart-rules",contentType="smart-card"){UiCard{UiRow("路由规则",uiText("前置 %s · 后置 %s",ruleCounts.first,ruleCounts.second),Icons.Outlined.AccountTree,iconRes=R.drawable.zb_ref_ic_mingcute_route_24,onClick=onRules,modifier=Modifier.testTag("smart_rules"))}}
         item(key="smart-policies-section",contentType="smart-section"){UiSection("应用策略",trailing=uiText("自动选择 · %s 个节点",summary.autoNodeCount))}
@@ -292,10 +341,10 @@ private fun SmartPolicyDetailPage(
     val installedPackages=rememberInstalledPackageNames()
     val bundled=remember(serviceKey,vm){com.zane.zanebox.config.builtinSmartRuleText(serviceKey){path->vm.getApplication<android.app.Application>().assets.open(path).bufferedReader().use{it.readText()}}}
     val initialUrl=data.setting("smartUrl.$serviceKey")
-    val usesBuiltin=serviceKey in com.zane.zanebox.config.builtinSmartRuleFiles && initialUrl.isBlank() && (!data.settings.containsKey("smartRules.$serviceKey") || com.zane.zanebox.config.isBuiltinSmartRuleText(data.setting("smartRules.$serviceKey"),bundled))
+    val usesBuiltin=serviceKey in com.zane.zanebox.config.builtinSmartRuleFiles && initialUrl.isBlank() && (!data.settings.containsKey("smartRules.$serviceKey") || com.zane.zanebox.config.isBuiltinSmartRuleText(data.setting("smartRules.$serviceKey"),bundled,serviceKey))
     val initialRules=remember(serviceKey,data.settings,bundled) {
         val saved=data.setting("smartRules.$serviceKey")
-        if(serviceKey in com.zane.zanebox.config.builtinSmartRuleFiles && data.setting("smartUrl.$serviceKey").isBlank() && (!data.settings.containsKey("smartRules.$serviceKey") || com.zane.zanebox.config.isBuiltinSmartRuleText(saved,bundled)))com.zane.zanebox.config.supportedBuiltinSmartRules(bundled) else saved
+        if(serviceKey in com.zane.zanebox.config.builtinSmartRuleFiles && data.setting("smartUrl.$serviceKey").isBlank() && (!data.settings.containsKey("smartRules.$serviceKey") || com.zane.zanebox.config.isBuiltinSmartRuleText(saved,bundled,serviceKey)))com.zane.zanebox.config.supportedBuiltinSmartRules(bundled) else saved
     }
     var url by remember(serviceKey,initialUrl){mutableStateOf(initialUrl)}
     var rules by remember(serviceKey,initialRules){mutableStateOf(initialRules)}
@@ -322,7 +371,8 @@ private fun SmartPolicyDetailPage(
     val domainTypes=listOf("DOMAIN" to "完整域名 · DOMAIN","DOMAIN-SUFFIX" to "域名后缀 · DOMAIN-SUFFIX","DOMAIN-KEYWORD" to "域名关键词 · DOMAIN-KEYWORD")
     val ruleLines=remember(rules){rules.lines()}
     val visibleRuleIndices=remember(ruleLines){ruleLines.indices.filter{ruleLines[it].isNotBlank() && !ruleLines[it].trim().startsWith('#') && !ruleLines[it].trim().startsWith("//")}}
-    val compatibility=remember(serviceKey,rules,language){com.zane.zanebox.config.ConfigBuilder.ruleCompatibilityWarnings(serviceKey,rules){service,type->translateText("%s：此规则格式暂不支持 %s；该类条目保留但不参与匹配，其余有效规则仍生效",language,service,type)}}
+    val isRuleSetUrl=remember(url){url.substringBefore('#').substringBefore('?').lowercase().let{it.endsWith(".json") || it.endsWith(".srs")}}
+    val compatibility=remember(serviceKey,rules,isRuleSetUrl,language){if(isRuleSetUrl)emptyList() else com.zane.zanebox.config.ConfigBuilder.ruleCompatibilityWarnings(serviceKey,rules){service,type->translateText("%s：此规则格式暂不支持 %s；该类条目保留但不参与匹配，其余有效规则仍生效",language,service,type)}}
     val busy by vm.busy.collectAsStateWithLifecycle()
     val scope=rememberCoroutineScope()
 
@@ -337,7 +387,7 @@ private fun SmartPolicyDetailPage(
     fun saveBulkRules() {
         error=""
         val savedRules=rules
-        vm.edit(onError={error=it}) { d->
+        vm.edit(onError={error=it},autoApply=false) { d->
             d.copy(settings=d.settings+("smartRules.$serviceKey" to savedRules))
         }
     }
@@ -353,7 +403,7 @@ private fun SmartPolicyDetailPage(
             try {
                 val fetchedRules=SubscriptionClient.fetchSmartRules(requestUrl,data.settings)
                 require(url.trim()==requestUrl && rules==requestRules) { "规则来源或编辑内容已变更，已保留当前规则，请重新获取" }
-                vm.edit(onSaved={rules=fetchedRules},onError={error=it}) { d->
+                vm.edit(onSaved={rules=fetchedRules},onError={error=it},autoApply=false) { d->
                     com.zane.zanebox.config.applySmartRuleUpdate(d,serviceKey,baseline,fetchedRules,sourceUrl=requestUrl)
                 }
             } catch(e:Exception) {
@@ -601,6 +651,7 @@ private fun SmartPolicyDetailPage(
                         vm.edit(
                             onSaved={url=savedUrl;urlDialogOpen=false},
                             onError={urlDialogError=it},
+                            autoApply=false,
                         ) { d->
                             d.copy(settings=d.settings+("smartUrl.$serviceKey" to savedUrl))
                         }
@@ -638,6 +689,7 @@ private fun SmartPolicyDetailPage(
                     vm.edit(
                         onSaved={rules=nextRules;error="";domainInput=false},
                         onError={domainError=it},
+                        autoApply=false,
                     ) { d->
                         d.copy(settings=d.settings+("smartRules.$serviceKey" to nextRules))
                     }
@@ -680,7 +732,7 @@ private fun SmartPolicyDetailPage(
         confirmButton={
             TextButton(onClick={
                 confirmDeleteSource=false
-                vm.edit(onSaved={url="";rules="";rawEditor=false;error=""},onError={error=it}) { d->
+                vm.edit(onSaved={url="";rules="";rawEditor=false;error=""},onError={error=it},autoApply=false) { d->
                     d.copy(settings=d.settings.filterKeys { key -> key!="smartUrl.$serviceKey" && key!="smartUpdated.$serviceKey" }+("smartRules.$serviceKey" to ""))
                 }
             },enabled=!busy,modifier=Modifier.testTag("rule_source_delete_confirm")){Text(uiText("删除"))}
@@ -694,7 +746,7 @@ private fun SmartPolicyDetailPage(
         confirmButton={
             TextButton(onClick={
                 confirmDeleteGroup=false
-                vm.edit(onSaved=onDismiss) { d->
+                vm.edit(onSaved=onDismiss,autoApply=false) { d->
                     d.copy(settings=d.settings.filterKeys{!it.startsWith("smartCustom.$serviceKey.") && it!="smart.$serviceKey.target" && it!="smartUrl.$serviceKey" && it!="smartRules.$serviceKey"})
                 }
             },enabled=!busy){Text(uiText("删除"))}
