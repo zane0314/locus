@@ -63,6 +63,7 @@ data class ZaneSkinPalette(
     val textTertiary: Color = secondaryText,
     val chipSelectedBg: Color = iconTile,
     val monoNumbers: Boolean = false,
+    val switchTrackOff: Color = Color(0xFFD5D8DF),
 )
 
 private val PrismLight = ZaneSkinPalette(
@@ -87,6 +88,7 @@ private val LinearLight = ZaneSkinPalette(
     onPrimary = Color.White, dark = true,
     hairlineStrong = Color(0xFF343841), textTertiary = Color(0xFF62666D),
     chipSelectedBg = Color(0xFF1B1E36), monoNumbers = true,
+    switchTrackOff = Color(0xFF2A2D35),
 )
 
 private val ClaudeLight = LinearLight.copy(
@@ -99,6 +101,7 @@ private val ClaudeLight = LinearLight.copy(
     onPrimary=Color.White, dark=false,
     hairlineStrong=Color(0xFFD6CCBE), textTertiary=Color(0xFF8C887F),
     chipSelectedBg=Color(0xFFEFE6D8), monoNumbers=false,
+    switchTrackOff=Color(0xFFDCD3C2),
 )
 private val SupabaseDark = LinearLight.copy(
     name="supabase", primary=Color(0xFF3ECF8E), primaryDark=Color(0xFF24B47E),
@@ -110,6 +113,7 @@ private val SupabaseDark = LinearLight.copy(
     onPrimary=Color(0xFF171717), dark=true,
     hairlineStrong=Color(0xFF4A4A4A), textTertiary=Color(0xFF7E7E7E),
     chipSelectedBg=Color(0xFF193D2C), monoNumbers=true,
+    switchTrackOff=Color(0xFF3A3A3A),
 )
 private val MiroLight = LinearLight.copy(
     name="miro", primary=Color(0xFF1C1C1E), primaryDark=Color(0xFF1C1C1E),
@@ -121,6 +125,7 @@ private val MiroLight = LinearLight.copy(
     onPrimary=Color.White, dark=false,
     hairlineStrong=Color(0xFFCDD1DC), textTertiary=Color(0xFF7C8294),
     chipSelectedBg=Color(0xFFFFD02F), monoNumbers=false,
+    switchTrackOff=Color(0xFFD6D9E2),
 )
 
 val LocalZaneSkin = compositionLocalOf { PrismLight }

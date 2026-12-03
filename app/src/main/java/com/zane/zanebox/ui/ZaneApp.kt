@@ -8,9 +8,16 @@ import android.content.Intent
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
 import androidx.compose.ui.draw.alpha
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.animation.core.spring
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.foundation.layout.*
@@ -64,13 +71,10 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
         pendingSkin?.let {savedData.copy(settings=savedData.settings+("uiSkin" to it))} ?: savedData
     }
     val runtime by remember(vm){homeRuntimeSnapshots(vm.service.snapshot)}.collectAsStateWithLifecycle(initialValue=remember(vm){vm.service.snapshot.value})
-    val testing by vm.service.testingNodes.collectAsStateWithLifecycle()
-    val testProgress by vm.service.testProgress.collectAsStateWithLifecycle()
     val autoNodeId by vm.service.autoNodeId.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     val pending by vm.pendingImport.collectAsStateWithLifecycle()
     val importing by vm.importing.collectAsStateWithLifecycle()
-    val ip by vm.ip.collectAsStateWithLifecycle()
     var page by rememberSaveable { mutableIntStateOf(0) }
     var subpage by rememberSaveable { mutableStateOf("") }
     var search by rememberSaveable { mutableStateOf("") }
@@ -177,7 +181,8 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
             homeGroupIds.getOrNull(index)?.takeIf{it!=latestBrowse}?.let{vm.setting("browseGroupId",it.toString())}
         }
     }
-    val sortSettings=data.settings.filterKeys{it.startsWith("sort_ping_") || it.startsWith("sort_group_") || it.startsWith("sort_mode_group_") || it.startsWith("legacy.preference.anybox_nodes.sort_group_")}
+    val sortSettings=remember(data.settings){data.settings.filterKeys{it.startsWith("sort_ping_") || it.startsWith("sort_group_") || it.startsWith("sort_mode_group_") || it.startsWith("legacy.preference.anybox_nodes.sort_group_")}}
+    val autoAllowed=remember(activeNodes){activeNodes.any{runCatching{JSONObject(it.outbound).optString("type")!="custom"}.getOrDefault(false)}}
     val groupNodes=remember(data.nodes,data.groups,search,sortSettings) {
         val filtered=data.nodes.filter{search.isBlank() || it.name.contains(search,true)}.groupBy{it.groupId}
         val grouped=orderedGroups.associate{it.id to filtered[it.id].orEmpty().sortedWith(nodeComparator(data,it))}
@@ -236,7 +241,8 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                             }
                             else Text(uiText("已选")+colon+(if(data.bool("homeAutoSelect"))uiText("自动选择") else data.nodes.firstOrNull{it.id==data.selectedNodeId}?.name ?: uiText("未选择节点")),
                                 fontSize=13.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.weight(1f).testTag("home_selected_node"))
-                            CompactActionButton(painterResource(R.drawable.zb_ref_abc_ic_search_api_material),"搜索节点","search_toggle",{searching=!searching})
+                            if(searching) CompactActionButton(Icons.Outlined.Close,"收起搜索","search_toggle",{search="";searching=false})
+                            else CompactActionButton(painterResource(R.drawable.zb_ref_abc_ic_search_api_material),"搜索节点","search_toggle",{searching=true})
                             Spacer(Modifier.width(if(linearUi)2.dp else 6.dp))
                             Box {var add by remember{mutableStateOf(false)}
                                 CompactActionButton(painterResource(R.drawable.zb_ref_ic_action_note_add),"添加节点","add_nodes",{add=true})
@@ -246,9 +252,10 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                         }
                         if(linearUi) {
                             val selectedNode=data.nodes.firstOrNull{it.id==if(data.bool("homeAutoSelect"))autoNodeId else data.selectedNodeId}
+                            val selectedProto=remember(selectedNode?.outbound){selectedNode?.let{runCatching{JSONObject(it.outbound).optString("type").uppercase()}.getOrDefault("")}.orEmpty()}
                             WhiteConnectionCard(
-                                selected=uiText("已选")+colon+(if(data.bool("homeAutoSelect"))uiText("自动选择")+selectedNode?.let{" · "+it.name}.orEmpty() else selectedNode?.name ?: uiText("未选择节点")),
-                                subtitle=selectedNode?.let{runCatching{JSONObject(it.outbound).optString("type").uppercase()}.getOrDefault("")}.orEmpty(),
+                                selected=if(data.bool("homeAutoSelect"))uiText("自动选择")+selectedNode?.let{" · "+it.name}.orEmpty() else selectedNode?.name ?: uiText("未选择节点"),
+                                subtitle=selectedProto,
                                 state=runtime.state,
                                 serviceMode=data.setting("serviceMode"),
                                 routeMode=data.setting("routeMode"),
@@ -258,9 +265,24 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                             )
                             Spacer(Modifier.height(10.dp))
                         }
-                        if(searching) {
-                            OutlinedTextField(search,{search=it},label={Text(uiText("搜索节点"))},singleLine=true,modifier=Modifier.fillMaxWidth().testTag("node_search"),trailingIcon={IconButton(onClick={search="";searching=false}){Icon(Icons.Outlined.Close,"关闭搜索")}})
-                            Spacer(Modifier.height(10.dp))
+                        AnimatedVisibility(
+                            visible=searching,
+                            enter=expandVertically(ZaneMotion.fastSpatial()) + fadeIn(ZaneMotion.fastEffects()),
+                            exit=shrinkVertically(ZaneMotion.fastSpatial()) + fadeOut(ZaneMotion.fastEffects()),
+                        ) {
+                            val searchFocus=remember { FocusRequester() }
+                            LaunchedEffect(Unit) { runCatching { searchFocus.requestFocus() } }
+                            Column {
+                                OutlinedTextField(
+                                    search,
+                                    {search=it},
+                                    label={Text(uiText("搜索节点"))},
+                                    singleLine=true,
+                                    modifier=Modifier.fillMaxWidth().focusRequester(searchFocus).testTag("node_search"),
+                                    trailingIcon={IconButton(onClick={search="";searching=false}){Icon(Icons.Outlined.Close,"关闭搜索")}},
+                                )
+                                Spacer(Modifier.height(10.dp))
+                            }
                         }
                         if(data.groups.isNotEmpty()) {
                             LazyRow(modifier=Modifier.testTag("home_groups"),state=chipState,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
@@ -269,11 +291,7 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                             }
                             Spacer(Modifier.height(8.dp))
                         }
-                        if(testProgress.running) {
-                            Text(uiTestProgress(testProgress.completed,testProgress.total),fontSize=12.sp,
-                                color=MaterialTheme.colorScheme.onSurfaceVariant,modifier=Modifier.testTag("latency_progress"))
-                            Spacer(Modifier.height(6.dp))
-                        }
+                        HomeTestProgressBanner(vm)
                     }
                 }
                 @Composable fun PageContent(homeGroupId:Long) {
@@ -288,7 +306,6 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                         0->{
                             if(homeGroupId==0L && search.isBlank())item {
                                 val intervalLabel=when(val iv=data.setting("urlTestInterval")){"1m"->t("1 分钟");"5m"->t("5 分钟");"10m"->t("10 分钟");"30m"->t("30 分钟");"1h"->t("1 小时");else->iv}
-                                val autoAllowed=activeNodes.any{JSONObject(it.outbound).optString("type")!="custom"}
                                 val autoSelected=data.bool("homeAutoSelect")
                                 UiCard(selected=linearUi && autoSelected) {
                                     Row(
@@ -314,22 +331,53 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                                 val enabled=n.groupId in enabledIds
                                 val isNodeSelected=!data.bool("homeAutoSelect") && data.selectedNodeId==n.id
                                 val showAddress=data.bool("alwaysShowAddress")
-                                val subtitle=remember(n.outbound,showAddress){runCatching{val node=JSONObject(n.outbound);node.optString("type").uppercase()+(if(showAddress)" · ${node.optString("server")}:${node.optInt("server_port")}" else "")}.getOrDefault("")}
-                                UiCard(Modifier.animateItem(placementSpec=if(drag.dragging==n.id)null else spring()).then(if(selectingNodes)Modifier else drag.modifier(n.id)),selected=linearUi && isNodeSelected) { Row(Modifier.fillMaxWidth().heightIn(min=60.dp).padding(start=8.dp,end=4.dp),verticalAlignment=Alignment.CenterVertically) {
+                                val parsedNodeMeta=remember(n.outbound,showAddress){runCatching{val node=JSONObject(n.outbound);node.optString("type").uppercase() to (if(showAddress)"${node.optString("server")}:${node.optInt("server_port")}" else "")}.getOrDefault("" to "")}
+                                UiCard(Modifier.animateItem(placementSpec=if(drag.dragging==n.id)null else spring()).then(if(selectingNodes)Modifier else drag.modifier(n.id)),selected=linearUi && isNodeSelected) {
+                                    Row(Modifier.fillMaxWidth().heightIn(min=60.dp).padding(start=8.dp,end=4.dp),verticalAlignment=Alignment.CenterVertically) {
                                     if(selectingNodes)Checkbox(n.id in selectedNodes,{checked->selectedNodes=if(checked)selectedNodes+n.id else selectedNodes-n.id},modifier=Modifier.testTag("home_node_check_${n.id}"))
                                     else RadioButton(isNodeSelected,onClick={if(enabled)vm.service.selectNode(n.id)},enabled=enabled)
-                                    Column(Modifier.weight(1f).clickable(enabled=selectingNodes || enabled,onClick={if(selectingNodes)selectedNodes=if(n.id in selectedNodes)selectedNodes-n.id else selectedNodes+n.id else vm.service.selectNode(n.id)}).testTag("node_${n.id}").padding(vertical=10.dp),verticalArrangement=Arrangement.spacedBy(2.dp)) {
+                                    Column(
+                                        Modifier.weight(1f)
+                                            .clickable(enabled=selectingNodes || enabled,onClick={if(selectingNodes)selectedNodes=if(n.id in selectedNodes)selectedNodes-n.id else selectedNodes+n.id else vm.service.selectNode(n.id)})
+                                            .testTag("node_${n.id}")
+                                            .padding(vertical=10.dp),
+                                        verticalArrangement=Arrangement.spacedBy(3.dp),
+                                    ) {
                                         Text(n.name,fontSize=14.sp,fontWeight=if(isNodeSelected)FontWeight.SemiBold else FontWeight.Medium,maxLines=2,overflow=TextOverflow.Ellipsis)
-                                        Text(subtitle,fontSize=if(linearUi)12.sp else 11.sp,fontFamily=if(skinPalette.monoNumbers)androidx.compose.ui.text.font.FontFamily.Monospace else androidx.compose.ui.text.font.FontFamily.Default,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                                        if(parsedNodeMeta.first.isNotBlank() || parsedNodeMeta.second.isNotBlank()) {
+                                            Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(6.dp)) {
+                                                if(parsedNodeMeta.first.isNotBlank()) {
+                                                    if(linearUi) Surface(color=skinSurfaceElevated,shape=MaterialTheme.shapes.extraSmall) {
+                                                        Text(parsedNodeMeta.first,Modifier.padding(horizontal=5.dp,vertical=1.dp),fontSize=11.sp,fontFamily=androidx.compose.ui.text.font.FontFamily.Monospace,color=skinSecondaryText,maxLines=1)
+                                                    } else Text(parsedNodeMeta.first,fontSize=11.sp,color=MaterialTheme.colorScheme.onSurfaceVariant,maxLines=1)
+                                                }
+                                                if(parsedNodeMeta.second.isNotBlank()) {
+                                                    Text(parsedNodeMeta.second,fontSize=12.sp,fontFamily=if(skinPalette.monoNumbers)androidx.compose.ui.text.font.FontFamily.Monospace else androidx.compose.ui.text.font.FontFamily.Default,color=skinPalette.textTertiary,maxLines=1,overflow=TextOverflow.Ellipsis)
+                                                }
+                                            }
+                                        }
                                     }
-                                    val latencyColor=latencyColor(n.ping,testing=n.id in testing,failed=n.status==1)
-                                    Text(uiText(if(n.id in testing)"测试中" else nodeTestLabel(n)),fontFamily=if(n.ping>0 || skinPalette.monoNumbers)androidx.compose.ui.text.font.FontFamily.Monospace else androidx.compose.ui.text.font.FontFamily.Default,fontSize=12.sp,color=latencyColor,modifier=Modifier.testTag("node_latency_${n.id}").clickable(enabled=enabled){vm.service.testNodes(listOf(n.id))}.padding(horizontal=4.dp))
+                                    HomeNodeLatencyText(node=n,vm=vm,enabled=enabled)
                                     IconButton(onClick={info=n},modifier=Modifier.testTag("node_info_${n.id}")){Icon(painterResource(R.drawable.zb_ref_ic_baseline_info_24),"节点详情",Modifier.size(20.dp),tint=skinSecondaryText)}
                                     UiMenu(listOf("链式代理" to {chainNode=n;editorSaveError=""},"编辑" to {nodeForm(n)},"测试延迟" to {vm.service.testNodes(listOf(n.id))},"速度测试" to {speedNode=n.id},"分享" to {share(shareText(listOf(n)))},"二维码" to {qr=shareText(listOf(n))},"复制" to {copy(shareText(listOf(n)))},"节点区域" to {form("节点区域",listOf("hk/us/kr/jp/sg/tw（留空自动）" to data.setting("nodeRegion.${n.id}"))){val key="nodeRegion.${n.id}";val region=it[0].trim().lowercase(java.util.Locale.ROOT);validatePreference(key,region);vm.setting(key,region)}},"多选" to {selectingNodes=true;selectedNodes=selectedNodes+n.id},"删除" to {deleteNodes(setOf(n.id))}).filter{enabled || it.first !in listOf("测试延迟","速度测试")},"node_menu_${n.id}")
                                 } }
                             }
-                            if(nodes.isEmpty())item {Box(Modifier.fillMaxWidth().height(220.dp),contentAlignment=Alignment.Center){Text(uiText(if(data.nodes.isEmpty())"暂无节点，点右上角添加节点或订阅" else "未找到匹配节点"),fontSize=14.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)}}
-                            if(runtime.error.isNotBlank())item{Text(runtime.error,color=MaterialTheme.colorScheme.error)}
+                            if(nodes.isEmpty())item {
+                                Column(Modifier.fillMaxWidth().padding(vertical=56.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(12.dp)) {
+                                    Surface(shape=MaterialTheme.shapes.medium,color=skinSurfaceElevated,border=androidx.compose.foundation.BorderStroke(1.dp,skinDivider)) {
+                                        Icon(if(data.nodes.isEmpty())Icons.Outlined.Dns else Icons.Outlined.SearchOff,null,Modifier.padding(14.dp).size(24.dp),tint=skinSecondaryText)
+                                    }
+                                    Text(uiText(if(data.nodes.isEmpty())"暂无节点，点右上角添加节点或订阅" else "未找到匹配节点"),fontSize=14.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
+                                    if(data.nodes.isEmpty()) {
+                                        OutlinedButton(onClick={groupForm()}) {
+                                            Icon(Icons.Outlined.Add,null,Modifier.size(16.dp))
+                                            Spacer(Modifier.width(6.dp))
+                                            Text(uiText("添加订阅"),fontSize=12.sp)
+                                        }
+                                    }
+                                }
+                            }
+                            if(runtime.error.isNotBlank())item{UiNotice(kind=NoticeKind.ERROR,text=runtime.error)}
                         }
                         2->{item{SettingsHub(onOpen={subpage=it},clashApi=data.bool("clashApi"))}}
                     }
@@ -337,7 +385,7 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                 }
                 if(page==0)Column(Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding)) {
                     HomeHeader(pagerGroups.value.getOrNull(pager.currentPage) ?: data.browseGroupId)
-                    HorizontalPager(pager,beyondViewportPageCount=2,key={pagerGroups.value.getOrNull(it) ?: -(it+1L)},userScrollEnabled=!selectingNodes,modifier=Modifier.weight(1f).fillMaxWidth().testTag("home_pager")){index->Box(Modifier.fillMaxSize().then(if(index==pager.currentPage)Modifier else Modifier.clearAndSetSemantics{})){pagerGroups.value.getOrNull(index)?.let{PageContent(it)}}}
+                    HorizontalPager(pager,beyondViewportPageCount=1,key={pagerGroups.value.getOrNull(it) ?: -(it+1L)},userScrollEnabled=!selectingNodes,modifier=Modifier.weight(1f).fillMaxWidth().testTag("home_pager")){index->Box(Modifier.fillMaxSize().then(if(index==pager.currentPage)Modifier else Modifier.clearAndSetSemantics{})){pagerGroups.value.getOrNull(index)?.let{PageContent(it)}}}
                 } else if(page==1)SmartPanel(data,vm,{title,fields,save->form(title,fields,save)},onRules={subpage="rules"},onMerges={subpage="merges"},onOpen={subpage=it},modifier=Modifier.fillMaxSize().padding(padding).consumeWindowInsets(padding))
                 else PageContent(data.browseGroupId)
             }
@@ -386,5 +434,42 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
             pending?.let{ImportDialog(it,data,busy || importing,{name,groupId->vm.confirmImport(name,groupId)},vm::cancelImport)}
         }
         }
+    }
+}
+
+@Composable private fun HomeTestProgressBanner(vm:AppViewModel) {
+    val testProgress by vm.service.testProgress.collectAsStateWithLifecycle()
+    if(testProgress.running) {
+        Text(
+            uiTestProgress(testProgress.completed,testProgress.total),
+            fontSize=12.sp,
+            color=MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier=Modifier.testTag("latency_progress"),
+        )
+        Spacer(Modifier.height(6.dp))
+    }
+}
+
+@Composable private fun HomeNodeLatencyText(node:Node,vm:AppViewModel,enabled:Boolean) {
+    val testing by vm.service.testingNodes.collectAsStateWithLifecycle()
+    val isTesting=node.id in testing
+    val color=latencyColor(node.ping,testing=isTesting,failed=node.status==1)
+    val label=uiText(if(isTesting)"测试中" else nodeTestLabel(node))
+    val style=androidx.compose.ui.text.TextStyle(
+        fontFamily=if(node.ping>0 || skinPalette.monoNumbers)androidx.compose.ui.text.font.FontFamily.Monospace else androidx.compose.ui.text.font.FontFamily.Default,
+        fontSize=12.sp,
+        fontFeatureSettings="tnum",
+    )
+    val measurer=androidx.compose.ui.text.rememberTextMeasurer()
+    val density=androidx.compose.ui.platform.LocalDensity.current
+    val minColWidth=remember(style,density){with(density){measurer.measure("9999 ms",style).size.width.toDp()}}
+    Box(
+        Modifier.defaultMinSize(minWidth=minColWidth+12.dp,minHeight=48.dp)
+            .testTag("node_latency_${node.id}")
+            .clickable(enabled=enabled){vm.service.testNodes(listOf(node.id))}
+            .padding(horizontal=6.dp),
+        contentAlignment=Alignment.CenterEnd,
+    ) {
+        Text(label,style=style,color=color,maxLines=1)
     }
 }

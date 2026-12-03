@@ -1,8 +1,9 @@
-@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class)
+@file:OptIn(androidx.compose.foundation.layout.ExperimentalLayoutApi::class,androidx.compose.foundation.ExperimentalFoundationApi::class)
 package com.zane.zanebox.ui
 
 import androidx.compose.animation.core.spring
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.waitForUpOrCancellation
@@ -99,35 +100,32 @@ private data class RuleCatalogEntry(val name:String,val url:String,val page:Stri
     LazyColumn(modifier.fillMaxSize().testTag("page_list"),state=listState,contentPadding=PaddingValues(start=16.dp,end=16.dp,top=4.dp,bottom=16.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
         if(reload!=null) {
             item(key="smart-apply-banner",contentType="smart-banner") {
-                Surface(color=MaterialTheme.colorScheme.primaryContainer,shape=MaterialTheme.shapes.medium,modifier=Modifier.fillMaxWidth().testTag("smart_apply_banner")) {
-                    Row(Modifier.fillMaxWidth().padding(horizontal=14.dp,vertical=10.dp),verticalAlignment=Alignment.CenterVertically) {
-                        Icon(Icons.Outlined.Info,null,Modifier.size(18.dp),tint=MaterialTheme.colorScheme.onPrimaryContainer)
-                        Spacer(Modifier.width(10.dp))
-                        Text(uiText("有未应用的配置修改，点击后生效"),Modifier.weight(1f),fontSize=13.sp,color=MaterialTheme.colorScheme.onPrimaryContainer)
-                        Spacer(Modifier.width(8.dp))
-                        Button(onClick=reload,contentPadding=PaddingValues(horizontal=12.dp,vertical=4.dp),modifier=Modifier.heightIn(min=32.dp).testTag("smart_apply_now")) {
-                            Text(uiText("应用修改"),fontSize=12.sp)
-                        }
-                    }
-                }
+                UiNotice(
+                    kind=NoticeKind.INFO,
+                    text=uiText("有未应用的配置修改，点击后生效"),
+                    actionLabel=uiText("应用修改"),
+                    actionTag="smart_apply_now",
+                    onAction=reload,
+                    modifier=Modifier.testTag("smart_apply_banner"),
+                )
             }
         }
         if(runtime.error.isNotBlank()) {
             item(key="smart-runtime-error",contentType="smart-banner") {
-                Surface(color=MaterialTheme.colorScheme.errorContainer,shape=MaterialTheme.shapes.medium,modifier=Modifier.fillMaxWidth().testTag("smart_runtime_error")) {
-                    Text(runtime.error,fontSize=12.sp,lineHeight=16.sp,color=MaterialTheme.colorScheme.onErrorContainer,modifier=Modifier.padding(horizontal=14.dp,vertical=10.dp))
-                }
+                UiNotice(
+                    kind=NoticeKind.ERROR,
+                    text=runtime.error,
+                    modifier=Modifier.testTag("smart_runtime_error"),
+                )
             }
         }
         if(configWarnings.isNotEmpty()) {
             item(key="smart-warnings-banner",contentType="smart-banner") {
-                UiCard(Modifier.testTag("smart_warnings_banner")) {
-                    Column(Modifier.fillMaxWidth().padding(horizontal=14.dp,vertical=10.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
-                        configWarnings.forEach { warning ->
-                            Text(warning,fontSize=12.sp,lineHeight=16.sp,color=skinWarning)
-                        }
-                    }
-                }
+                UiNotice(
+                    kind=NoticeKind.WARNING,
+                    text=configWarnings.joinToString("\n"),
+                    modifier=Modifier.testTag("smart_warnings_banner"),
+                )
             }
         }
         item(key="smart-rules-section",contentType="smart-section"){UiSection("路由规则")}
@@ -372,7 +370,16 @@ private fun SmartPolicyDetailPage(
     var confirmDeleteGroup by remember{mutableStateOf(false)}
     var appsOpen by remember{mutableStateOf(false)}
     var rawEditor by remember{mutableStateOf(false)}
+    var selectingRules by remember(serviceKey){mutableStateOf(false)}
+    var selectedRuleIndices by remember(serviceKey){mutableStateOf(emptySet<Int>())}
+    var confirmBatchDelete by remember{mutableStateOf(false)}
+    var batchBaseRules by remember{mutableStateOf("")}
+    var batchBaseUrl by remember{mutableStateOf("")}
+    var batchBaseUpdated by remember{mutableStateOf("")}
     var domainIndex by remember{mutableStateOf<Int?>(null)}
+    var domainBaseRules by remember{mutableStateOf("")}
+    var domainBaseUrl by remember{mutableStateOf("")}
+    var domainBaseUpdated by remember{mutableStateOf("")}
     var domainType by remember{mutableStateOf("DOMAIN-SUFFIX")}
     var domainValue by remember{mutableStateOf("")}
     var typePicker by remember{mutableStateOf(false)}
@@ -380,15 +387,56 @@ private fun SmartPolicyDetailPage(
     var domainError by remember{mutableStateOf("")}
     val domainTypes=listOf("DOMAIN" to "完整域名 · DOMAIN","DOMAIN-SUFFIX" to "域名后缀 · DOMAIN-SUFFIX","DOMAIN-KEYWORD" to "域名关键词 · DOMAIN-KEYWORD")
     val ruleLines=remember(rules){rules.lines()}
-    val visibleRuleIndices=remember(ruleLines){ruleLines.indices.filter{ruleLines[it].isNotBlank() && !ruleLines[it].trim().startsWith('#') && !ruleLines[it].trim().startsWith("//")}}
     val isRuleSetUrl=remember(url){url.substringBefore('#').substringBefore('?').lowercase().let{it.endsWith(".json") || it.endsWith(".srs")}}
+    val isStructuredRuleSet=remember(isRuleSetUrl,rules){isRuleSetUrl || rules.trimStart().startsWith("{")}
+    val visibleRuleIndices=remember(ruleLines){ruleLines.indices.filter{ruleLines[it].isNotBlank() && !ruleLines[it].trim().startsWith('#') && !ruleLines[it].trim().startsWith("//")}}
+    val currentUpdatedAt=data.setting("smartUpdated.$serviceKey")
+    LaunchedEffect(rules,url,currentUpdatedAt,isStructuredRuleSet) {
+        if(confirmBatchDelete) {
+            confirmBatchDelete=false
+            error="规则源已更新，已保留最新内容，请重新选择"
+        }
+        selectedRuleIndices=emptySet()
+        if(isStructuredRuleSet) selectingRules=false
+    }
+    fun effectiveDisplayRules(d:AppData):String {
+        val saved=d.setting("smartRules.$serviceKey")
+        return if(serviceKey in com.zane.zanebox.config.builtinSmartRuleFiles && d.setting("smartUrl.$serviceKey").isBlank() &&
+            (!d.settings.containsKey("smartRules.$serviceKey") || com.zane.zanebox.config.isBuiltinSmartRuleText(saved,bundled,serviceKey))) {
+            com.zane.zanebox.config.supportedBuiltinSmartRules(bundled)
+        } else saved
+    }
+    fun deleteRuleIndices(
+        indices:Set<Int>,
+        expectedRules:String=rules,
+        expectedUrl:String=url,
+        expectedUpdated:String=data.setting("smartUpdated.$serviceKey"),
+    ) {
+        if(indices.isEmpty())return
+        val baseLines=expectedRules.lines()
+        val nextRules=baseLines.filterIndexed{index,_->index !in indices}.joinToString("\n")
+        vm.edit(
+            onSaved={rules=nextRules;error="";selectedRuleIndices=emptySet();selectingRules=false;domainInput=false},
+            onError={error=it;domainError=it},
+            autoApply=false,
+        ) { d->
+            val currentDisplay=effectiveDisplayRules(d)
+            val currentUrl=d.setting("smartUrl.$serviceKey")
+            val currentIsStructured=currentUrl.substringBefore('#').substringBefore('?').lowercase().let{it.endsWith(".json") || it.endsWith(".srs")} || currentDisplay.trimStart().startsWith("{")
+            require(!currentIsStructured && currentUrl==expectedUrl && d.setting("smartUpdated.$serviceKey")==expectedUpdated && currentDisplay==expectedRules) {
+                "规则源已更新，已保留最新内容，请重新选择"
+            }
+            d.copy(settings=d.settings+("smartRules.$serviceKey" to nextRules))
+        }
+    }
     val compatibility=remember(serviceKey,rules,isRuleSetUrl,language){if(isRuleSetUrl)emptyList() else com.zane.zanebox.config.ConfigBuilder.ruleCompatibilityWarnings(serviceKey,rules){service,type->translateText("%s：此规则格式暂不支持 %s；该类条目保留但不参与匹配，其余有效规则仍生效",language,service,type)}}
     val busy by vm.busy.collectAsStateWithLifecycle()
     val scope=rememberCoroutineScope()
 
     fun editDomain(index:Int) {
         val match=ruleLines.getOrNull(index)?.let(::smartDomainRule)
-        domainIndex=index;domainType=match?.first ?: "DOMAIN-SUFFIX";domainValue=match?.second.orEmpty();domainError="";typePicker=true
+        domainIndex=index;domainBaseRules=rules;domainBaseUrl=url;domainBaseUpdated=data.setting("smartUpdated.$serviceKey")
+        domainType=match?.first ?: "DOMAIN-SUFFIX";domainValue=match?.second.orEmpty();domainError="";typePicker=true
     }
     fun validateUrlText(candidate:String):String? {
         if(candidate.isBlank())return null
@@ -531,6 +579,11 @@ private fun SmartPolicyDetailPage(
                                 if(fetching)CircularProgressIndicator(Modifier.size(22.dp),strokeWidth=2.dp)
                                 else Icon(Icons.Outlined.Download,uiText("获取并替换"),Modifier.size(20.dp),tint=skinSecondaryText)
                             }
+                            if(url.isNotBlank() || visibleRuleIndices.isNotEmpty()) {
+                                IconButton(onClick={confirmDeleteSource=true},enabled=!busy&&!fetching,modifier=Modifier.testTag("rule_source_delete")) {
+                                    Icon(Icons.Outlined.DeleteOutline,uiText("删除规则源"),Modifier.size(20.dp),tint=skinError)
+                                }
+                            }
                             Icon(Icons.Outlined.ChevronRight,null,Modifier.size(18.dp),tint=MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     },
@@ -561,14 +614,27 @@ private fun SmartPolicyDetailPage(
                 uiText("自定义规则 · %s 条",visibleRuleIndices.size),
                 translateTitle=false,
                 action={
-                    TextButton(
-                        onClick={editDomain(-1)},
-                        contentPadding=PaddingValues(horizontal=8.dp,vertical=0.dp),
-                        modifier=Modifier.heightIn(min=32.dp).testTag("rule_domain_add"),
-                    ) {
-                        Icon(Icons.Outlined.Add,null,Modifier.size(16.dp))
-                        Spacer(Modifier.width(2.dp))
-                        Text(uiText("添加"),fontSize=12.sp)
+                    Row(verticalAlignment=Alignment.CenterVertically) {
+                        if(visibleRuleIndices.isNotEmpty() && !rawEditor && !isStructuredRuleSet && !selectingRules) {
+                            TextButton(
+                                onClick={selectingRules=true;selectedRuleIndices=emptySet()},
+                                contentPadding=PaddingValues(horizontal=8.dp,vertical=0.dp),
+                                modifier=Modifier.heightIn(min=32.dp).testTag("rule_domain_multiselect"),
+                            ) {
+                                Text(uiText("多选"),fontSize=12.sp)
+                            }
+                        }
+                        if(!isStructuredRuleSet) {
+                            TextButton(
+                                onClick={editDomain(-1)},
+                                contentPadding=PaddingValues(horizontal=8.dp,vertical=0.dp),
+                                modifier=Modifier.heightIn(min=32.dp).testTag("rule_domain_add"),
+                            ) {
+                                Icon(Icons.Outlined.Add,null,Modifier.size(16.dp))
+                                Spacer(Modifier.width(2.dp))
+                                Text(uiText("添加"),fontSize=12.sp)
+                            }
+                        }
                     }
                 },
             )
@@ -596,6 +662,23 @@ private fun SmartPolicyDetailPage(
                 }
             }
         } else {
+            if(selectingRules && visibleRuleIndices.isNotEmpty()) {
+                item(key="rule-selection-bar",contentType="rule-selection-bar") {
+                    NodeSelectionBar(
+                        selecting=true,
+                        count=selectedRuleIndices.size,
+                        tag="rule_domain",
+                        onMode={selectingRules=false;selectedRuleIndices=emptySet()},
+                        onAll={selectedRuleIndices=if(selectedRuleIndices.size==visibleRuleIndices.size) emptySet() else visibleRuleIndices.toSet()},
+                        onDelete={
+                            batchBaseRules=rules
+                            batchBaseUrl=url
+                            batchBaseUpdated=currentUpdatedAt
+                            confirmBatchDelete=true
+                        },
+                    )
+                }
+            }
             itemsIndexed(visibleRuleIndices,key={_,index->"rule-row-$index"},contentType={_,_->"rule-row"}) { pos,index ->
                 val line=ruleLines[index]
                 val match=smartDomainRule(line)
@@ -605,22 +688,42 @@ private fun SmartPolicyDetailPage(
                     "DOMAIN-KEYWORD"->"关键词"
                     else->"原始"
                 }
+                val isChecked=index in selectedRuleIndices
                 UiGroupedCardSlice(first=pos==0,last=false) {
                     Row(
                         Modifier.fillMaxWidth()
-                            .clickable(onClick=if(match!=null)({editDomain(index)})else ({rawEditor=true}))
+                            .combinedClickable(
+                                onClick={
+                                    if(selectingRules && !isStructuredRuleSet)selectedRuleIndices=if(isChecked)selectedRuleIndices-index else selectedRuleIndices+index
+                                    else if(!isStructuredRuleSet && match!=null)editDomain(index) else rawEditor=true
+                                },
+                                onLongClick=if(isStructuredRuleSet) null else ({
+                                    selectingRules=true
+                                    selectedRuleIndices=selectedRuleIndices+index
+                                }),
+                            )
                             .testTag("rule_domain_$index")
                             .heightIn(min=48.dp)
                             .padding(horizontal=16.dp,vertical=10.dp),
                         verticalAlignment=Alignment.CenterVertically,
                     ) {
+                        if(selectingRules) {
+                            Checkbox(
+                                checked=isChecked,
+                                onCheckedChange={checked->selectedRuleIndices=if(checked)selectedRuleIndices+index else selectedRuleIndices-index},
+                                modifier=Modifier.testTag("rule_domain_check_$index"),
+                            )
+                            Spacer(Modifier.width(4.dp))
+                        }
                         Text(match?.second ?: line,Modifier.weight(1f),fontSize=14.sp,lineHeight=20.sp,fontWeight=FontWeight.Medium,maxLines=1,overflow=TextOverflow.Ellipsis)
                         Spacer(Modifier.width(8.dp))
                         Text(uiText(badge),fontSize=12.sp,lineHeight=16.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
-                        Spacer(Modifier.width(4.dp))
-                        Icon(Icons.Outlined.ChevronRight,null,Modifier.size(18.dp),tint=MaterialTheme.colorScheme.onSurfaceVariant)
+                        if(!selectingRules) {
+                            Spacer(Modifier.width(4.dp))
+                            Icon(Icons.Outlined.ChevronRight,null,Modifier.size(18.dp),tint=MaterialTheme.colorScheme.onSurfaceVariant)
+                        }
                     }
-                    HorizontalDivider(Modifier.padding(horizontal=16.dp),thickness=.5.dp,color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=.4f))
+                    HorizontalDivider(Modifier.padding(horizontal=16.dp),thickness=.5.dp,color=skinDivider)
                 }
             }
             item(key="rule-source-raw",contentType="rule-raw") {
@@ -645,6 +748,16 @@ private fun SmartPolicyDetailPage(
                 )
                 OutlinedButton(onClick=::loadCatalog,enabled=!busy&&!fetching,modifier=Modifier.fillMaxWidth().testTag("rule_catalog")) {
                     Icon(Icons.Outlined.Search,null);Spacer(Modifier.width(6.dp));Text(uiText("在线目录 / Karing 搜索"))
+                }
+                if(url.isNotBlank() || visibleRuleIndices.isNotEmpty()) {
+                    OutlinedButton(
+                        onClick={urlDialogOpen=false;confirmDeleteSource=true},
+                        enabled=!busy&&!fetching,
+                        colors=ButtonDefaults.outlinedButtonColors(contentColor=skinError),
+                        modifier=Modifier.fillMaxWidth().testTag("rule_source_url_delete"),
+                    ) {
+                        Icon(Icons.Outlined.DeleteOutline,null,Modifier.size(18.dp));Spacer(Modifier.width(6.dp));Text(uiText("删除规则源"))
+                    }
                 }
                 if(urlDialogError.isNotBlank())Text(uiText(urlDialogError),fontSize=12.sp,color=MaterialTheme.colorScheme.error)
             }
@@ -691,7 +804,10 @@ private fun SmartPolicyDetailPage(
                 if(value.isBlank() || value.any{it==',' || it.isWhitespace()})domainError="请输入单个域名或关键词，不需要填写规则前缀"
                 else {
                     val index=domainIndex ?: -1
-                    val lines=ruleLines.toMutableList()
+                    val baseRules=domainBaseRules
+                    val baseUrl=domainBaseUrl
+                    val baseUpdated=domainBaseUpdated
+                    val lines=baseRules.lines().toMutableList()
                     val tail=lines.getOrNull(index)?.split(',')?.drop(2).orEmpty()
                     val line=(listOf(domainType,value)+tail).joinToString(",")
                     if(index in lines.indices)lines[index]=line else lines.add(line)
@@ -701,12 +817,31 @@ private fun SmartPolicyDetailPage(
                         onError={domainError=it},
                         autoApply=false,
                     ) { d->
+                        val currentDisplay=effectiveDisplayRules(d)
+                        val currentUrl=d.setting("smartUrl.$serviceKey")
+                        val currentIsStructured=currentUrl.substringBefore('#').substringBefore('?').lowercase().let{it.endsWith(".json") || it.endsWith(".srs")} || currentDisplay.trimStart().startsWith("{")
+                        require(!currentIsStructured && currentUrl==baseUrl && d.setting("smartUpdated.$serviceKey")==baseUpdated && currentDisplay==baseRules) {
+                            "规则源已更新，已保留最新内容，请重新选择"
+                        }
                         d.copy(settings=d.settings+("smartRules.$serviceKey" to nextRules))
                     }
                 }
             },enabled=!busy,modifier=Modifier.testTag("rule_domain_confirm")){Text(uiText(if(domainIndex==-1)"添加" else "替换"))}
         },
-        dismissButton={TextButton(onClick={domainInput=false}){Text(uiText("取消"))}},
+        dismissButton={
+            Row {
+                val editingIndex=domainIndex ?: -1
+                if(editingIndex in domainBaseRules.lines().indices) {
+                    TextButton(
+                        onClick={deleteRuleIndices(setOf(editingIndex),domainBaseRules,domainBaseUrl,domainBaseUpdated)},
+                        enabled=!busy,
+                        colors=ButtonDefaults.textButtonColors(contentColor=skinError),
+                        modifier=Modifier.testTag("rule_domain_delete"),
+                    ){Text(uiText("删除"))}
+                }
+                TextButton(onClick={domainInput=false}){Text(uiText("取消"))}
+            }
+        },
     )
 
     if(catalogOpen)UiAlertDialog(
@@ -733,6 +868,16 @@ private fun SmartPolicyDetailPage(
             }
         },
         confirmButton={TextButton(onClick={catalogOpen=false}){Text(uiText("关闭"))}},
+    )
+
+    if(confirmBatchDelete)UiAlertDialog(
+        onDismissRequest={confirmBatchDelete=false},
+        title={Text(uiText("批量删除规则？"))},
+        text={Text(uiText("确认删除已选中的 %s 条规则？",selectedRuleIndices.size))},
+        confirmButton={
+            TextButton(onClick={confirmBatchDelete=false;deleteRuleIndices(selectedRuleIndices,batchBaseRules,batchBaseUrl,batchBaseUpdated)},enabled=!busy,modifier=Modifier.testTag("rule_domain_batch_delete_confirm")){Text(uiText("删除"))}
+        },
+        dismissButton={TextButton(onClick={confirmBatchDelete=false}){Text(uiText("取消"))}},
     )
 
     if(confirmDeleteSource)UiAlertDialog(

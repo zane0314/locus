@@ -73,6 +73,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { data.map { value -> value.groups.map { group -> listOf(group.id,group.enabled,group.subscriptionUrl,group.updatedAt,SubscriptionOptions.signature(group.options)) } }.distinctUntilChanged().drop(1).collect { withContext(Dispatchers.IO) { SubscriptionScheduler.reconcile(getApplication(),store.snapshot()) } } }
         viewModelScope.launch { service.events.collect { message.value = it;reloadRequests.trySend(Unit) } }
         viewModelScope.launch { service.testResults.collect { reloadRequests.trySend(Unit) } }
+        viewModelScope.launch { service.nodeStatusUpdates.collect { reloadRequests.trySend(Unit) } }
     }
     fun task(onError:(String)->Unit={},block: suspend () -> Unit) { viewModelScope.launch {
         taskCount++; busy.value = true

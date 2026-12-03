@@ -4,8 +4,11 @@ import kotlinx.coroutines.*
 
 /** Reserve lifecycle operations synchronously; idle bindings never own the process-global native platform. */
 internal class RuntimeResources {
+    private val exceptionHandler=CoroutineExceptionHandler { _, error ->
+        runCatching { android.util.Log.e("LinksRuntime","uncaught coroutine failure",error) }
+    }
     private val job=SupervisorJob()
-    val scope=CoroutineScope(job+Dispatchers.IO)
+    val scope=CoroutineScope(job+Dispatchers.IO+exceptionHandler)
     private var initialization:Deferred<Unit>?=null
     private var closing:Job?=null
     @Synchronized fun initialize(block:suspend ()->Unit):Deferred<Unit> {

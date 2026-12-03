@@ -29,6 +29,10 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
     val data:StateFlow<AppData> = state
     @Volatile private var cache:Cache?=null
     init { setWriteAheadLoggingEnabled(true);if(autoLoad)reload() }
+    override fun onConfigure(db:SQLiteDatabase) {
+        super.onConfigure(db)
+        db.execPerConnectionSQL("PRAGMA busy_timeout = 5000",null)
+    }
     override fun onCreate(db:SQLiteDatabase) {
         db.execSQL("CREATE TABLE IF NOT EXISTS state(id INTEGER PRIMARY KEY CHECK(id=1),payload TEXT NOT NULL,revision INTEGER NOT NULL,status_revision INTEGER NOT NULL DEFAULT 0,kv_revision INTEGER NOT NULL DEFAULT 0)")
         db.execSQL("CREATE TABLE IF NOT EXISTS sequence(id INTEGER PRIMARY KEY CHECK(id=1),value INTEGER NOT NULL)")

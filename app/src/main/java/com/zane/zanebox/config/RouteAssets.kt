@@ -81,8 +81,12 @@ private fun sha256Hex(text: String): String =
 
 internal fun isBuiltinSmartRuleText(value: String, bundled: String, serviceKey: String = ""): Boolean {
     fun normalized(text: String) = text.replace("\r\n", "\n").trim()
+    fun sortedNonBlankLines(text: String) = text.replace("\r\n", "\n").lines().map { it.trim() }.filter { it.isNotEmpty() }.sorted()
     val norm = normalized(value)
-    if (norm == normalized(bundled) || norm == normalized(supportedBuiltinSmartRules(bundled))) return true
+    val supported = supportedBuiltinSmartRules(bundled)
+    if (norm == normalized(bundled) || norm == normalized(supported)) return true
+    val sorted = sortedNonBlankLines(norm)
+    if (sorted == sortedNonBlankLines(bundled) || sorted == sortedNonBlankLines(supported)) return true
     return serviceKey.isNotEmpty() && sha256Hex(norm) in legacyBuiltinSmartRuleHashes[serviceKey].orEmpty()
 }
 

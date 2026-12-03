@@ -44,7 +44,7 @@ import org.json.JSONObject
     UiCard {
         rows.forEachIndexed {i,r->
             UiRow(r[1] as String,r[2] as String,onClick={onOpen(r[0] as String)},modifier=Modifier.testTag(r[4] as String),iconRes=r[3] as Int,minHeight=58.dp,titleSize=14.sp,chevron=true)
-            if(i<rows.lastIndex)HorizontalDivider(Modifier.padding(start=50.dp,end=16.dp),thickness=.5.dp,color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=.5f))
+            if(i<rows.lastIndex)HorizontalDivider(Modifier.padding(start=50.dp,end=16.dp),thickness=.5.dp,color=skinDivider)
         }
     }
 }
@@ -122,26 +122,67 @@ import org.json.JSONObject
         "rules"->{
             val listState=LocalUiListState.current ?: androidx.compose.foundation.lazy.rememberLazyListState()
             val rulesById=remember(data.rules){data.rules.associateBy{it.id}}
+            var selectingRules by remember { mutableStateOf(false) }
+            var selectedRules by remember { mutableStateOf(emptySet<Long>()) }
+            LaunchedEffect(data.rules) { selectedRules=selectedRules.intersect(data.rules.map{it.id}.toSet()) }
             val drags=listOf(true,false).associate { front -> front to key(front) {
                 rememberDragSort(data.rules.filter{it.prioritize==front}.sortedBy{it.order}.map{"rule-${it.id}"},listState){vm.reorderRules(front,it.map{key->key.toString().substringAfterLast('-').toLong()})}
             } }
-            UiPageList("路由规则",onDismiss,action={IconButton(onClick={ruleEdit(null)},modifier=Modifier.testTag("add_rule")){Icon(Icons.Outlined.Add,"添加规则")};UiMenu(listOf("重置全部规则" to {confirmation="删除全部路由规则？" to {vm.edit { it.copy(rules=emptyList()) } }},"管理路由资产" to {open("assets")}),"rules_menu")},state=listState) {
+            UiPageList("路由规则",onDismiss,action={
+                if(data.rules.isNotEmpty() && !selectingRules)TextButton(onClick={selectingRules=true;selectedRules=emptySet()},modifier=Modifier.testTag("rules_multiselect")){Text(uiText("多选"),fontSize=12.sp)}
+                IconButton(onClick={ruleEdit(null)},modifier=Modifier.testTag("add_rule")){Icon(Icons.Outlined.Add,"添加规则")}
+                UiMenu(listOf("重置全部规则" to {confirmation="删除全部路由规则？" to {vm.edit { it.copy(rules=emptyList()) };selectingRules=false;selectedRules=emptySet() }},"管理路由资产" to {open("assets")}),"rules_menu")
+            },state=listState) {
+            if(selectingRules && data.rules.isNotEmpty())item {
+                NodeSelectionBar(
+                    selecting=true,
+                    count=selectedRules.size,
+                    tag="rules",
+                    onMode={selectingRules=false;selectedRules=emptySet()},
+                    onAll={selectedRules=if(selectedRules.size==data.rules.size) emptySet() else data.rules.map{it.id}.toSet()},
+                    onDelete={
+                        val ids=selectedRules
+                        confirmation=t("删除选中的 %s 条路由规则？",ids.size) to {
+                            vm.edit { d -> d.copy(rules=d.rules.filter { it.id !in ids }) }
+                            selectedRules=emptySet()
+                            selectingRules=false
+                        }
+                    },
+                )
+            }
             if(data.rules.isEmpty())item{UiRow("暂无路由规则","点击右上角添加规则")}
             listOf(true,false).forEach { front->
                 item{UiSection(if(front)"前置路由规则" else "后置路由规则")}
             val drag=drags.getValue(front)
-            items(drag.order.mapNotNull{rulesById[it.toString().substringAfterLast('-').toLong()]},key={"rule-${it.id}"}){r->UiCard(Modifier.animateItem(placementSpec=if(drag.dragging=="rule-${r.id}")null else spring()).then(drag.modifier("rule-${r.id}"))){
-                UiRow(r.name,targetLabel(r.outbound,data),Icons.Outlined.AccountTree,onClick={ruleEdit(r)},translateTitle=false,translateSubtitle=false,modifier=Modifier.testTag("rule_${r.id}"),trailing={UiSwitch(r.enabled,{value->vm.edit{d->d.copy(rules=d.rules.map{if(it.id==r.id)it.copy(enabled=value)else it})}})})
-                Row(Modifier.fillMaxWidth(), horizontalArrangement=Arrangement.End) {
-                    UiMenu(listOf(
-                        "编辑" to {ruleEdit(r)},
-                        "删除" to {
-                            confirmation=t("删除规则 %s？",r.name) to {
-                                vm.edit{d->d.copy(rules=d.rules.filter{it.id!=r.id})}
+            items(drag.order.mapNotNull{rulesById[it.toString().substringAfterLast('-').toLong()]},key={"rule-${it.id}"}){r->
+                val isChecked=r.id in selectedRules
+                UiCard(Modifier.animateItem(placementSpec=if(drag.dragging=="rule-${r.id}")null else spring()).then(if(selectingRules)Modifier else drag.modifier("rule-${r.id}")),selected=selectingRules && isChecked){
+                UiRow(
+                    r.name,
+                    targetLabel(r.outbound,data),
+                    Icons.Outlined.AccountTree,
+                    onClick={if(selectingRules)selectedRules=if(isChecked)selectedRules-r.id else selectedRules+r.id else ruleEdit(r)},
+                    translateTitle=false,
+                    translateSubtitle=false,
+                    modifier=Modifier.testTag("rule_${r.id}"),
+                    trailing={
+                        Row(verticalAlignment=Alignment.CenterVertically) {
+                            if(selectingRules) {
+                                Checkbox(checked=isChecked,onCheckedChange={checked->selectedRules=if(checked)selectedRules+r.id else selectedRules-r.id},modifier=Modifier.testTag("rule_check_${r.id}"))
+                            } else {
+                                UiSwitch(r.enabled,{value->vm.edit{d->d.copy(rules=d.rules.map{if(it.id==r.id)it.copy(enabled=value)else it})}})
+                                UiMenu(listOf(
+                                    "编辑" to {ruleEdit(r)},
+                                    "删除" to {
+                                        confirmation=t("删除规则 %s？",r.name) to {
+                                            vm.edit{d->d.copy(rules=d.rules.filter{it.id!=r.id})}
+                                        }
+                                    }
+                                ),"rule_menu_${r.id}")
                             }
                         }
-                    ))
-                }
+                    },
+                )
             }}
             }
             item{UiCard{UiRow("管理路由资产","本地 GeoIP / Geosite 与规则集",Icons.Outlined.Storage,onClick={open("assets")})}}
@@ -177,8 +218,17 @@ import org.json.JSONObject
         "panel"->LocalPanelDialog(vm,onDismiss)
         "logs"->{val logs by vm.service.logs.collectAsStateWithLifecycle();LaunchedEffect(Unit){vm.service.refreshLogs()}
             UiPageList("日志",onDismiss,action={UiMenu(listOf("刷新" to {vm.service.refreshLogs()},"分享日志" to {share(logs.joinToString("\n"))},"发送 logcat" to {vm.service.systemLogs()},"清空日志" to {confirmation="清空当前运行日志？" to {vm.service.clearLogs()}}),"log_menu")}){
-                if(logs.isEmpty())item{Text(uiText("暂无日志"))}
-                items(logs){androidx.compose.foundation.text.selection.SelectionContainer{Text(it,style=MaterialTheme.typography.bodySmall)}}
+                if(logs.isEmpty())item{Text(uiText("暂无日志"),fontSize=14.sp,color=skinSecondaryText)}
+                items(logs){ line ->
+                    val logColor=when {
+                        line.contains("ERROR",ignoreCase=true) || line.contains("FATAL",ignoreCase=true) || line.contains(" E/") -> skinError
+                        line.contains("WARN",ignoreCase=true) || line.contains(" W/") -> skinWarning
+                        else -> skinOnSurface
+                    }
+                    androidx.compose.foundation.text.selection.SelectionContainer{
+                        Text(line,fontSize=12.sp,lineHeight=17.sp,fontFamily=androidx.compose.ui.text.font.FontFamily.Monospace,color=logColor)
+                    }
+                }
             }
         }
         "routing-probe","site-cards","ruleset-preview","penetration","geo-status"->UiDiagnostics(page,data,vm,onDismiss)

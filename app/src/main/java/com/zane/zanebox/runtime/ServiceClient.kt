@@ -48,6 +48,8 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
     private val switchGate=SwitchTestGate()
     private val event=MutableSharedFlow<String>(extraBufferCapacity=32)
     val events:SharedFlow<String> = event
+    private val nodeStatusEvent=MutableSharedFlow<Unit>(extraBufferCapacity=8)
+    val nodeStatusUpdates:SharedFlow<Unit> = nodeStatusEvent
     private val tests=MutableStateFlow<Map<Long,Int>>(emptyMap())
     val testResults:StateFlow<Map<Long,Int>> = tests
     private val testingState=MutableStateFlow<Set<Long>>(emptySet())
@@ -97,7 +99,7 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
             if(next.state==2 && !wasConnected && targetClass==null && com.zane.zanebox.ZaneApplication.mainProcess)com.zane.zanebox.subscription.SubscriptionScheduler.onConnectionChanged(context,true)
             wasConnected=next.state==2
         } } }
-        override fun onEvent(kind:String,payload:String) {synchronized(bindingLock) {if(epoch!=bindingEpoch.get())return;when(kind) {
+        override fun onEvent(kind:String,payload:String) {synchronized(bindingLock) {if(epoch!=bindingEpoch.get())return;runCatching {when(kind) {
             "foregroundReady" -> foregroundAwaiter?.takeIf {it.first==payload}?.second?.complete(Unit)
             "autoSelection" -> autoNodeId.value=payload.toLongOrNull() ?: 0L
             "chainSelections" -> chainSelectionState.value=payload
@@ -118,6 +120,7 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
                 initialTesting.complete(Unit)
             }
             "assetInstalled" -> { assetState.value++;event.tryEmit(payload) }
+            "nodeStatusUpdated" -> { nodeStatusEvent.tryEmit(Unit) }
             "logs" -> { val a=JSONArray(payload);logState.value=(0 until a.length()).map { a.getString(it) } }
             "ip" -> ipState.value=payload
             "traffic" -> trafficState.value=payload
@@ -130,7 +133,7 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
             "stun" -> stunState.value=payload
             "restored" -> { event.tryEmit("备份已恢复");val o=JSONObject(payload);if(o.optBoolean("modeChanged"))submit { ensureMode();if(o.optBoolean("running"))startRemote() } }
             else -> event.tryEmit(payload)
-        } } }
+        } } } }
     }
     private val connection=object:ServiceConnection {
         override fun onServiceConnected(name:ComponentName,service:IBinder) {

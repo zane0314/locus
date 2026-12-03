@@ -8,6 +8,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
 import androidx.compose.ui.layout.LocalPinnableContainer
@@ -19,7 +20,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 
 /** Keep gesture frames in memory; persist one order only when the finger is released. */
-internal class DragSortState(private val list:LazyListState,private val scope:CoroutineScope,private val edge:Float) {
+internal class DragSortState(private val list:LazyListState,private val scope:CoroutineScope,private val edge:Float,private val onHaptic:(LocusHaptic)->Unit={}) {
     var order by mutableStateOf<List<Any>>(emptyList());private set
     var dragging by mutableStateOf<Any?>(null);private set
     var canMove:(Any,Any)->Boolean={_,_->true}
@@ -34,6 +35,7 @@ internal class DragSortState(private val list:LazyListState,private val scope:Co
     private fun start(key:Any,container:PinnableContainer?) {
         val item=list.layoutInfo.visibleItemsInfo.firstOrNull{it.key==key} ?: return
         scroll?.cancel();pinned?.release();pinned=container?.pin();dragging=key;startTop=item.offset.toFloat();itemSize=item.size;distance=0f
+        onHaptic(LocusHaptic.GESTURE_START)
         scroll=scope.launch {
             while(isActive && dragging!=null) {
                 withFrameNanos { }
@@ -59,7 +61,7 @@ internal class DragSortState(private val list:LazyListState,private val scope:Co
                 (order.indexOf(other.key)<from && center<=other.offset+other.size/2))
         }
         val target=candidates.lastOrNull{order.indexOf(it.key)>from} ?: candidates.firstOrNull()
-        if(target!=null)order=order.toMutableList().apply { add(indexOf(target.key),removeAt(from)) }
+        if(target!=null) { order=order.toMutableList().apply { add(indexOf(target.key),removeAt(from)) };onHaptic(LocusHaptic.DRAG_STEP) }
     }
     private fun finish() {
         val changed=order!=original
@@ -81,21 +83,27 @@ internal class DragSortState(private val list:LazyListState,private val scope:Co
             customActions=listOfNotNull(
                 order.getOrNull(index-1)?.takeIf{canMove(key,it)}?.let{CustomAccessibilityAction(previous){moveAccessible(key,-1)}},
                 order.getOrNull(index+1)?.takeIf{canMove(key,it)}?.let{CustomAccessibilityAction(next){moveAccessible(key,1)}})
-        }.zIndex(if(dragging==key)1f else 0f).graphicsLayer {
-        if(dragging==key)translationY=startTop+distance-(list.layoutInfo.visibleItemsInfo.firstOrNull{it.key==key}?.offset ?: startTop.toInt())
-        else translationY=0f
-    }.pointerInput(this,key) {
-        detectDragGesturesAfterLongPress(onDragStart={start(key,container)},onDragEnd=::finish,onDragCancel=::cancel) { change,amount ->
-            change.consume();distance+=amount.y;move()
+        }.zIndex(if(dragging==key)1f else 0f).pointerInput(this,key) {
+            detectDragGesturesAfterLongPress(onDragStart={start(key,container)},onDragEnd=::finish,onDragCancel=::cancel) { change,amount ->
+                change.consume();distance+=amount.y;move()
+            }
+        }.graphicsLayer {
+            val active=dragging==key
+            if(active) {
+                translationY=startTop+distance-(list.layoutInfo.visibleItemsInfo.firstOrNull{it.key==key}?.offset ?: startTop.toInt())
+                scaleX=1.02f;scaleY=1.02f
+            } else {
+                translationY=0f;scaleX=1f;scaleY=1f
+            }
         }
-    }
     }
 }
 
 @Composable internal fun rememberDragSort(keys:List<Any>,list:LazyListState,canMove:(Any,Any)->Boolean={_,_->true},onDrop:(List<Any>)->Unit):DragSortState {
     val scope=rememberCoroutineScope()
+    val view=LocalView.current
     val edge=with(LocalDensity.current){48.dp.toPx()}
-    val state=remember(list,scope,edge){DragSortState(list,scope,edge).also{it.sync(keys)}}
+    val state=remember(list,scope,edge,view){DragSortState(list,scope,edge){performLocusHaptic(view,it)}.also{it.sync(keys)}}
     SideEffect {state.canMove=canMove;state.onDrop=onDrop}
     LaunchedEffect(keys){state.sync(keys)}
     DisposableEffect(state){onDispose{state.cancel()}}

@@ -47,8 +47,11 @@ internal fun AppData.reorderRules(front:Boolean,requested:List<Long>):AppData {
     return copy(rules=rules.map{orders[it.id]?.let{order->it.copy(order=order)} ?:it})
 }
 
-internal fun nodeTestLabel(node:Node):String =
-    com.zane.zanebox.core.RustCore.callString("nodeTestLabel", JSONObject().put("status", node.status).put("ping", node.ping))
+internal fun nodeTestLabel(node:Node):String = when {
+    node.status==1 || node.ping==-2 -> "失败"
+    node.ping>=0 -> "${node.ping} ms"
+    else -> "未测试"
+}
 /** Lowest successful latency of the target's candidates; null for targets without nodes (off/direct/block). */
 internal fun targetLatencyLabel(data:com.zane.zanebox.data.AppData,target:String,testing:Set<Long> = emptySet()):String? =
     com.zane.zanebox.core.RustCore.callNullableString(

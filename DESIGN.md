@@ -81,7 +81,7 @@ Locus uses a disciplined **4-tier type scale** (`20sp` / `17sp` / `14sp` / `12sp
    - `自动选择` (`home_auto`) places its `RadioButton` on the **left**, aligned on the exact same vertical axis as node rows.
    - Node rows (`minHeight = 60dp`) use crisp `1dp` / `0.5dp` cards with a left accent indicator when selected, 3-tier semantic latency colors across all skins, and compact secondary action icons (`node_info_<id>`, `node_menu_<id>`).
 5. **Compose-Native Toggle (`UiSwitch`)**:
-   - Pure Compose M3-styled track (`40dp × 22dp`) and animated thumb (`16dp`) centered inside an exact `48dp × 36dp` accessible `Role.Switch` container—eliminating legacy Holo/Material1 `android.widget.Switch` artifacts.
+   - Pure Compose M3-styled track (`40dp × 22dp`, off-track color sourced from `ZaneSkinPalette.switchTrackOff`) and spring-animated thumb (`14dp` off / `18dp` on, `+4dp` horizontal press stretch) centered inside an exact `48dp × 36dp` accessible `Role.Switch` container—eliminating legacy Holo/Material1 `android.widget.Switch` artifacts.
 6. **Bottom Navigation (`WhiteNavigation`)**:
    - `56dp` compact bar above `navigationBarsPadding()` with `1dp` top hairline divider and subtle pill highlight behind the active icon.
 
@@ -90,4 +90,4 @@ Locus uses a disciplined **4-tier type scale** (`20sp` / `17sp` / `14sp` / `12sp
 ## 5. Layout, Motion & Test-Clock Discipline
 
 - **Page Padding**: `16dp` horizontal content margins; `8dp` vertical rhythm between list items; `24dp` bottom scroll clearance so the final item (`factory_reset`) clears `subpage_list` at both `1.0x` and `2.0x` font scales.
-- **Deterministic Finite Motion**: State transitions (connection status color, switch thumb offset, card border) use `180ms` finite `tween` animations. Infinite loop animations (`rememberInfiniteTransition`) are strictly forbidden so Jetpack Compose `waitForIdle()` test synchronization never blocks.
+- **Deterministic Finite Motion**: State transitions use centralized finite spring tokens (`ZaneMotion.fastSpatial` / `defaultSpatial` / `fastEffects` / `defaultEffects`, stiffness `>= 700`, damping `0.9–1.0`) settling under `300ms`. Infinite loop animations (`rememberInfiniteTransition`) are strictly forbidden so Jetpack Compose `waitForIdle()` test synchronization never blocks.

@@ -2,12 +2,17 @@
 package com.zane.zanebox.ui
 
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
 import androidx.compose.animation.core.animateDpAsState
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.selectableGroup
@@ -25,16 +30,20 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Rect
+import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.Path
 import androidx.compose.ui.graphics.RectangleShape
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.painter.Painter
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.*
 import androidx.compose.ui.semantics.testTagsAsResourceId
@@ -63,51 +72,122 @@ internal val LocalUiReload=staticCompositionLocalOf<(() -> Unit)?> { null }
     }
 }
 
+internal enum class NoticeKind { INFO, WARNING, ERROR }
+
+@Composable internal fun UiNotice(
+    kind:NoticeKind,
+    text:String,
+    modifier:Modifier=Modifier,
+    icon:ImageVector=when(kind){NoticeKind.ERROR->Icons.Outlined.ErrorOutline;NoticeKind.WARNING->Icons.Outlined.WarningAmber;NoticeKind.INFO->Icons.Outlined.Info},
+    actionLabel:String?=null,
+    actionTag:String?=null,
+    onAction:(()->Unit)?=null,
+) {
+    val accent=when(kind) {
+        NoticeKind.ERROR -> skinError
+        NoticeKind.WARNING -> skinWarning
+        NoticeKind.INFO -> skinPrimary
+    }
+    val bg=when {
+        kind==NoticeKind.INFO && skinPalette.name=="miro" -> skinSelectedSurface
+        else -> accent.copy(alpha=if(skinPalette.dark) .14f else .10f)
+    }
+    val border=when {
+        kind==NoticeKind.INFO && skinPalette.name=="miro" -> Color(0xFFE2CE7A)
+        else -> accent.copy(alpha=.32f)
+    }
+    Surface(
+        color=bg,
+        shape=MaterialTheme.shapes.medium,
+        border=BorderStroke(1.dp,border),
+        modifier=modifier.fillMaxWidth(),
+    ) {
+        Row(Modifier.fillMaxWidth().padding(horizontal=14.dp,vertical=10.dp),verticalAlignment=Alignment.CenterVertically) {
+            Icon(icon,null,Modifier.size(18.dp),tint=accent)
+            Spacer(Modifier.width(10.dp))
+            Text(text,Modifier.weight(1f),fontSize=12.sp,lineHeight=16.sp,color=skinOnSurface)
+            if(actionLabel!=null && onAction!=null) {
+                Spacer(Modifier.width(8.dp))
+                val interaction=remember { MutableInteractionSource() }
+                Button(
+                    onClick=onAction,
+                    interactionSource=interaction,
+                    contentPadding=PaddingValues(horizontal=12.dp,vertical=4.dp),
+                    modifier=Modifier.heightIn(min=34.dp).pressScale(interaction).then(if(actionTag!=null)Modifier.testTag(actionTag) else Modifier),
+                ) {
+                    Text(actionLabel,fontSize=12.sp,fontWeight=FontWeight.SemiBold)
+                }
+            }
+        }
+    }
+}
+
 @Composable internal fun ApplyChangesRow(onReload:()->Unit,modifier:Modifier=Modifier) {
     Surface(color=MaterialTheme.colorScheme.surface) {
-        Row(modifier.fillMaxWidth().clickable(onClick=onReload).padding(horizontal=16.dp,vertical=8.dp),verticalAlignment=Alignment.CenterVertically) {
-            Text(uiText("重载代理服务以应用修改"),Modifier.weight(1f),fontSize=14.sp)
-            Spacer(Modifier.width(12.dp))
-            Button(onClick=onReload,modifier=Modifier.testTag("apply_changes")){Text(uiText("重启服务"))}
+        Box(modifier.fillMaxWidth().clickable(onClick=onReload).padding(horizontal=16.dp,vertical=8.dp)) {
+            UiNotice(
+                kind=NoticeKind.INFO,
+                text=uiText("重载代理服务以应用修改"),
+                actionLabel=uiText("重启服务"),
+                actionTag="apply_changes",
+                onAction=onReload,
+            )
         }
     }
 }
 
 /** Pure Compose M3-styled switch inside an exact 48x36dp accessible target. */
 @Composable internal fun UiSwitch(checked:Boolean,onCheckedChange:((Boolean)->Unit)?,modifier:Modifier=Modifier,enabled:Boolean=true) {
+    val view=LocalView.current
+    val interaction=remember { MutableInteractionSource() }
+    val pressed by interaction.collectIsPressedAsState()
     val primary=MaterialTheme.colorScheme.primary
-    val dark=MaterialTheme.colorScheme.onSurface.luminance()>.5f
+    val dark=skinPalette.dark
     val targetTrack=when {
         checked && enabled -> primary
         checked -> primary.copy(alpha=.45f)
-        dark -> androidx.compose.ui.graphics.Color(0xFF2E3138)
-        else -> androidx.compose.ui.graphics.Color(0xFFD5D8DF)
+        else -> skinPalette.switchTrackOff
     }
     val targetThumb=when {
         checked -> MaterialTheme.colorScheme.onPrimary
-        dark -> androidx.compose.ui.graphics.Color(0xFFA0A5B1)
-        else -> androidx.compose.ui.graphics.Color.White
+        dark -> Color(0xFFA8AEBA)
+        else -> Color.White
     }
-    val trackColor by animateColorAsState(targetTrack,tween(160),label="switchTrack")
-    val thumbColor by animateColorAsState(targetThumb,tween(160),label="switchThumb")
-    val thumbOffset by animateDpAsState(if(checked)20.dp else 3.dp,tween(160),label="switchOffset")
+    val trackColor by animateColorAsState(targetTrack,ZaneMotion.fastEffects(),label="switchTrack")
+    val thumbColor by animateColorAsState(targetThumb,ZaneMotion.fastEffects(),label="switchThumb")
+    val thumbHeight by animateDpAsState(if(checked)18.dp else 14.dp,ZaneMotion.fastSpatial(),label="switchThumbH")
+    val thumbWidth by animateDpAsState((if(checked)18.dp else 14.dp)+(if(pressed && enabled)4.dp else 0.dp),ZaneMotion.fastSpatial(),label="switchThumbW")
+    val targetOffset=if(checked)(40.dp - thumbWidth - 2.dp) else 3.dp
+    val thumbOffset by animateDpAsState(targetOffset,ZaneMotion.fastSpatial(),label="switchOffset")
     Box(
         modifier.size(width=48.dp,height=36.dp).then(
             if(onCheckedChange==null)Modifier.semantics {
                 role=Role.Switch
                 toggleableState=if(checked)androidx.compose.ui.state.ToggleableState.On else androidx.compose.ui.state.ToggleableState.Off
-            } else Modifier.toggleable(checked,enabled=enabled,role=Role.Switch,onValueChange=onCheckedChange)
+            } else Modifier.toggleable(
+                value=checked,
+                interactionSource=interaction,
+                indication=null,
+                enabled=enabled,
+                role=Role.Switch,
+                onValueChange={ next ->
+                    performLocusHaptic(view,if(next)LocusHaptic.TOGGLE_ON else LocusHaptic.TOGGLE_OFF)
+                    onCheckedChange(next)
+                },
+            )
         ),
         contentAlignment=Alignment.Center,
     ) {
+        val trackBorder=if(!checked && dark) Modifier.border(1.dp,skinDivider,RoundedCornerShape(12.dp)) else Modifier
         Box(
             Modifier.size(width=40.dp,height=22.dp)
-                .background(trackColor,RoundedCornerShape(11.dp)),
+                .background(trackColor,RoundedCornerShape(11.dp))
+                .then(trackBorder),
             contentAlignment=Alignment.CenterStart,
         ) {
             Box(
-                Modifier.offset(x=thumbOffset).size(16.dp)
-                    .background(thumbColor,CircleShape)
+                Modifier.offset(x=thumbOffset).size(width=thumbWidth,height=thumbHeight)
+                    .background(thumbColor,RoundedCornerShape(9.dp))
             )
         }
     }
@@ -115,15 +195,42 @@ internal val LocalUiReload=staticCompositionLocalOf<(() -> Unit)?> { null }
 
 @Composable internal fun UiCard(modifier:Modifier=Modifier,selected:Boolean=false, content:@Composable ColumnScope.()->Unit) {
     val linear=skinPalette.name!="prism"
-    val borderColor=when {
-        selected && linear -> skinPrimary.copy(alpha=.7f)
-        linear -> skinDivider
-        else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha=.5f)
-    }
+    val borderColor by animateColorAsState(
+        when {
+            selected && linear -> skinPrimary.copy(alpha=.7f)
+            linear -> skinDivider
+            else -> MaterialTheme.colorScheme.outlineVariant.copy(alpha=.5f)
+        },
+        ZaneMotion.fastEffects(),
+        label="cardBorder",
+    )
+    val bgColor by animateColorAsState(
+        if(selected)skinSelectedSurface else MaterialTheme.colorScheme.surface,
+        ZaneMotion.fastEffects(),
+        label="cardBg",
+    )
+    val accentAlpha by animateFloatAsState(if(selected && linear)1f else 0f,ZaneMotion.fastEffects(),label="cardAccent")
+    val accentColor=skinPrimary
     val borderWidth=if(linear)1.dp else .5.dp
-    Surface(modifier.fillMaxWidth(),shape=MaterialTheme.shapes.large,
-        color=if(selected)skinSelectedSurface else MaterialTheme.colorScheme.surface,
-        border=BorderStroke(borderWidth,borderColor)) {
+    Surface(
+        modifier.fillMaxWidth().drawWithContent {
+            drawContent()
+            if(accentAlpha>0.01f) {
+                val inset=8.dp.toPx()
+                val barW=3.dp.toPx()
+                val h=(size.height - inset * 2f).coerceAtLeast(8.dp.toPx())
+                drawRoundRect(
+                    color=accentColor.copy(alpha=accentAlpha),
+                    topLeft=Offset(2.dp.toPx(),(size.height - h)/2f),
+                    size=Size(barW,h),
+                    cornerRadius=CornerRadius(barW/2f,barW/2f),
+                )
+            }
+        },
+        shape=MaterialTheme.shapes.large,
+        color=bgColor,
+        border=BorderStroke(borderWidth,borderColor),
+    ) {
         Column(content=content)
     }
 }
@@ -193,8 +300,20 @@ internal val LocalUiReload=staticCompositionLocalOf<(() -> Unit)?> { null }
     if(skinPalette.name=="prism") {
         FilledIconButton(onClick=onClick,modifier=Modifier.size(48.dp).testTag(tag),colors=IconButtonDefaults.filledIconButtonColors(containerColor=Color.White,contentColor=skinOnSurface)) { content() }
     } else {
-        Box(Modifier.size(48.dp).clickable(onClick=onClick).testTag(tag),contentAlignment=Alignment.Center) {
-            Surface(Modifier.size(38.dp),shape=RoundedCornerShape(8.dp),color=skinSurfaceElevated,border=BorderStroke(1.dp,skinDivider)) {
+        val interaction=remember { MutableInteractionSource() }
+        val shape=RoundedCornerShape(8.dp)
+        Box(
+            Modifier.size(48.dp)
+                .clickable(interactionSource=interaction,indication=null,onClick=onClick)
+                .testTag(tag),
+            contentAlignment=Alignment.Center,
+        ) {
+            Surface(
+                Modifier.size(38.dp).pressScale(interaction).clip(shape).indication(interaction,ripple()),
+                shape=shape,
+                color=skinSurfaceElevated,
+                border=BorderStroke(1.dp,skinDivider),
+            ) {
                 Box(contentAlignment=Alignment.Center) { content() }
             }
         }
@@ -236,8 +355,8 @@ internal val LocalUiReload=staticCompositionLocalOf<(() -> Unit)?> { null }
 
 @Composable internal fun UiSection(title:String,trailing:String="",translateTitle:Boolean=true,action:(@Composable ()->Unit)?=null) {
     Row(Modifier.fillMaxWidth().padding(start=2.dp,top=10.dp,bottom=6.dp),verticalAlignment=Alignment.CenterVertically) {
-        Text(if(translateTitle)uiText(title)else title,Modifier.weight(1f),fontSize=12.sp,lineHeight=16.sp,fontWeight=FontWeight.SemiBold,color=MaterialTheme.colorScheme.onSurface)
-        if(trailing.isNotBlank())Text(trailing,fontSize=12.sp,lineHeight=16.sp,color=MaterialTheme.colorScheme.onSurfaceVariant)
+        Text(if(translateTitle)uiText(title)else title,Modifier.weight(1f),fontSize=12.sp,lineHeight=16.sp,fontWeight=FontWeight.Medium,color=skinSecondaryText)
+        if(trailing.isNotBlank())Text(trailing,fontSize=12.sp,lineHeight=16.sp,color=skinPalette.textTertiary)
         action?.invoke()
     }
 }
@@ -276,9 +395,15 @@ internal val LocalUiReload=staticCompositionLocalOf<(() -> Unit)?> { null }
             }
             configureSystemBars(window,view,dark)
         } }
+        val enterProgress=remember { Animatable(0f) }
+        LaunchedEffect(Unit) { enterProgress.animateTo(1f,ZaneMotion.fastSpatial()) }
+        val slidePx=with(density){12.dp.toPx()}
         Box(Modifier.fillMaxSize()) {
         UiBackdrop(Modifier.fillMaxSize(),home=false)
-        Column(Modifier.fillMaxSize().semantics{testTagsAsResourceId=true}.windowInsetsPadding(WindowInsets.safeDrawing.union(navigationInsets))) {
+        Column(Modifier.fillMaxSize().graphicsLayer {
+            alpha=enterProgress.value.coerceIn(0f,1f)
+            translationX=(1f - enterProgress.value)*slidePx
+        }.semantics{testTagsAsResourceId=true}.windowInsetsPadding(WindowInsets.safeDrawing.union(navigationInsets))) {
         Scaffold(contentColor=MaterialTheme.colorScheme.onSurface,modifier=Modifier.weight(1f),contentWindowInsets=WindowInsets(0,0,0,0),containerColor=androidx.compose.ui.graphics.Color.Transparent,
             topBar={TopAppBar(windowInsets=WindowInsets(0,0,0,0),expandedHeight=56.dp,title={Text(if(translateTitle)uiText(title)else title,fontFamily=MaterialTheme.typography.titleLarge.fontFamily,fontSize=20.sp,fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis)},navigationIcon={
                 IconButton(onClick=onDismiss,modifier=Modifier.testTag("page_back")){Icon(Icons.AutoMirrored.Outlined.ArrowBack,"返回")}

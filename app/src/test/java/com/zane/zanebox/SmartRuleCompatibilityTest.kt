@@ -51,4 +51,14 @@ class SmartRuleCompatibilityTest {
         val disabled=base.copy(settings=base.settings+mapOf("smart.meta.target" to "off","smartRules.meta" to "IP-ASN,32934,no-resolve"))
         assertTrue(ConfigBuilder.warnings(disabled).none { it.startsWith("meta：") })
     }
+    @Test fun reversedMetaBuiltinConcatenationIsRecognizedAndFiltered() {
+        val reversedRaw=read("anybox-rules/Facebook.list")+"\n"+read("anybox-rules/Instagram.list")
+        assertTrue(isBuiltinSmartRuleText(reversedRaw,builtinSmartRuleText("meta",::read),"meta"))
+        val saved=base.copy(settings=base.settings+mapOf("smart.meta.target" to "proxy","smartRules.meta" to reversedRaw))
+        val migrated=withBuiltinSmartRules(saved,::read)
+        assertFalse(migrated.setting("smartRules.meta").contains("IP-ASN,"))
+        assertTrue(ConfigBuilder.warnings(migrated).none { it.startsWith("meta：") })
+        val customAdded=reversedRaw+"\nDOMAIN-SUFFIX,user-only.example"
+        assertFalse(isBuiltinSmartRuleText(customAdded,builtinSmartRuleText("meta",::read),"meta"))
+    }
 }

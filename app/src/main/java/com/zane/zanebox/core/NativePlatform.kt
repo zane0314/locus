@@ -18,7 +18,12 @@ import java.net.NetworkInterface as JavaNetworkInterface
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
-class NativePlatform(private val context:Context,private val vpn:VpnService?,private val selector:(String,String)->Unit) : BoxPlatformInterface,NB4AInterface,NetworkPlatformInterface,LocalDNSTransport {
+class NativePlatform(
+    private val context:Context,
+    private val vpn:VpnService?,
+    private val selector:(String,String)->Unit,
+) : BoxPlatformInterface,NB4AInterface,NetworkPlatformInterface,LocalDNSTransport {
+    @Volatile var onNetworkChanged:(String,Boolean)->Unit={ _, _ -> }
     private val cm=context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     @Volatile var tun:ParcelFileDescriptor?=null
     /** Android defaults VPN networks to metered on API 29+; the original app exposed this as meteredNetwork (default off). */
@@ -27,20 +32,38 @@ class NativePlatform(private val context:Context,private val vpn:VpnService?,pri
     @Volatile var httpProxyBypass:List<String> = emptyList()
     @Volatile private var underlying:Network?=null
     private val available=ConcurrentHashMap<Network,LinkProperties>()
+    private val capabilitiesCache=ConcurrentHashMap<Network,NetworkCapabilities>()
     private val monitors=ConcurrentHashMap<Long,InterfaceUpdateListener>()
     private val tokens=AtomicLong()
     private var registered=false
     private var lastNetwork=""
+    @Volatile private var lastValidatedSignature=""
     private val uidPackages=android.util.LruCache<Int,String>(256)
     private val packageReceiver=object:android.content.BroadcastReceiver() {
         override fun onReceive(context:Context,intent:android.content.Intent) {synchronized(uidPackages){uidPackages.evictAll()}}
     }
-    private val callback=object:ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network:Network) { cm.getLinkProperties(network)?.let { available[network]=it };underlying=network;selectNetwork() }
-        override fun onLost(network:Network) { available.remove(network);if(underlying==network)underlying=null;selectNetwork() }
-        override fun onLinkPropertiesChanged(network:Network,properties:LinkProperties) { available[network]=properties;selectNetwork() }
-        override fun onCapabilitiesChanged(network:Network,capabilities:NetworkCapabilities) { selectNetwork() }
+    private fun pickBestAvailableNetwork():Network? {
+        val validCandidates=available.keys.mapNotNull { network ->
+            val liveCaps=cm.getNetworkCapabilities(network)
+            val usable=liveCaps!=null &&
+                liveCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+                liveCaps.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN)
+            if(!usable) { available.remove(network);capabilitiesCache.remove(network);null }
+            else network to (capabilitiesCache[network] ?: liveCaps)
+        }
+        return validCandidates.sortedWith(
+            compareByDescending<Pair<Network,NetworkCapabilities>> { it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }
+                .thenByDescending { it.second.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) }
+                .thenBy { it.first.toString() }
+        ).firstOrNull()?.first
     }
+    private val callback=object:ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network:Network) { cm.getLinkProperties(network)?.let { available[network]=it };cm.getNetworkCapabilities(network)?.let { capabilitiesCache[network]=it };underlying=network;selectNetwork() }
+        override fun onLost(network:Network) { available.remove(network);capabilitiesCache.remove(network);if(underlying==network)underlying=pickBestAvailableNetwork();selectNetwork() }
+        override fun onLinkPropertiesChanged(network:Network,properties:LinkProperties) { available[network]=properties;selectNetwork() }
+        override fun onCapabilitiesChanged(network:Network,capabilities:NetworkCapabilities) { capabilitiesCache[network]=capabilities;selectNetwork() }
+    }
+    fun currentNetworkSignature():String = lastValidatedSignature
     fun initialize() {
         go.Seq.setContext(context)
         cm.allNetworks.filter { n -> cm.getNetworkCapabilities(n)?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED) }==true }.forEach { n -> cm.getLinkProperties(n)?.let { available[n]=it } }
@@ -59,15 +82,26 @@ class NativePlatform(private val context:Context,private val vpn:VpnService?,pri
         Libcore.setNetworkPlatformInterface(this)
     }
     @Synchronized private fun selectNetwork() {
-        val name=underlying?.let { available[it]?.interfaceName }.orEmpty()
+        val active=underlying ?: pickBestAvailableNetwork().also { underlying=it }
+        val props=active?.let { available[it] }
+        val name=props?.interfaceName.orEmpty()
         val index=if(name.isBlank()) -1 else runCatching { JavaNetworkInterface.getByName(name)?.index ?: -1 }.getOrDefault(-1)
-        val caps=underlying?.let {cm.getNetworkCapabilities(it)}
-        val key="$underlying|$name|$index|${underlying?.let{available[it]}}|${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)}|${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)}|${caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)}"
+        val caps=active?.let { network -> capabilitiesCache[network] ?: cm.getNetworkCapabilities(network) }
+        val validated=caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true
+        val dnsSig=props?.dnsServers?.mapNotNull { it.hostAddress }?.sorted()?.joinToString(",").orEmpty()
+        val netSig=if(active!=null && validated && name.isNotBlank()) "${active.networkHandle}|$name|$dnsSig" else ""
+        val key="$active|$name|$index|$props|${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)}|$validated|${caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)}"
         if(key==lastNetwork)return
         lastNetwork=key
-        vpn?.setUnderlyingNetworks(underlying?.let { arrayOf(it) })
-        android.util.Log.d("LinksNetwork","default interface updated: $name/$index")
+        vpn?.setUnderlyingNetworks(active?.let { arrayOf(it) })
+        android.util.Log.d("LinksNetwork","default interface updated: $name/$index validated=$validated")
         monitors.values.forEach { listener -> runCatching { listener.updateDefaultInterface(name,index) } }
+        if(registered && netSig!=lastValidatedSignature) {
+            lastValidatedSignature=netSig
+            runCatching { onNetworkChanged(netSig,validated && netSig.isNotBlank()) }
+        } else if(!registered && netSig.isNotBlank()) {
+            lastValidatedSignature=netSig
+        }
     }
     override fun autoDetectInterfaceControl(fd:Int) {
         if(tun!=null) check(vpn?.protect(fd)==true) { "代理套接字保护失败" }
@@ -128,25 +162,27 @@ class NativePlatform(private val context:Context,private val vpn:VpnService?,pri
         return token }
     override fun closeDefaultInterfaceMonitor(token:Long) { monitors.remove(token) }
     override fun getInterfaces():NetworkInterfaceIterator {
-        val list=JavaNetworkInterface.getNetworkInterfaces()?.toList().orEmpty().map { j ->
-            val props=available.values.firstOrNull { it.interfaceName==j.name }
-            val network=available.entries.firstOrNull { it.value.interfaceName==j.name }?.key
-            val caps=network?.let { cm.getNetworkCapabilities(it) }
-            NetworkInterface().apply {
-                name=j.name;index=j.index;mtu=runCatching { j.mtu }.getOrDefault(1500)
-                flags=(if(j.isUp) OsConstants.IFF_UP or OsConstants.IFF_RUNNING else 0) or (if(j.isLoopback) OsConstants.IFF_LOOPBACK else 0) or (if(j.supportsMulticast()) OsConstants.IFF_MULTICAST else 0)
-                addresses=StringValues(j.interfaceAddresses.map { it.address.hostAddress!!.substringBefore('%')+"/"+it.networkPrefixLength })
-                setDNSServer(StringValues(props?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()))
-                type=when { caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true -> Libcore.InterfaceTypeWIFI;caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)==true -> Libcore.InterfaceTypeCellular;caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)==true -> Libcore.InterfaceTypeEthernet;else -> Libcore.InterfaceTypeOther }
-                metered=caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)!=true
-            }
+        val list=JavaNetworkInterface.getNetworkInterfaces()?.toList().orEmpty().mapNotNull { j ->
+            runCatching {
+                val props=available.values.firstOrNull { it.interfaceName==j.name }
+                val network=available.entries.firstOrNull { it.value.interfaceName==j.name }?.key
+                val caps=network?.let { cm.getNetworkCapabilities(it) }
+                NetworkInterface().apply {
+                    name=j.name;index=j.index;mtu=runCatching { j.mtu }.getOrDefault(1500)
+                    flags=(if(j.isUp) OsConstants.IFF_UP or OsConstants.IFF_RUNNING else 0) or (if(j.isLoopback) OsConstants.IFF_LOOPBACK else 0) or (if(j.supportsMulticast()) OsConstants.IFF_MULTICAST else 0)
+                    addresses=StringValues(j.interfaceAddresses.mapNotNull { ia -> ia.address?.hostAddress?.substringBefore('%')?.let { "$it/${ia.networkPrefixLength}" } })
+                    setDNSServer(StringValues(props?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()))
+                    type=when { caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true -> Libcore.InterfaceTypeWIFI;caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)==true -> Libcore.InterfaceTypeCellular;caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)==true -> Libcore.InterfaceTypeEthernet;else -> Libcore.InterfaceTypeOther }
+                    metered=caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)!=true
+                }
+            }.getOrNull()
         }
         return object:NetworkInterfaceIterator { var i=0;override fun hasNext()=i<list.size;override fun next()=list[i++];override fun length()=list.size }
     }
     override fun raw()=Build.VERSION.SDK_INT>=29
     override fun networkHandle():Long = if(Build.VERSION.SDK_INT>=23) underlying?.networkHandle ?: 0 else 0
     override fun lookup(ctx:ExchangeContext,network:String,domain:String) {
-        try { val addresses=underlying?.getAllByName(domain) ?: InetAddress.getAllByName(domain);ctx.success(addresses.filter { (network!="ip4" || it is java.net.Inet4Address)&&(network!="ip6" || it is java.net.Inet6Address) }.joinToString("\n") { it.hostAddress!!.substringBefore('%') }) }
+        try { val addresses=underlying?.getAllByName(domain) ?: InetAddress.getAllByName(domain);ctx.success(addresses.filter { (network!="ip4" || it is java.net.Inet4Address)&&(network!="ip6" || it is java.net.Inet6Address) }.mapNotNull { it.hostAddress?.substringBefore('%') }.joinToString("\n")) }
         catch(_:Exception) { ctx.errorCode(2) }
     }
     override fun exchange(ctx:ExchangeContext,message:ByteArray) { ctx.errorCode(2) }

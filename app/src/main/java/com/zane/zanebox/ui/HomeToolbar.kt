@@ -1,12 +1,23 @@
 package com.zane.zanebox.ui
 
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.SizeTransform
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInVertically
+import androidx.compose.animation.slideOutVertically
+import androidx.compose.animation.togetherWith
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.indication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.graphics.Color
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.layout.*
 import androidx.compose.material.icons.Icons
@@ -17,12 +28,15 @@ import androidx.compose.material.icons.outlined.Dns
 import androidx.compose.material.icons.outlined.PowerSettingsNew
 import androidx.compose.material3.*
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import com.zane.zanebox.R
 import androidx.compose.ui.platform.testTag
@@ -67,27 +81,42 @@ import androidx.compose.ui.viewinterop.AndroidView
 @OptIn(androidx.compose.foundation.ExperimentalFoundationApi::class)
 @Composable internal fun HomeGroupChip(text:String,selected:Boolean,onClick:()->Unit,onLongClick:(()->Unit)?=null,active:Boolean=true,modifier:Modifier=Modifier) {
     val linear=skinPalette.name!="prism"
-    val border=when {
-        !linear -> null
-        selected && skinPalette.name=="miro" -> BorderStroke(1.dp,skinPrimary)
-        selected -> BorderStroke(1.dp,skinPrimary.copy(alpha=.75f))
-        else -> BorderStroke(1.dp,skinDivider)
+    val view=LocalView.current
+    val interaction=remember { MutableInteractionSource() }
+    val shape=if(linear)MaterialTheme.shapes.extraSmall else MaterialTheme.shapes.medium
+    val targetBorderColor=when {
+        !linear -> Color.Transparent
+        selected && skinPalette.name=="miro" -> skinPrimary
+        selected -> skinPrimary.copy(alpha=.75f)
+        else -> skinDivider
     }
-    val containerColor=when {
+    val targetContainer=when {
         selected && linear -> skinPalette.chipSelectedBg
         selected -> MaterialTheme.colorScheme.primaryContainer
         linear -> skinSurface
         else -> MaterialTheme.colorScheme.surface
     }
-    val textColor=when {
+    val targetText=when {
         selected && linear -> skinOnSurface
         linear -> skinSecondaryText
         else -> MaterialTheme.colorScheme.onSurface
     }
+    val borderColor by animateColorAsState(targetBorderColor,ZaneMotion.fastEffects(),label="chipBorder")
+    val containerColor by animateColorAsState(targetContainer,ZaneMotion.fastEffects(),label="chipBg")
+    val textColor by animateColorAsState(targetText,ZaneMotion.fastEffects(),label="chipText")
     Surface(color=containerColor,
-        shape=if(linear)MaterialTheme.shapes.extraSmall else MaterialTheme.shapes.medium,
-        border=border,
-        modifier=modifier.semantics{this.selected=selected}.alpha(if(active)1f else .45f).combinedClickable(onClick=onClick,onLongClick=onLongClick)) {
+        shape=shape,
+        border=if(linear)BorderStroke(1.dp,borderColor) else null,
+        modifier=modifier.pressScale(interaction,enabled=linear)
+            .clip(shape)
+            .semantics{this.selected=selected}
+            .alpha(if(active)1f else .45f)
+            .combinedClickable(
+                interactionSource=interaction,
+                indication=ripple(),
+                onClick=onClick,
+                onLongClick=onLongClick?.let { handler -> { performLocusHaptic(view,LocusHaptic.LONG_PRESS);handler() } },
+            )) {
         Box(Modifier.heightIn(min=if(linear)36.dp else 0.dp),contentAlignment=Alignment.Center){
             Text(text,Modifier.padding(horizontal=12.dp,vertical=7.dp),fontSize=12.sp,lineHeight=16.sp,maxLines=1,
                 color=textColor,
@@ -106,6 +135,13 @@ import androidx.compose.ui.viewinterop.AndroidView
     proxyCore:String="sing-box",
     onSelectCore:((String)->Unit)?=null,
 ) {
+    val view=LocalView.current
+    var previousState by remember { mutableIntStateOf(state) }
+    LaunchedEffect(state) {
+        if(previousState==1 && state==2) performLocusHaptic(view,LocusHaptic.CONFIRM)
+        else if(previousState!=4 && state==4) performLocusHaptic(view,LocusHaptic.REJECT)
+        previousState=state
+    }
     val status=uiText(listOf("代理未连接","连接中…","代理已连接","断开中…","连接失败").getOrElse(state){"同步中"})
     val action=uiText(listOf("连接","连接中…","断开","断开中…","重试连接").getOrElse(state){"同步中"})
     val description=uiText("代理开关")+"："+action
@@ -115,20 +151,27 @@ import androidx.compose.ui.viewinterop.AndroidView
         4->skinError
         else->skinPalette.textTertiary
     }
-    val dotColor by animateColorAsState(targetDotColor,tween(180),label="statusDot")
+    val dotColor by animateColorAsState(targetDotColor,ZaneMotion.fastEffects(),label="statusDot")
     val targetBorderColor=when {
         state==2 -> skinSuccess.copy(alpha=.55f)
         state==4 -> skinError.copy(alpha=.55f)
         skinPalette.name=="linear" -> skinPalette.hairlineStrong.copy(alpha=.65f)
         else -> skinDivider
     }
-    val cardBorderColor by animateColorAsState(targetBorderColor,tween(180),label="cardBorder")
+    val cardBorderColor by animateColorAsState(targetBorderColor,ZaneMotion.fastEffects(),label="cardBorder")
     val cores=listOf("sing-box" to "sing-box","xray" to "Xray","mihomo" to "mihomo")
     val currentCoreLabel=cores.firstOrNull { it.first.equals(proxyCore,ignoreCase=true) }?.second ?: proxyCore
     var coreMenuOpen by remember { mutableStateOf(false) }
+    val topSheen=if(skinPalette.dark) Color.White.copy(alpha=.06f) else Color.Transparent
 
     Surface(
-        modifier=Modifier.fillMaxWidth().testTag("white_connection_card"),
+        modifier=Modifier.fillMaxWidth().testTag("white_connection_card").drawWithContent {
+            drawContent()
+            if(topSheen.alpha>0f) {
+                val inset=12.dp.toPx()
+                drawLine(topSheen,Offset(inset,1.dp.toPx()),Offset(size.width-inset,1.dp.toPx()),strokeWidth=1.dp.toPx())
+            }
+        },
         shape=MaterialTheme.shapes.large,
         color=MaterialTheme.colorScheme.surface,
         border=BorderStroke(1.dp,cardBorderColor),
@@ -183,20 +226,32 @@ import androidx.compose.ui.viewinterop.AndroidView
                     }
                 }
                 val isConnected=state==2
-                val btnContainer by animateColorAsState(if(isConnected)skinSurfaceElevated else skinPrimary,tween(180),label="connectBtnBg")
-                val btnContent by animateColorAsState(if(isConnected)skinOnSurface else skinPalette.onPrimary,tween(180),label="connectBtnFg")
+                val btnContainer by animateColorAsState(if(isConnected)skinSurfaceElevated else skinPrimary,ZaneMotion.fastEffects(),label="connectBtnBg")
+                val btnContent by animateColorAsState(if(isConnected)skinOnSurface else skinPalette.onPrimary,ZaneMotion.fastEffects(),label="connectBtnFg")
+                val btnInteraction=remember { MutableInteractionSource() }
                 Button(
                     onClick=onToggle,
                     enabled=state!=1 && state!=3,
+                    interactionSource=btnInteraction,
                     shape=MaterialTheme.shapes.small,
                     border=if(isConnected)BorderStroke(1.dp,skinPalette.hairlineStrong) else null,
                     contentPadding=PaddingValues(horizontal=14.dp,vertical=8.dp),
                     colors=ButtonDefaults.buttonColors(containerColor=btnContainer,contentColor=btnContent),
-                    modifier=Modifier.heightIn(min=40.dp).testTag("connect_toggle").semantics{contentDescription=description},
+                    modifier=Modifier.heightIn(min=40.dp).pressScale(btnInteraction).testTag("connect_toggle").semantics{contentDescription=description},
                 ) {
                     Icon(Icons.Outlined.PowerSettingsNew,null,Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text(action,fontSize=13.sp,fontWeight=FontWeight.SemiBold,maxLines=1)
+                    AnimatedContent(
+                        targetState=action,
+                        transitionSpec={
+                            (fadeIn(ZaneMotion.fastEffects()) + slideInVertically(ZaneMotion.fastSpatial()){ it / 3 })
+                                .togetherWith(fadeOut(ZaneMotion.fastEffects()) + slideOutVertically(ZaneMotion.fastSpatial()){ -it / 3 })
+                                .using(SizeTransform(clip=false))
+                        },
+                        label="connectLabel",
+                    ) { labelText ->
+                        Text(labelText,fontSize=14.sp,fontWeight=FontWeight.SemiBold,maxLines=1)
+                    }
                 }
             }
         }
@@ -208,15 +263,28 @@ import androidx.compose.ui.viewinterop.AndroidView
         Column { HorizontalDivider(thickness=1.dp,color=skinDivider)
             Row(Modifier.fillMaxWidth().navigationBarsPadding().padding(horizontal=6.dp,vertical=2.dp)) {
                 listOf("节点" to Icons.Outlined.Dns,"智能分流" to Icons.Outlined.AccountTree,"设置" to Icons.Outlined.Tune).forEachIndexed { index,(label,icon)->
+                    val selectedTab=page==index
                     val activeTint=if(skinPalette.name=="linear")skinPrimaryDark else skinPrimary
-                    val pillColor=if(page==index && skinPalette.name=="miro")skinIconTile else if(page==index)skinSurfaceElevated else androidx.compose.ui.graphics.Color.Transparent
-                    Surface(color=androidx.compose.ui.graphics.Color.Transparent,shape=MaterialTheme.shapes.small,
-                        modifier=Modifier.weight(1f).semantics{selected=page==index;role=Role.Tab}.clickable{onPage(index)}.testTag(if(index==0)"home_tab" else "tab_$index")) {
+                    val targetPill=if(selectedTab && skinPalette.name=="miro")skinIconTile else if(selectedTab)skinSurfaceElevated else Color.Transparent
+                    val pillColor by animateColorAsState(targetPill,ZaneMotion.fastEffects(),label="navPill")
+                    val contentTint by animateColorAsState(if(selectedTab)activeTint else skinSecondaryText,ZaneMotion.fastEffects(),label="navTint")
+                    val interaction=remember { MutableInteractionSource() }
+                    Box(
+                        Modifier.weight(1f)
+                            .semantics{selected=selectedTab;role=Role.Tab}
+                            .clickable(interactionSource=interaction,indication=null){onPage(index)}
+                            .testTag(if(index==0)"home_tab" else "tab_$index"),
+                        contentAlignment=Alignment.Center,
+                    ) {
                         Column(Modifier.heightIn(min=51.dp).padding(vertical=3.dp,horizontal=2.dp),horizontalAlignment=Alignment.CenterHorizontally,verticalArrangement=Arrangement.spacedBy(2.dp)) {
-                            Surface(color=pillColor,shape=MaterialTheme.shapes.extraSmall) {
-                                Icon(icon,null,Modifier.padding(horizontal=12.dp,vertical=3.dp).size(20.dp),tint=if(page==index)activeTint else skinSecondaryText)
+                            Surface(
+                                color=pillColor,
+                                shape=MaterialTheme.shapes.extraSmall,
+                                modifier=Modifier.clip(MaterialTheme.shapes.extraSmall).indication(interaction,ripple()),
+                            ) {
+                                Icon(icon,null,Modifier.padding(horizontal=12.dp,vertical=3.dp).size(20.dp),tint=contentTint)
                             }
-                            Text(uiText(label),fontSize=12.sp,lineHeight=15.sp,fontWeight=if(page==index)FontWeight.Medium else FontWeight.Normal,color=if(page==index)activeTint else skinSecondaryText,maxLines=1)
+                            Text(uiText(label),fontSize=12.sp,lineHeight=15.sp,fontWeight=if(selectedTab)FontWeight.Medium else FontWeight.Normal,color=contentTint,maxLines=1)
                         }
                     }
                 }
