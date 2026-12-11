@@ -63,7 +63,7 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
         if(oldVersion==1)db.execSQL("UPDATE state SET status_revision=1 WHERE id=1")
     }
     private fun load(db:SQLiteDatabase):Cache {
-        android.util.Log.d("LinksStore","snapshot thread=${Thread.currentThread().name}")
+        if(com.zane.zanebox.BuildConfig.DEBUG) android.util.Log.d("LinksStore","snapshot thread=${Thread.currentThread().name}")
         // Revisions are read before content: content can only be newer than its label, never older.
         val (revision,statusRevision,kvRevision)=db.rawQuery("SELECT revision,status_revision,kv_revision FROM state WHERE id=1",null).use { require(it.moveToFirst());Triple(it.getLong(0),it.getLong(1),it.getLong(2)) }
         val old=cache
@@ -102,28 +102,52 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
         val next:Cache
         try {
             val current=load(db)
-            val transformed=repairSocks(transform(current.merged))
-            val largest=(transformed.nodes.map { it.id }+transformed.groups.map { it.id }+transformed.rules.map { it.id }+transformed.merges.map { it.id }).maxOrNull() ?: 0
-            db.execSQL("UPDATE sequence SET value=MAX(value,?) WHERE id=1",arrayOf(largest))
-            val result=transformed.syncDerivedChains(allocateId=this::nextId).validate(current.merged)
-            val (base,status,kv)=split(result)
-            val baseJson=if(base==current.base)current.baseJson else base.toJson()
-            var revision=current.revision;var statusRevision=current.statusRevision;var kvRevision=current.kvRevision
-            if(baseJson!=current.baseJson) { db.execSQL("UPDATE state SET payload=?,revision=revision+1 WHERE id=1",arrayOf(baseJson));revision++ }
-            if(status!=current.status) {
-                statusRevision++
-                current.status.keys.filter { it !in status }.forEach { db.delete("node_status","node_id=?",arrayOf(it.toString())) }
-                status.forEach { (id,value) -> if(current.status[id]!=value) writeStatus(db,id,value) }
-                db.execSQL("UPDATE state SET status_revision=? WHERE id=1",arrayOf(statusRevision))
+            val rawTransformed=transform(current.merged)
+            val settingsOnly=rawTransformed.nodes===current.merged.nodes &&
+                rawTransformed.groups===current.merged.groups &&
+                rawTransformed.rules===current.merged.rules &&
+                rawTransformed.merges===current.merged.merges
+            if(settingsOnly) {
+                validateSettingsOnly(rawTransformed)
+                val kv=rawTransformed.settings
+                var kvRevision=current.kvRevision
+                if(kv!=current.kv) {
+                    kvRevision++
+                    current.kv.keys.filter { it !in kv }.forEach { writeKv(db,it,null,kvRevision) }
+                    kv.forEach { (key,value) -> if(current.kv[key]!=value) writeKv(db,key,value,kvRevision) }
+                    db.execSQL("UPDATE state SET kv_revision=? WHERE id=1",arrayOf(kvRevision))
+                }
+                db.setTransactionSuccessful()
+                next=Cache(current.revision,current.statusRevision,kvRevision,current.base,current.baseJson,current.status,kv,rawTransformed)
+            } else {
+                val transformed=repairSocks(rawTransformed)
+                val largest=(transformed.nodes.map { it.id }+transformed.groups.map { it.id }+transformed.rules.map { it.id }+transformed.merges.map { it.id }).maxOrNull() ?: 0
+                db.execSQL("UPDATE sequence SET value=MAX(value,?) WHERE id=1",arrayOf(largest))
+                val synced=if(transformed.groups.any { it.options.contains("chainSourceGroupId") }) {
+                    transformed.syncDerivedChains(allocateId=this::nextId)
+                } else {
+                    transformed
+                }
+                val result=synced.validate(current.merged)
+                val (base,status,kv)=split(result)
+                val baseJson=if(base==current.base)current.baseJson else base.toJson()
+                var revision=current.revision;var statusRevision=current.statusRevision;var kvRevision=current.kvRevision
+                if(baseJson!=current.baseJson) { db.execSQL("UPDATE state SET payload=?,revision=revision+1 WHERE id=1",arrayOf(baseJson));revision++ }
+                if(status!=current.status) {
+                    statusRevision++
+                    current.status.keys.filter { it !in status }.forEach { db.delete("node_status","node_id=?",arrayOf(it.toString())) }
+                    status.forEach { (id,value) -> if(current.status[id]!=value) writeStatus(db,id,value) }
+                    db.execSQL("UPDATE state SET status_revision=? WHERE id=1",arrayOf(statusRevision))
+                }
+                if(kv!=current.kv) {
+                    kvRevision++
+                    current.kv.keys.filter { it !in kv }.forEach { writeKv(db,it,null,kvRevision) }
+                    kv.forEach { (key,value) -> if(current.kv[key]!=value) writeKv(db,key,value,kvRevision) }
+                    db.execSQL("UPDATE state SET kv_revision=? WHERE id=1",arrayOf(kvRevision))
+                }
+                db.setTransactionSuccessful()
+                next=Cache(revision,statusRevision,kvRevision,base,baseJson,status,kv,result)
             }
-            if(kv!=current.kv) {
-                kvRevision++
-                current.kv.keys.filter { it !in kv }.forEach { writeKv(db,it,null,kvRevision) }
-                kv.forEach { (key,value) -> if(current.kv[key]!=value) writeKv(db,key,value,kvRevision) }
-                db.execSQL("UPDATE state SET kv_revision=? WHERE id=1",arrayOf(kvRevision))
-            }
-            db.setTransactionSuccessful()
-            next=Cache(revision,statusRevision,kvRevision,base,baseJson,status,kv,result)
         } finally { db.endTransaction() }
         cache=next;state.value=next.merged
         return next.merged
@@ -198,6 +222,14 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
     }
     private companion object {
         val DEFAULT=NodeState()
+        fun validateSettingsOnly(data:AppData) {
+            val selNode=data.selectedNodeId
+            require(selNode==0L || data.nodes.any { it.id==selNode }) { "默认节点不存在" }
+            val selGroup=data.selectedGroupId
+            require(selGroup==0L || data.groups.any { it.id==selGroup }) { "默认节点组不存在" }
+            val powerMode=data.setting("autoTestPowerMode")
+            require(powerMode=="normal" || powerMode=="saving") { "自动测速模式无效" }
+        }
         fun repairSocks(data:AppData):AppData {
             val nodes=data.nodes.map(::repairLegacySocksCredentials)
             return if(nodes==data.nodes)data else data.copy(nodes=nodes)

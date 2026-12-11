@@ -36,6 +36,7 @@ class NativePlatform(
     private val monitors=ConcurrentHashMap<Long,InterfaceUpdateListener>()
     private val tokens=AtomicLong()
     private var registered=false
+    private var networkCallbackThread:android.os.HandlerThread?=null
     private var lastNetwork=""
     @Volatile private var lastValidatedSignature=""
     private val uidPackages=android.util.LruCache<Int,String>(256)
@@ -71,7 +72,9 @@ class NativePlatform(
             ?: available.keys.sortedWith(compareByDescending<Network> { cm.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true }.thenByDescending { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true }.thenBy { it.toString() }).firstOrNull()
         selectNetwork()
         val request=NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
-        if(Build.VERSION.SDK_INT>=31)cm.registerBestMatchingNetworkCallback(request,callback,android.os.Handler(android.os.Looper.getMainLooper()))
+        val cbThread=android.os.HandlerThread("LocusNetworkCallback").apply { start() }
+        networkCallbackThread=cbThread
+        if(Build.VERSION.SDK_INT>=31)cm.registerBestMatchingNetworkCallback(request,callback,android.os.Handler(cbThread.looper))
         else cm.requestNetwork(request,callback)
         registered=true
         androidx.core.content.ContextCompat.registerReceiver(context,packageReceiver,android.content.IntentFilter().apply {
@@ -94,7 +97,7 @@ class NativePlatform(
         if(key==lastNetwork)return
         lastNetwork=key
         vpn?.setUnderlyingNetworks(active?.let { arrayOf(it) })
-        android.util.Log.d("LinksNetwork","default interface updated: $name/$index validated=$validated")
+        if(com.zane.zanebox.BuildConfig.DEBUG) android.util.Log.d("LinksNetwork","default interface updated: $name/$index validated=$validated")
         monitors.values.forEach { listener -> runCatching { listener.updateDefaultInterface(name,index) } }
         if(registered && netSig!=lastValidatedSignature) {
             lastValidatedSignature=netSig
@@ -154,7 +157,7 @@ class NativePlatform(
         return next.fd.toLong()
     }
     fun closeTun() { tun?.close();tun=null }
-    fun close() { closeTun();monitors.clear();if(registered) { cm.unregisterNetworkCallback(callback);runCatching {context.unregisterReceiver(packageReceiver)};synchronized(uidPackages){uidPackages.evictAll()};registered=false } }
+    fun close() { closeTun();monitors.clear();if(registered) { cm.unregisterNetworkCallback(callback);runCatching {context.unregisterReceiver(packageReceiver)};synchronized(uidPackages){uidPackages.evictAll()};registered=false };networkCallbackThread?.quitSafely();networkCallbackThread=null }
     override fun startDefaultInterfaceMonitor(listener:InterfaceUpdateListener):Long { val token=tokens.incrementAndGet();monitors[token]=listener
         val name=underlying?.let {available[it]?.interfaceName}.orEmpty()
         val index=if(name.isBlank())-1 else runCatching {JavaNetworkInterface.getByName(name)?.index ?: -1}.getOrDefault(-1)

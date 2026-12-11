@@ -6,6 +6,10 @@ import org.json.JSONObject
 
 /** Legacy SOCKS5 encoded-username repair delegated to Rust `locus_core`. */
 fun repairLegacySocksCredentials(node: Node): Node {
+    val link = node.shareLink.trimStart()
+    if (!link.startsWith("socks://", ignoreCase = true) && !link.startsWith("socks5://", ignoreCase = true)) {
+        return node
+    }
     val req = JSONObject().put(
         "node",
         JSONObject()

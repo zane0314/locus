@@ -431,6 +431,7 @@ class ExtraCoreManager(
                 checkCancelled(op)
                 moveAtomically(soTmp, target)
                 enforceReadOnly0444(target)
+                ExtraCoreNative.clearVerificationCache()
                 ExtraCoreNative.verifyCoreFile(target, spec)?.let { err ->
                     target.delete()
                     throw SecurityException(err)
@@ -509,8 +510,11 @@ class ExtraCoreManager(
             val spec = specFor(normalized) ?: return@synchronized false
             val target = File(coresDir, spec.soName)
             val deleted = if (target.exists()) {
-                target.delete() && !target.exists()
+                val ok = target.delete() && !target.exists()
+                ExtraCoreNative.clearVerificationCache()
+                ok
             } else {
+                ExtraCoreNative.clearVerificationCache()
                 false
             }
             coresDir.listFiles()?.forEach { child ->

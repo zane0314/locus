@@ -818,12 +818,13 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         val data=store.snapshot()
         val outbounds=JSONObject(config).optJSONArray("outbounds") ?: JSONArray()
         val groups=(0 until outbounds.length()).map { outbounds.getJSONObject(it) }.filter { it.optString("type")=="urltest" && !it.optBoolean("managed_test") }.associateBy { it.getString("tag") }
+        val nodesByTag=data.nodes.associateBy { "node-${it.id}" }
         val failures=mutableListOf<String>()
         data.settings.forEach { (key,value) ->
             if(!key.startsWith(GROUP_SELECTION_PREFIX))return@forEach
             val tag=key.removePrefix(GROUP_SELECTION_PREFIX)
-            val members=groups[tag]?.optJSONArray("outbounds")?.let { a -> (0 until a.length()).map { a.getString(it) } } ?: return@forEach
-            val node=data.nodes.firstOrNull { "node-${it.id}"==value } ?: return@forEach
+            val members=groups[tag]?.optJSONArray("outbounds")?.let { a -> HashSet<String>(a.length()).apply { for(i in 0 until a.length()) add(a.getString(i)) } } ?: return@forEach
+            val node=nodesByTag[value] ?: return@forEach
             // A later all-failed round rewrites node pings to -1; the saved choice must still come back.
             val ping=savedChoiceDelay(data,tag,node.ping)
             if(value !in members || ping<=0)return@forEach
