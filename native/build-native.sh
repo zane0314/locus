@@ -117,45 +117,74 @@ check_toolchain() {
   log "fixed Go $GO_VERSION (+ extra Go $EXTRA_GO_VERSION), NDK $NDK_VERSION, gomobile/gobind $GOMOBILE_VERSION checked"
 }
 
+hash_tree_with_header() {
+  local root_dir="$1"
+  local exclude_extra="$2"
+  shift 2
+  "$PYTHON_BIN" - "$PROJECT_ROOT" "$root_dir" "$exclude_extra" "$@" <<'PY'
+import hashlib, os, sys
+
+project_root, root_dir, exclude_extra = sys.argv[1], sys.argv[2], sys.argv[3] == "1"
+headers = sys.argv[4:]
+
+outer = hashlib.sha256()
+for line in headers:
+    outer.update((line + "\n").encode("utf-8"))
+
+files = []
+for dirpath, dirnames, filenames in os.walk(root_dir):
+    dirnames[:] = sorted(
+        d for d in dirnames
+        if d not in (".build", ".git") and not (exclude_extra and dirpath == root_dir and d == "extra-cores")
+    )
+    for name in filenames:
+        if name == ".DS_Store" or name.startswith("._"):
+            continue
+        if exclude_extra and name == "BASELINE.json":
+            continue
+        full = os.path.join(dirpath, name)
+        rel = os.path.relpath(full, project_root).replace(os.sep, "/")
+        files.append((rel, full))
+
+files.sort(key=lambda item: item[0].encode("utf-8"))
+buf = bytearray(65536)
+mv = memoryview(buf)
+for rel, full in files:
+    h = hashlib.sha256()
+    with open(full, "rb") as fp:
+        while True:
+            n = fp.readinto(buf)
+            if not n:
+                break
+            h.update(mv[:n])
+    outer.update(f"path={rel}\n{h.hexdigest()}\n".encode("utf-8"))
+
+print(outer.hexdigest())
+PY
+}
+
 native_input_hash() {
-  {
-    printf '%s\n' \
-      'native-input-schema=2-portable' \
-      "android-api=$ANDROID_API" \
-      "abi=$NATIVE_ABI" \
-      "ndk=$NDK_VERSION" \
-      "gomobile=$GOMOBILE_VERSION" \
-      "tags=$NATIVE_TAGS" \
-      "ldflags=$NATIVE_LDFLAGS"
-    find "$NATIVE_ROOT" -type f \
-      ! -path '*/.build/*' ! -path '*/.git/*' ! -path '*/extra-cores/*' ! -name 'BASELINE.json' ! -name 'build-native.sh' ! -name '._*' ! -name '.DS_Store' -print \
-      | LC_ALL=C sort \
-      | while IFS= read -r file; do
-          printf 'path=%s\n' "${file#"$PROJECT_ROOT/"}"
-          shasum -a 256 "$file" | awk '{print $1}'
-        done
-  } | shasum -a 256 | awk '{print $1}'
+  hash_tree_with_header "$NATIVE_ROOT" 1 \
+    'native-input-schema=3-portable-go-script' \
+    "android-api=$ANDROID_API" \
+    "abi=$NATIVE_ABI" \
+    "go=$GO_VERSION" \
+    "ndk=$NDK_VERSION" \
+    "gomobile=$GOMOBILE_VERSION" \
+    "tags=$NATIVE_TAGS" \
+    "ldflags=$NATIVE_LDFLAGS"
 }
 
 extra_cores_input_hash() {
-  {
-    printf '%s\n' \
-      'extra-cores-input-schema=2-split-packs' \
-      "android-api=$ANDROID_API" \
-      "abi=$NATIVE_ABI" \
-      "ndk=$NDK_VERSION" \
-      "go=$EXTRA_GO_VERSION" \
-      "release-tag=$EXTRA_CORES_RELEASE_TAG" \
-      "xray-ldflags=$EXTRA_XRAY_LDFLAGS" \
-      "mihomo-ldflags=$EXTRA_MIHOMO_LDFLAGS"
-    find "$EXTRA_CORES_ROOT" -type f \
-      ! -path '*/.build/*' ! -path '*/.git/*' ! -name '._*' ! -name '.DS_Store' -print \
-      | LC_ALL=C sort \
-      | while IFS= read -r file; do
-          printf 'path=%s\n' "${file#"$PROJECT_ROOT/"}"
-          shasum -a 256 "$file" | awk '{print $1}'
-        done
-  } | shasum -a 256 | awk '{print $1}'
+  hash_tree_with_header "$EXTRA_CORES_ROOT" 0 \
+    'extra-cores-input-schema=2-split-packs' \
+    "android-api=$ANDROID_API" \
+    "abi=$NATIVE_ABI" \
+    "ndk=$NDK_VERSION" \
+    "go=$EXTRA_GO_VERSION" \
+    "release-tag=$EXTRA_CORES_RELEASE_TAG" \
+    "xray-ldflags=$EXTRA_XRAY_LDFLAGS" \
+    "mihomo-ldflags=$EXTRA_MIHOMO_LDFLAGS"
 }
 
 verify_elf_arm64_16k() {
