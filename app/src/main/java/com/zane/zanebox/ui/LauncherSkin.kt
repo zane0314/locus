@@ -13,6 +13,9 @@ internal val skinLauncherAliases = linkedMapOf(
     "supabase" to "launcher.SupabaseAlias",
     "miro" to "launcher.MiroAlias",
     "soot" to "launcher.SootAlias",
+    "raycast" to "launcher.RaycastAlias",
+    "vercel" to "launcher.VercelAlias",
+    "apple" to "launcher.AppleAlias",
 )
 
 // Keep old components installed until upgraded launchers have observed their disabled state.

@@ -37,7 +37,7 @@ class LauncherSkinTest {
                 assertTrue(info.icon!=0);assertNotNull(context.packageManager.getActivityIcon(ComponentName(context,info.name)))
                 icons+=info.icon
             }
-            assertEquals("六套皮肤应对应 5 个独立图标资源（linear 与 prism 共用主图标）",5,icons.size)
+            assertEquals("九套皮肤应对应 8 个独立图标资源（linear 与 prism 共用主图标）",8,icons.size)
         } finally {applyLauncherIcon(context,original)}
     }
     @Test fun failedPersistenceRestoresThePreviousLauncher() {

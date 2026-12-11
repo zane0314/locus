@@ -96,7 +96,7 @@ class TargetLatencyUiTest {
         val base=TargetLatencyFixture.data("proxy")
         compose.runOnIdle {vm.edit {base.copy(settings=base.settings+mapOf("smart.youtube.target" to "node:6102"))}}
         saved();compose.onNodeWithTag("tab_1").performClick()
-        for(skin in listOf("prism","linear","claude","supabase","miro","soot")) {
+        for(skin in listOf("prism","linear","claude","supabase","miro","soot","raycast","vercel","apple")) {
             compose.runOnIdle{vm.setting("uiSkin",skin)}
             compose.waitUntil(15000){!vm.busy.value && vm.data.value.setting("uiSkin")==skin}
             scrollTo("smart_latency_youtube").assertIsDisplayed().assertTextContains("5 ms",substring=true)
@@ -185,7 +185,7 @@ class TargetLatencyUiTest {
         val longGroup="亚洲优选超长分组名称用于验证目标按钮省略 0123456789 0123456789"
         compose.runOnIdle {vm.edit {policyData(mapOf("groupSelection.group-6101" to "node-6101","smart.speed.target" to "group:6101"),nodes={ list->list.map{n->if(n.id==6101L)n.copy(name=longNode,ping=65535,status=3) else if(n.id==6102L)n.copy(ping=65535,status=3) else n}}).let{d->d.copy(groups=d.groups.map{g->if(g.id==6101L)g.copy(name=longGroup) else g})}}}
         saved();compose.onNodeWithTag("tab_1").performClick()
-        for(skin in listOf("prism","linear","claude","supabase","miro","soot")) {
+        for(skin in listOf("prism","linear","claude","supabase","miro","soot","raycast","vercel","apple")) {
             compose.runOnIdle{vm.setting("uiSkin",skin)}
             compose.waitUntil(15000){!vm.busy.value && vm.data.value.setting("uiSkin")==skin}
             scrollTo("smart_card_speed")

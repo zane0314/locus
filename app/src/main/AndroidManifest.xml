@@ -45,6 +45,15 @@
         <activity-alias android:name=".launcher.SootAlias" android:enabled="false" android:exported="true" android:icon="@mipmap/links_skin_soot" android:roundIcon="@mipmap/links_skin_soot" android:label="Locus" android:targetActivity=".LauncherActivity">
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
         </activity-alias>
+        <activity-alias android:name=".launcher.RaycastAlias" android:enabled="false" android:exported="true" android:icon="@mipmap/links_skin_raycast" android:roundIcon="@mipmap/links_skin_raycast" android:label="Locus" android:targetActivity=".LauncherActivity">
+            <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".launcher.VercelAlias" android:enabled="false" android:exported="true" android:icon="@mipmap/links_skin_vercel" android:roundIcon="@mipmap/links_skin_vercel" android:label="Locus" android:targetActivity=".LauncherActivity">
+            <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+        </activity-alias>
+        <activity-alias android:name=".launcher.AppleAlias" android:enabled="false" android:exported="true" android:icon="@mipmap/links_skin_apple" android:roundIcon="@mipmap/links_skin_apple" android:label="Locus" android:targetActivity=".LauncherActivity">
+            <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
+        </activity-alias>
         <activity-alias android:name=".launcher.PixelAlias" android:enabled="false" android:exported="true" android:icon="@drawable/zb_launcher_pixel" android:label="Locus" android:targetActivity=".LauncherActivity">
             <intent-filter><action android:name="android.intent.action.MAIN"/><category android:name="android.intent.category.LAUNCHER"/></intent-filter>
         </activity-alias>

@@ -35,13 +35,15 @@ class UiSkinThemeTest {
                 }
             }
         }
-        for(skin in listOf("prism","linear","claude","supabase","miro","soot","azure","spectrum","unknown"))for(mode in listOf("dark","system")) {
+        val validSkins=listOf("prism","linear","claude","supabase","miro","soot","raycast","vercel","apple")
+        for(skin in validSkins+listOf("azure","spectrum","unknown"))for(mode in listOf("dark","system")) {
             compose.runOnIdle {data=AppData(settings=mapOf("uiSkin" to skin,"theme" to mode))}
             compose.waitForIdle()
-            assertEquals(if(skin in listOf("prism","linear","claude","supabase","miro","soot"))skin else "prism",resolved)
+            assertEquals(if(skin in validSkins)skin else "prism",resolved)
             assertEquals(when(skin) {
                 "linear"->Color(0xFF010102); "claude"->Color(0xFFFAF9F5)
-                "supabase"->Color(0xFF1C1C1C); "miro"->Color.White; "soot"->Color(0xFF13110F); else->Color(0xFFEAEBF3)
+                "supabase"->Color(0xFF1C1C1C); "miro"->Color.White; "soot"->Color(0xFF13110F)
+                "raycast"->Color(0xFF07080A); "vercel"->Color(0xFFFAFAFA); "apple"->Color(0xFFF5F5F7); else->Color(0xFFEAEBF3)
             },background)
         }
     }
@@ -56,7 +58,7 @@ class UiSkinNavigationTest {
             settings=mapOf("appLanguage" to "zh-CN","selectedNodeId" to "1","browseGroupId" to "1"))
         compose.runOnIdle {vm.edit {original}}
         compose.waitUntil(15000){!vm.busy.value && vm.data.value.nodes.size==1}
-        for(skin in listOf("linear","claude","supabase","miro","soot")) {
+        for(skin in listOf("linear","claude","supabase","miro","soot","raycast","vercel","apple")) {
             compose.runOnIdle {vm.setting("uiSkin",skin)}
             compose.waitUntil(10000){vm.data.value.setting("uiSkin")==skin && !vm.busy.value}
             compose.onNodeWithTag("white_connection_card").assertIsDisplayed()

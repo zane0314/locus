@@ -10,6 +10,9 @@ Rather than relying on heavy drop shadows or decorative gradients, Locus communi
 - **Developer Emerald (`supabase` — 深色翡翠)**: Studio charcoal dark mode (`#1C1C1C` canvas, `#252525` surface, `#3ECF8E` signal emerald with `#171717` high-contrast dark ink on primary actions).
 - **Workshop Canvas (`miro` — 明黄工作台)**: Crisp daylight canvas (`#FFFFFF` background, `#F7F8FA` neutral cards, `#1C1C1E` ink primary, `#FFD02F` workshop yellow highlights reserved for selected/active badges).
 - **Warm Charcoal Editorial (`soot` — 灯黑炭色)**: Lampblack warm charcoal dark mode (`#13110F` canvas, `#1E1C19` card surface, `#EFEDE9` cream-white primary actions with `#13110F` dark ink, serif page display titles).
+- **Deep Command Console (`raycast` — 深空指令台)**: Raycast-inspired monochrome dark command-palette workbench (`#07080A` canvas, `#0D0D0D` / `#121212` dark card ladder, `#242728` hairline borders, `#FFFFFF` primary CTA with `#000000` ink, `#FF6161` / `#59D499` / `#FFC533` status accents).
+- **Monochrome Engineering (`vercel` — 极简黑白工程)**: Vercel-inspired stark monochrome engineering light mode (`#FAFAFA` outer canvas, `#FFFFFF` / `#F5F5F5` crisp cards, `#EBEBEB` hairline borders, `#171717` ink primary with `#0070F3` electric blue interactive highlight).
+- **Native Clarity (`apple` — 原生澄净)**: Apple-inspired gallery light mode (`#F5F5F7` parchment canvas, `#FFFFFF` / `#FAFAFC` clean surfaces, `#E0E0E0` hairlines, `#1D1D1F` ink, `#0066CC` / `#0071E3` Action Blue).
 - ** Heritage Glass (`prism` — 棱镜流光)**: Retained classic translucent light theme with floating pill toolbar (`ZaneHomeToolbar`) for visual continuity.
 
 ---
@@ -37,18 +40,20 @@ Every skin maps into `ZaneSkinPalette` and Material 3 `ColorScheme` (including `
   - Slow / Error (`error`): `#E5484D` (`>350 ms` or failed at `80%` alpha)
 
 ### Alternate Skins
-| Role | `claude` (暖纸陶色) | `supabase` (深色翡翠) | `miro` (明黄工作台) | `soot` (灯黑炭色) | `prism` (棱镜流光) |
-|---|---|---|---|---|---|
-| `background` | `#FAF9F5` | `#1C1C1C` | `#FFFFFF` | `#13110F` | `#EAEBF3` |
-| `surface` | `#F5F2EA` | `#252525` | `#F7F8FA` | `#1E1C19` | `#66FFFFFF` |
-| `surfaceElevated` | `#EDE7DC` | `#303030` | `#EFF1F5` | `#272420` | `#F7F8FA` |
-| `primary` | `#CC785C` | `#3ECF8E` | `#1C1C1E` | `#EFEDE9` | `#176D95` |
-| `primaryDark` | `#A9583E` | `#24B47E` | `#1C1C1E` | `#DCD8D0` | `#176D95` |
-| `divider` | `#E5DEC9` | `#383838` | `#E0E2E8` | `#38342E` | `#E8EAED` |
-| `selectedSurface` | `#EFE6D8` | `#193D2C` | `#FFF4C4` | `#25221E` | `#14229ED9` |
-| `iconTile` | `#EFE6D8` | `#193D2C` | `#FFD02F` | `#2F2B26` | `#E5F4FB` |
+| Role | `claude` (暖纸陶色) | `supabase` (深色翡翠) | `miro` (明黄工作台) | `soot` (灯黑炭色) | `raycast` (深空指令台) | `vercel` (极简黑白工程) | `apple` (原生澄净) | `prism` (棱镜流光) |
+|---|---|---|---|---|---|---|---|---|
+| `background` | `#FAF9F5` | `#1C1C1C` | `#FFFFFF` | `#13110F` | `#07080A` | `#FAFAFA` | `#F5F5F7` | `#EAEBF3` |
+| `surface` | `#F5F2EA` | `#252525` | `#F7F8FA` | `#1E1C19` | `#0D0D0D` | `#FFFFFF` | `#FFFFFF` | `#66FFFFFF` |
+| `surfaceElevated` | `#EDE7DC` | `#303030` | `#EFF1F5` | `#272420` | `#121212` | `#F5F5F5` | `#FAFAFC` | `#F7F8FA` |
+| `primary` | `#CC785C` | `#3ECF8E` | `#1C1C1E` | `#EFEDE9` | `#FFFFFF` | `#171717` | `#0066CC` | `#176D95` |
+| `primaryDark` | `#A9583E` | `#24B47E` | `#1C1C1E` | `#DCD8D0` | `#E8E8E8` | `#0070F3` | `#0071E3` | `#176D95` |
+| `divider` | `#E5DEC9` | `#383838` | `#E0E2E8` | `#38342E` | `#242728` | `#EBEBEB` | `#E0E0E0` | `#E8EAED` |
+| `selectedSurface` | `#EFE6D8` | `#193D2C` | `#FFF4C4` | `#25221E` | `#1B1518` | `#EFF6FF` | `#E8F2FF` | `#14229ED9` |
+| `iconTile` | `#EFE6D8` | `#193D2C` | `#FFD02F` | `#2F2B26` | `#261618` | `#D3E5FF` | `#D6EAFF` | `#E5F4FB` |
+| `secondaryText` | `#6C6A64` | `#B2B2B2` | `#555A6A` | `#A8A49E` | `#9C9C9D` | `#4D4D4D` | `#5C5C60` | `#525E6C` |
+| `textTertiary` | `#8C887F` | `#7E7E7E` | `#7C8294` | `#7C7770` | `#7D7F82` | `#6B6B6B` | `#68686E` | `#7A8694` |
 
-> **Pixel-Fingerprint Invariant**: All 6 skins maintain pairwise distinct outer-margin `background` colors (`< 97%` pixel match) on Settings pages for deterministic visual verification.
+> **Pixel-Fingerprint Invariant**: All 9 skins maintain pairwise distinct outer-margin `background` colors (`< 97%` pixel match) on Settings pages for deterministic visual verification.
 
 ---
 

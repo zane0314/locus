@@ -72,7 +72,7 @@ class PreferenceActionTest {
     fun fiveChineseSkinsReplaceIndependentLauncherChoice() {
         val preferences = preferenceSections(AppData()).flatMap { it.second }
         val skins = preferences.single { it.key == "uiSkin" }
-        assertEquals(listOf("prism", "linear", "claude", "supabase", "miro", "soot"), skins.choices.map { it.first })
+        assertEquals(listOf("prism", "linear", "claude", "supabase", "miro", "soot", "raycast", "vercel", "apple"), skins.choices.map { it.first })
         assertTrue("独立图标选项仍在目录中", preferences.none { it.key=="launcherIcon" })
         assertTrue("旧皮肤仍出现在界面皮肤选项", skins.choices.none { it.first in setOf("azure", "spectrum") })
         assertTrue("夜间模式设置仍出现在设置目录", preferences.none { it.key == "theme" || it.title == "夜间模式" })

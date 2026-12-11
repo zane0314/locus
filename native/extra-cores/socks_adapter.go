@@ -11,6 +11,42 @@ import (
 	"time"
 )
 
+const (
+	socksCopyBufSize   = 64 << 10
+	loopbackTCPBufSize = 256 << 10
+)
+
+var socksCopyBufPool = sync.Pool{
+	New: func() any {
+		b := make([]byte, socksCopyBufSize)
+		return &b
+	},
+}
+
+func copyPooled(dst io.Writer, src io.Reader) (int64, error) {
+	// Fast path: let *net.TCPConn (ReaderFrom/splice) and WriterTo run directly
+	// without leasing a 64 KiB buffer for the lifetime of an idle connection.
+	if _, ok := dst.(io.ReaderFrom); ok {
+		return io.Copy(dst, src)
+	}
+	if _, ok := src.(io.WriterTo); ok {
+		return io.Copy(dst, src)
+	}
+	bp := socksCopyBufPool.Get().(*[]byte)
+	defer socksCopyBufPool.Put(bp)
+	return io.CopyBuffer(dst, src, *bp)
+}
+
+func tuneLoopbackTCP(conn net.Conn) {
+	tc, ok := conn.(*net.TCPConn)
+	if !ok {
+		return
+	}
+	_ = tc.SetNoDelay(true)
+	_ = tc.SetReadBuffer(loopbackTCPBufSize)
+	_ = tc.SetWriteBuffer(loopbackTCPBufSize)
+}
+
 type socksBridge struct {
 	listener net.Listener
 	upstream string
@@ -177,6 +213,9 @@ func (a *socksAdapter) handle(client net.Conn, upstreamAddr string) {
 		_ = upstream.Close()
 	}()
 
+	tuneLoopbackTCP(client)
+	tuneLoopbackTCP(upstream)
+
 	deadline := time.Now().Add(10 * time.Second)
 	_ = client.SetDeadline(deadline)
 	_ = upstream.SetDeadline(deadline)
@@ -189,12 +228,12 @@ func (a *socksAdapter) handle(client net.Conn, upstreamAddr string) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _ = io.Copy(client, upstream)
+		_, _ = copyPooled(client, upstream)
 		if tc, ok := client.(*net.TCPConn); ok {
 			_ = tc.CloseWrite()
 		}
 	}()
-	_, _ = io.Copy(upstream, client)
+	_, _ = copyPooled(upstream, client)
 	if tc, ok := upstream.(*net.TCPConn); ok {
 		_ = tc.CloseWrite()
 	}
@@ -204,107 +243,98 @@ func (a *socksAdapter) handle(client net.Conn, upstreamAddr string) {
 // normalizeAssociate proxies the SOCKS5 handshake to Xray and rewrites UDP ASSOCIATE
 // requests (CMD=0x03) to ATYP=0x01 with 0.0.0.0:0 so Xray accepts sing-box UDP associations.
 func normalizeAssociate(client, upstream net.Conn) error {
-	header := make([]byte, 2)
-	if _, err := io.ReadFull(client, header); err != nil {
+	var buf [264]byte
+	if _, err := io.ReadFull(client, buf[:2]); err != nil {
 		return err
 	}
-	if header[0] != 0x05 {
+	if buf[0] != 0x05 {
 		return errors.New("SOCKS5 required")
 	}
-	methods := make([]byte, int(header[1]))
-	if _, err := io.ReadFull(client, methods); err != nil {
+	nMethods := int(buf[1])
+	if _, err := io.ReadFull(client, buf[2:2+nMethods]); err != nil {
 		return err
 	}
-	greeting := append(header, methods...)
-	if _, err := upstream.Write(greeting); err != nil {
+	if _, err := upstream.Write(buf[:2+nMethods]); err != nil {
 		return err
 	}
 
-	reply := make([]byte, 2)
-	if _, err := io.ReadFull(upstream, reply); err != nil {
+	if _, err := io.ReadFull(upstream, buf[:2]); err != nil {
 		return err
 	}
-	if _, err := client.Write(reply); err != nil {
+	if _, err := client.Write(buf[:2]); err != nil {
 		return err
 	}
-	switch reply[1] {
+	switch buf[1] {
 	case 0x00:
 		// No authentication
 	case 0x02:
 		// RFC 1929 username/password subnegotiation
-		authHdr := make([]byte, 2)
-		if _, err := io.ReadFull(client, authHdr); err != nil {
+		var authBuf [516]byte
+		if _, err := io.ReadFull(client, authBuf[:2]); err != nil {
 			return err
 		}
-		user := make([]byte, int(authHdr[1]))
-		if _, err := io.ReadFull(client, user); err != nil {
+		uLen := int(authBuf[1])
+		if _, err := io.ReadFull(client, authBuf[2:2+uLen]); err != nil {
 			return err
 		}
-		plenBuf := make([]byte, 1)
-		if _, err := io.ReadFull(client, plenBuf); err != nil {
+		pLenOffset := 2 + uLen
+		if _, err := io.ReadFull(client, authBuf[pLenOffset:pLenOffset+1]); err != nil {
 			return err
 		}
-		pass := make([]byte, int(plenBuf[0]))
-		if _, err := io.ReadFull(client, pass); err != nil {
+		pLen := int(authBuf[pLenOffset])
+		totalAuth := pLenOffset + 1 + pLen
+		if _, err := io.ReadFull(client, authBuf[pLenOffset+1:totalAuth]); err != nil {
 			return err
 		}
-		authReq := make([]byte, 0, 3+len(user)+len(pass))
-		authReq = append(authReq, authHdr...)
-		authReq = append(authReq, user...)
-		authReq = append(authReq, plenBuf[0])
-		authReq = append(authReq, pass...)
-		if _, err := upstream.Write(authReq); err != nil {
+		if _, err := upstream.Write(authBuf[:totalAuth]); err != nil {
 			return err
 		}
-		authResp := make([]byte, 2)
-		if _, err := io.ReadFull(upstream, authResp); err != nil {
+		if _, err := io.ReadFull(upstream, authBuf[:2]); err != nil {
 			return err
 		}
-		if _, err := client.Write(authResp); err != nil {
+		if _, err := client.Write(authBuf[:2]); err != nil {
 			return err
 		}
-		if authResp[1] != 0x00 {
+		if authBuf[1] != 0x00 {
 			return errors.New("SOCKS authentication failed")
 		}
 	default:
 		return errors.New("unsupported SOCKS authentication method")
 	}
 
-	reqHdr := make([]byte, 4)
-	if _, err := io.ReadFull(client, reqHdr); err != nil {
+	if _, err := io.ReadFull(client, buf[:4]); err != nil {
 		return err
 	}
-	var addrAndPort []byte
-	switch reqHdr[3] {
+	var reqLen int
+	switch buf[3] {
 	case 0x01:
-		addrAndPort = make([]byte, 4+2)
-		if _, err := io.ReadFull(client, addrAndPort); err != nil {
+		reqLen = 4 + 4 + 2
+		if _, err := io.ReadFull(client, buf[4:reqLen]); err != nil {
 			return err
 		}
 	case 0x03:
-		lenBuf := make([]byte, 1)
-		if _, err := io.ReadFull(client, lenBuf); err != nil {
+		if _, err := io.ReadFull(client, buf[4:5]); err != nil {
 			return err
 		}
-		body := make([]byte, int(lenBuf[0])+2)
-		if _, err := io.ReadFull(client, body); err != nil {
+		domLen := int(buf[4])
+		reqLen = 4 + 1 + domLen + 2
+		if _, err := io.ReadFull(client, buf[5:reqLen]); err != nil {
 			return err
 		}
-		addrAndPort = append(lenBuf, body...)
 	case 0x04:
-		addrAndPort = make([]byte, 16+2)
-		if _, err := io.ReadFull(client, addrAndPort); err != nil {
+		reqLen = 4 + 16 + 2
+		if _, err := io.ReadFull(client, buf[4:reqLen]); err != nil {
 			return err
 		}
 	default:
 		return errors.New("invalid SOCKS address type")
 	}
 
-	if reqHdr[1] == 0x03 {
-		reqHdr[3] = 0x01
-		addrAndPort = make([]byte, 6)
+	if buf[1] == 0x03 {
+		buf[3] = 0x01
+		clear(buf[4:10])
+		reqLen = 10
 	}
-	req := append(reqHdr, addrAndPort...)
-	_, err := upstream.Write(req)
+	_, err := upstream.Write(buf[:reqLen])
 	return err
 }

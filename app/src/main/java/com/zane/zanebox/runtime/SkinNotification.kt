@@ -10,5 +10,8 @@ internal val skinNotificationIcons=linkedMapOf(
     "supabase" to R.drawable.links_status_supabase,
     "miro" to R.drawable.links_status_miro,
     "soot" to R.drawable.links_status_soot,
+    "raycast" to R.drawable.links_status_raycast,
+    "vercel" to R.drawable.links_status_vercel,
+    "apple" to R.drawable.links_status_apple,
 )
 internal fun skinNotificationIcon(skin:String)=skinNotificationIcons.getValue(resolvedUiSkin(skin))

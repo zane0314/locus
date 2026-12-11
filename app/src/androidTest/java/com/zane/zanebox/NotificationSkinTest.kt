@@ -30,7 +30,7 @@ class NotificationSkinTest {
     }
     @Test fun fiveSmallIconsRefreshWithoutRestartAndSurviveBackgroundAndReopen() {
         assertEquals(uiSkinChoices.map {it.first}.toSet(),skinNotificationIcons.keys)
-        assertEquals(6,skinNotificationIcons.values.toSet().size)
+        assertEquals(9,skinNotificationIcons.values.toSet().size)
         val store=ZaneStore(context);val before=store.snapshot()
         var scenario:ActivityScenario<MainActivity>?=null
         val asset=File(context.filesDir,"core-assets/yacd/index.html")

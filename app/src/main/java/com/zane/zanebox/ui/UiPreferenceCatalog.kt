@@ -14,7 +14,7 @@ internal data class Preference(
 )
 internal fun boolean(key:String,title:String,default:Boolean=SettingDefaults.value(key,"false").toBoolean())=Preference(key,title,default.toString(),boolean=true)
 internal fun choice(key:String,title:String,default:String,vararg values:Pair<String,String>)=Preference(key,title,default,values.toList())
-internal val uiSkinChoices=listOf("prism" to "棱镜流光","linear" to "深夜线条","claude" to "暖纸陶色","supabase" to "深色翡翠","miro" to "明黄工作台","soot" to "灯黑炭色")
+internal val uiSkinChoices=listOf("prism" to "棱镜流光","linear" to "深夜线条","claude" to "暖纸陶色","supabase" to "深色翡翠","miro" to "明黄工作台","soot" to "灯黑炭色","raycast" to "深空指令台","vercel" to "极简黑白工程","apple" to "原生澄净")
 // Retired skins render as the retained original UI without rewriting imported settings.
 internal fun resolvedUiSkin(value:String)=value.lowercase(java.util.Locale.ROOT).takeIf { id->uiSkinChoices.any {it.first==id} } ?: "prism"
 internal val strategies=listOf("" to "自动","prefer_ipv4" to "优先 IPv4","prefer_ipv6" to "优先 IPv6","ipv4_only" to "仅 IPv4","ipv6_only" to "仅 IPv6")

@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"slices"
+	"sync"
 	"syscall"
 	"time"
 
@@ -675,7 +676,9 @@ func (s *System) processIPv4UDP(ipHdr header.IPv4, udpHdr header.UDP) error {
 	if !destination.Addr.IsGlobalUnicast() {
 		return nil
 	}
-	s.udpNat.NewPacket([][]byte{udpHdr.Payload()}, source, destination, ipHdr)
+	var single [1][]byte
+	single[0] = udpHdr.Payload()
+	s.udpNat.NewPacket(single[:], source, destination, ipHdr)
 	return nil
 }
 
@@ -688,7 +691,9 @@ func (s *System) processIPv6UDP(ipHdr header.IPv6, udpHdr header.UDP) error {
 	if !destination.Addr.IsGlobalUnicast() {
 		return nil
 	}
-	s.udpNat.NewPacket([][]byte{udpHdr.Payload()}, source, destination, ipHdr)
+	var single [1][]byte
+	single[0] = udpHdr.Payload()
+	s.udpNat.NewPacket(single[:], source, destination, ipHdr)
 	return nil
 }
 
@@ -758,6 +763,30 @@ func (s *System) processIPv6ICMP(ipHdr header.IPv6, icmpHdr header.ICMPv6) (bool
 		Dst:    ipHdr.DestinationAddressSlice(),
 	}))
 	return true, nil
+}
+
+var systemPacketBatchPool = sync.Pool{
+	New: func() any {
+		s := make([][]byte, 0, 64)
+		return &s
+	},
+}
+
+func getSystemPacketBatch(n int) (*[][]byte, [][]byte) {
+	ptr := systemPacketBatchPool.Get().(*[][]byte)
+	s := *ptr
+	if cap(s) < n {
+		s = make([][]byte, n)
+	} else {
+		s = s[:n]
+	}
+	return ptr, s
+}
+
+func putSystemPacketBatch(ptr *[][]byte, s [][]byte) {
+	clear(s)
+	*ptr = s[:0]
+	systemPacketBatchPool.Put(ptr)
 }
 
 type systemUDPPacketWriter4 struct {
@@ -835,7 +864,8 @@ func (w *systemUDPPacketWriter4) WritePacketBatch(buffers []*buf.Buffer, destina
 	}()
 	switch tunInterface := w.tun.(type) {
 	case LinuxTUN:
-		packets := make([][]byte, len(buffers))
+		ptr, packets := getSystemPacketBatch(len(buffers))
+		defer putSystemPacketBatch(ptr, packets)
 		for index, buffer := range buffers {
 			buffer = w.preparePacket(buffer, destinations[index])
 			buffer.Advance(-w.frontHeadroom)
@@ -928,7 +958,8 @@ func (w *systemUDPPacketWriter6) WritePacketBatch(buffers []*buf.Buffer, destina
 	}()
 	switch tunInterface := w.tun.(type) {
 	case LinuxTUN:
-		packets := make([][]byte, len(buffers))
+		ptr, packets := getSystemPacketBatch(len(buffers))
+		defer putSystemPacketBatch(ptr, packets)
 		for index, buffer := range buffers {
 			buffer = w.preparePacket(buffer, destinations[index])
 			buffer.Advance(-w.frontHeadroom)

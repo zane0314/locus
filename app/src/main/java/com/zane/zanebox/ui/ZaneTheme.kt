@@ -139,6 +139,42 @@ internal val SootDark = LinearLight.copy(
     chipSelectedBg=Color(0xFF2F2B26), monoNumbers=true,
     switchTrackOff=Color(0xFF38342E),
 )
+internal val RaycastDark = LinearLight.copy(
+    name="raycast", primary=Color(0xFFFFFFFF), primaryDark=Color(0xFFE8E8E8),
+    background=Color(0xFF07080A), surface=Color(0xFF0D0D0D), surfaceElevated=Color(0xFF121212),
+    onSurface=Color(0xFFF4F4F6), secondaryText=Color(0xFF9C9C9D), divider=Color(0xFF242728),
+    iconTile=Color(0xFF261618), selectedSurface=Color(0xFF1B1518),
+    success=Color(0xFF59D499), warning=Color(0xFFFFC533), error=Color(0xFFFF6161),
+    backdropStart=Color(0xFF07080A), backdropCenter=Color(0xFF07080A), backdropEnd=Color(0xFF07080A),
+    onPrimary=Color(0xFF000000), dark=true,
+    hairlineStrong=Color(0xFF434345), textTertiary=Color(0xFF7D7F82),
+    chipSelectedBg=Color(0xFF261618), monoNumbers=true,
+    switchTrackOff=Color(0xFF242728),
+)
+internal val VercelLight = LinearLight.copy(
+    name="vercel", primary=Color(0xFF171717), primaryDark=Color(0xFF0070F3),
+    background=Color(0xFFFAFAFA), surface=Color(0xFFFFFFFF), surfaceElevated=Color(0xFFF5F5F5),
+    onSurface=Color(0xFF171717), secondaryText=Color(0xFF4D4D4D), divider=Color(0xFFEBEBEB),
+    iconTile=Color(0xFFD3E5FF), selectedSurface=Color(0xFFEFF6FF),
+    success=Color(0xFF0070F3), warning=Color(0xFFAB570A), error=Color(0xFFC50000),
+    backdropStart=Color(0xFFFAFAFA), backdropCenter=Color(0xFFFAFAFA), backdropEnd=Color(0xFFFAFAFA),
+    onPrimary=Color(0xFFFFFFFF), dark=false,
+    hairlineStrong=Color(0xFFA1A1A1), textTertiary=Color(0xFF6B6B6B),
+    chipSelectedBg=Color(0xFFD3E5FF), monoNumbers=true,
+    switchTrackOff=Color(0xFFD4D4D4),
+)
+internal val AppleLight = LinearLight.copy(
+    name="apple", primary=Color(0xFF0066CC), primaryDark=Color(0xFF0071E3),
+    background=Color(0xFFF5F5F7), surface=Color(0xFFFFFFFF), surfaceElevated=Color(0xFFFAFAFC),
+    onSurface=Color(0xFF1D1D1F), secondaryText=Color(0xFF5C5C60), divider=Color(0xFFE0E0E0),
+    iconTile=Color(0xFFD6EAFF), selectedSurface=Color(0xFFE8F2FF),
+    success=Color(0xFF248A3D), warning=Color(0xFFB25000), error=Color(0xFFD70015),
+    backdropStart=Color(0xFFF5F5F7), backdropCenter=Color(0xFFF5F5F7), backdropEnd=Color(0xFFF5F5F7),
+    onPrimary=Color(0xFFFFFFFF), dark=false,
+    hairlineStrong=Color(0xFFD2D2D7), textTertiary=Color(0xFF68686E),
+    chipSelectedBg=Color(0xFFD6EAFF), monoNumbers=false,
+    switchTrackOff=Color(0xFFD2D2D7),
+)
 
 val LocalZaneSkin = compositionLocalOf { PrismLight }
 
@@ -204,7 +240,8 @@ fun ZaneTheme(data: AppData, content: @Composable () -> Unit) {
     val view=LocalView.current
     val context=LocalContext.current
     val skin=when(resolvedUiSkin(data.setting("uiSkin"))) {
-        "linear"->LinearLight; "claude"->ClaudeLight; "supabase"->SupabaseDark; "miro"->MiroLight; "soot"->SootDark; else->PrismLight
+        "linear"->LinearLight; "claude"->ClaudeLight; "supabase"->SupabaseDark; "miro"->MiroLight; "soot"->SootDark
+        "raycast"->RaycastDark; "vercel"->VercelLight; "apple"->AppleLight; else->PrismLight
     }
     SideEffect { (context as? android.app.Activity)?.window?.let{configureSystemBars(it,view,skin.dark)} }
     val inverseBg = if(skin.dark) skin.surfaceElevated else Color(0xFF1F2228)
@@ -248,6 +285,27 @@ fun ZaneTheme(data: AppData, content: @Composable () -> Unit) {
                 medium=androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
                 large=androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
                 extraLarge=androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+            )
+            "raycast"->ZaneShapes.copy(
+                extraSmall=androidx.compose.foundation.shape.RoundedCornerShape(6.dp),
+                small=androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
+                medium=androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
+                large=androidx.compose.foundation.shape.RoundedCornerShape(12.dp),
+                extraLarge=androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+            )
+            "vercel"->ZaneShapes.copy(
+                extraSmall=androidx.compose.foundation.shape.RoundedCornerShape(6.dp),
+                small=androidx.compose.foundation.shape.RoundedCornerShape(6.dp),
+                medium=androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
+                large=androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
+                extraLarge=androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
+            )
+            "apple"->ZaneShapes.copy(
+                extraSmall=androidx.compose.foundation.shape.RoundedCornerShape(8.dp),
+                small=androidx.compose.foundation.shape.RoundedCornerShape(10.dp),
+                medium=androidx.compose.foundation.shape.RoundedCornerShape(14.dp),
+                large=androidx.compose.foundation.shape.RoundedCornerShape(16.dp),
+                extraLarge=androidx.compose.foundation.shape.RoundedCornerShape(20.dp),
             )
             "miro"->ZaneShapes.copy(extraSmall=androidx.compose.foundation.shape.RoundedCornerShape(50),small=androidx.compose.foundation.shape.RoundedCornerShape(24.dp),medium=androidx.compose.foundation.shape.RoundedCornerShape(24.dp),large=androidx.compose.foundation.shape.RoundedCornerShape(24.dp))
             "supabase"->ZaneShapes.copy(extraSmall=androidx.compose.foundation.shape.RoundedCornerShape(6.dp),small=androidx.compose.foundation.shape.RoundedCornerShape(6.dp),medium=androidx.compose.foundation.shape.RoundedCornerShape(12.dp),large=androidx.compose.foundation.shape.RoundedCornerShape(12.dp))
