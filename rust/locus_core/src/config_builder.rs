@@ -1,7 +1,6 @@
 use crate::chain_routing::{
-    chain_target_nodes, chain_unavailable_reason, derived_group_source_id,
-    effective_chain_targets, raw_chain_ids, raw_route_ids, validate_chain_node_settings,
-    validate_chain_target_syntax, ChainTargets,
+    chain_target_nodes, derived_group_source_id, raw_chain_ids, raw_route_ids,
+    validate_chain_node_settings, validate_chain_target_syntax, ChainIndex, ChainTargets,
 };
 use crate::models::{AppData, Group, Node};
 use crate::multicore_planner::{normalize_core_kind, CORE_SING_BOX, EXPERIMENTAL_CORE_KEY};
@@ -204,6 +203,11 @@ pub fn normalize_advanced(rule: &mut Map<String, Value>) -> Result<(), String> {
 }
 
 pub fn target_warnings(data: &AppData) -> Vec<String> {
+    let chain_index = ChainIndex::new(data);
+    target_warnings_with_index(data, &chain_index)
+}
+
+fn target_warnings_with_index(data: &AppData, chain_index: &ChainIndex<'_>) -> Vec<String> {
     let enabled_groups: HashSet<i64> = data
         .groups
         .iter()
@@ -221,16 +225,16 @@ pub fn target_warnings(data: &AppData) -> Vec<String> {
         .iter()
         .filter(|n| {
             enabled_groups.contains(&n.group_id)
-                && chain_unavailable_reason(data, n).is_none()
+                && chain_index.chain_unavailable_reason(n).is_none()
                 && serde_json::from_str::<Value>(&n.outbound)
                     .ok()
                     .and_then(|v| v.get("type").and_then(Value::as_str).map(|s| s != "custom"))
                     .unwrap_or(true)
         })
         .collect();
-    let auto_empty = !eligible_nodes
-        .iter()
-        .any(|n| sub_groups.contains(&n.group_id));
+    let eligible_node_ids: HashSet<i64> = eligible_nodes.iter().map(|n| n.id).collect();
+    let eligible_group_ids: HashSet<i64> = eligible_nodes.iter().map(|n| n.group_id).collect();
+    let auto_empty = !eligible_group_ids.iter().any(|gid| sub_groups.contains(gid));
     let mut out = Vec::new();
     for service in smart_policy_keys(data) {
         let choice = smart_target(data, &service);
@@ -241,12 +245,12 @@ pub fn target_warnings(data: &AppData) -> Vec<String> {
             auto_empty
         } else if let Some(rest) = choice.strip_prefix("group:") {
             match rest.parse::<i64>() {
-                Ok(gid) if gid > 0 => !eligible_nodes.iter().any(|n| n.group_id == gid),
+                Ok(gid) if gid > 0 => !eligible_group_ids.contains(&gid),
                 _ => true,
             }
         } else if let Some(rest) = choice.strip_prefix("node:") {
             match rest.parse::<i64>() {
-                Ok(nid) if nid > 0 => !eligible_nodes.iter().any(|n| n.id == nid),
+                Ok(nid) if nid > 0 => !eligible_node_ids.contains(&nid),
                 _ => true,
             }
         } else if let Some(rest) = choice.strip_prefix("merge:") {
@@ -256,9 +260,11 @@ pub fn target_warnings(data: &AppData) -> Vec<String> {
                     .iter()
                     .find(|mg| mg.id == mid)
                     .map(|mg| {
-                        !eligible_nodes
-                            .iter()
-                            .any(|n| mg.node_ids.contains(&n.id) || mg.group_ids.contains(&n.group_id))
+                        !mg.node_ids.iter().any(|nid| eligible_node_ids.contains(nid))
+                            && !mg
+                                .group_ids
+                                .iter()
+                                .any(|gid| eligible_group_ids.contains(gid))
                     })
                     .unwrap_or(true),
                 _ => true,
@@ -274,13 +280,14 @@ pub fn target_warnings(data: &AppData) -> Vec<String> {
 }
 
 pub fn warnings(data: &AppData) -> Vec<String> {
+    let chain_index = ChainIndex::new(data);
     let mut out = Vec::new();
     for node in &data.nodes {
-        if let Some(reason) = chain_unavailable_reason(data, node) {
+        if let Some(reason) = chain_index.chain_unavailable_reason(node) {
             out.push(format!("{}：{reason}", node.name));
         }
     }
-    out.extend(target_warnings(data));
+    out.extend(target_warnings_with_index(data, &chain_index));
     for service in smart_policy_keys(data) {
         if smart_target(data, &service) == "off" {
             continue;
@@ -664,6 +671,7 @@ pub fn build_config(
         return Err("没有可用节点".to_string());
     }
 
+    let chain_index = ChainIndex::new(data);
     let mut dynamic_chains = false;
     let mut dynamic_chain_tags: HashSet<String> = HashSet::new();
     let mut out: Vec<Value> = Vec::new();
@@ -848,13 +856,13 @@ pub fn build_config(
 
     for &n in &nodes {
         validate_chain_node_settings(data, n, &nodes_by_id)?;
-        if chain_unavailable_reason(data, n).is_some() {
+        if chain_index.chain_unavailable_reason(n).is_some() {
             let tag = format!("node-{}", n.id);
             out.push(json!({ "type": "block", "tag": tag }));
             emitted.insert(tag);
             continue;
         }
-        let targets = effective_chain_targets(data, n);
+        let targets = chain_index.effective_chain_targets(n);
         let body = if let Some(p) = raw_paths.get(&n.id) {
             p.clone()
         } else {
@@ -963,7 +971,7 @@ pub fn build_config(
             Some(tag)
         } else {
             let rf = front_refs[0];
-            let tag = if effective_chain_targets(data, rf) == ChainTargets::default() {
+            let tag = if chain_index.effective_chain_targets(rf) == ChainTargets::default() {
                 format!("node-{}", rf.id)
             } else {
                 format!("chain-{}-front-{}", n.id, rf.id)
@@ -1156,10 +1164,12 @@ pub fn build_config(
             if !matches!(mg.mode.as_str(), "selector" | "urltest") {
                 return Err("合并组模式无效".to_string());
             }
+            let mg_node_ids: HashSet<i64> = mg.node_ids.iter().copied().collect();
+            let mg_group_ids: HashSet<i64> = mg.group_ids.iter().copied().collect();
             let mut members_set = IndexSet::new();
             for &n in &eligible {
-                if (mg.node_ids.contains(&n.id) || mg.group_ids.contains(&n.group_id))
-                    && chain_unavailable_reason(data, n).is_none()
+                if (mg_node_ids.contains(&n.id) || mg_group_ids.contains(&n.group_id))
+                    && chain_index.chain_unavailable_reason(n).is_none()
                     && beans[&n.id].get("type").and_then(Value::as_str) != Some("custom")
                 {
                     members_set.insert(format!("node-{}", n.id));
@@ -1413,7 +1423,8 @@ pub fn build_config(
                 .iter()
                 .copied()
                 .filter(|n| {
-                    sub_groups.contains(&n.group_id) && chain_unavailable_reason(data, n).is_none()
+                    sub_groups.contains(&n.group_id)
+                        && chain_index.chain_unavailable_reason(n).is_none()
                 })
                 .collect();
             if cands.is_empty() {
@@ -1450,7 +1461,7 @@ pub fn build_config(
                 .map(|list| {
                     list.iter()
                         .filter(|n| {
-                            chain_unavailable_reason(data, n).is_none()
+                            chain_index.chain_unavailable_reason(n).is_none()
                                 && beans[&n.id].get("type").and_then(Value::as_str) != Some("custom")
                         })
                         .map(|n| format!("node-{}", n.id))
@@ -1476,10 +1487,12 @@ pub fn build_config(
             Ok(Some(tag))
         } else {
             if let Some(rest) = choice.strip_prefix("node:") {
-                if !candidate_nodes
-                    .iter()
-                    .any(|n| n.id.to_string() == rest && chain_unavailable_reason(data, n).is_none())
-                {
+                let target_id = rest.parse::<i64>().ok();
+                if !target_id.is_some_and(|tid| {
+                    candidate_nodes
+                        .iter()
+                        .any(|n| n.id == tid && chain_index.chain_unavailable_reason(n).is_none())
+                }) {
                     return Ok(None);
                 }
             } else if let Some(rest) = choice.strip_prefix("merge:") {
@@ -1488,10 +1501,11 @@ pub fn build_config(
                     .ok()
                     .and_then(|mid| data.merges.iter().find(|mg| mg.id == mid))
                     .is_some_and(|mg| {
+                        let mg_node_ids: HashSet<i64> = mg.node_ids.iter().copied().collect();
+                        let mg_group_ids: HashSet<i64> = mg.group_ids.iter().copied().collect();
                         candidate_nodes.iter().any(|n| {
-                            chain_unavailable_reason(data, n).is_none()
-                                && (mg.node_ids.contains(&n.id)
-                                    || mg.group_ids.contains(&n.group_id))
+                            (mg_node_ids.contains(&n.id) || mg_group_ids.contains(&n.group_id))
+                                && chain_index.chain_unavailable_reason(n).is_none()
                         })
                     });
                 if !has_usable {

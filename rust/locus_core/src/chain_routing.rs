@@ -1,6 +1,7 @@
 use crate::models::{AppData, Group, Node};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::cell::{OnceCell, RefCell};
 use std::collections::{HashMap, HashSet};
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,7 +57,14 @@ pub fn group_chain_targets(group: &Group) -> ChainTargets {
 }
 
 pub fn node_chain_targets(node: &Node) -> ChainTargets {
-    let meta = parse_obj(&node.metadata);
+    let trimmed = node.metadata.trim();
+    if trimmed.is_empty() || trimmed == "{}" {
+        return ChainTargets {
+            front: "inherit".to_string(),
+            landing: "inherit".to_string(),
+        };
+    }
+    let meta = parse_obj(trimmed);
     let chain = meta.get("chain").and_then(Value::as_object);
     let front = chain
         .and_then(|c| c.get("front"))
@@ -460,22 +468,103 @@ pub fn derived_group_unavailable_reason(data: &AppData, group: &Group) -> Option
     None
 }
 
-pub fn chain_unavailable_reason(data: &AppData, node: &Node) -> Option<String> {
-    let groups: HashMap<i64, &Group> = data.groups.iter().map(|g| (g.id, g)).collect();
-    let nodes: HashMap<i64, &Node> = data.nodes.iter().map(|n| (n.id, n)).collect();
-    if let Some(g) = groups.get(&node.group_id) {
-        if let Some(reason) = derived_group_unavailable_reason(data, g) {
-            return Some(reason);
+pub struct ChainIndex<'a> {
+    data: &'a AppData,
+    groups_by_id: HashMap<i64, &'a Group>,
+    nodes_by_id: HashMap<i64, &'a Node>,
+    nodes_by_group: HashMap<i64, Vec<&'a Node>>,
+    group_targets: HashMap<i64, ChainTargets>,
+    derived_group_reasons: HashMap<i64, Option<String>>,
+    source_tag_index: OnceCell<HashMap<(i64, String), &'a Node>>,
+    reason_cache: RefCell<HashMap<i64, Option<String>>>,
+}
+
+impl<'a> ChainIndex<'a> {
+    pub fn new(data: &'a AppData) -> Self {
+        let mut groups_by_id = HashMap::with_capacity(data.groups.len());
+        let mut group_targets = HashMap::with_capacity(data.groups.len());
+        for g in &data.groups {
+            groups_by_id.insert(g.id, g);
+            group_targets.insert(g.id, group_chain_targets(g));
+        }
+        let mut nodes_by_id = HashMap::with_capacity(data.nodes.len());
+        let mut nodes_by_group: HashMap<i64, Vec<&'a Node>> = HashMap::with_capacity(data.groups.len());
+        for n in &data.nodes {
+            nodes_by_id.insert(n.id, n);
+            nodes_by_group.entry(n.group_id).or_default().push(n);
+        }
+        let mut derived_group_reasons = HashMap::with_capacity(data.groups.len());
+        for g in &data.groups {
+            let source_id = derived_group_source_id(g);
+            let reason = if source_id == 0 {
+                None
+            } else if !groups_by_id.contains_key(&source_id) {
+                Some("源分组已删除".to_string())
+            } else if nodes_by_group.get(&source_id).map_or(true, Vec::is_empty) {
+                Some("源分组没有节点".to_string())
+            } else {
+                None
+            };
+            derived_group_reasons.insert(g.id, reason);
+        }
+        Self {
+            data,
+            groups_by_id,
+            nodes_by_id,
+            nodes_by_group,
+            group_targets,
+            derived_group_reasons,
+            source_tag_index: OnceCell::new(),
+            reason_cache: RefCell::new(HashMap::new()),
         }
     }
-    let mut visited = HashSet::new();
-    fn raw(
-        id: i64,
-        data: &AppData,
-        nodes: &HashMap<i64, &Node>,
-        visited: &mut HashSet<i64>,
-    ) -> Option<String> {
-        let source = match nodes.get(&id).copied() {
+
+    pub fn effective_chain_targets(&self, node: &Node) -> ChainTargets {
+        let own = node_chain_targets(node);
+        let inherited = self
+            .group_targets
+            .get(&node.group_id)
+            .cloned()
+            .unwrap_or_default();
+        let self_ref = format!("node:{}", node.id);
+        let exempt = inherited.front == self_ref || inherited.landing == self_ref;
+        let base = if exempt {
+            ChainTargets::default()
+        } else {
+            inherited
+        };
+        ChainTargets {
+            front: if own.front == "inherit" {
+                base.front
+            } else {
+                own.front
+            },
+            landing: if own.landing == "inherit" {
+                base.landing
+            } else {
+                own.landing
+            },
+        }
+    }
+
+    fn source_tag_map(&self) -> &HashMap<(i64, String), &'a Node> {
+        self.source_tag_index.get_or_init(|| {
+            let mut map = HashMap::new();
+            for n in &self.data.nodes {
+                let trimmed = n.metadata.trim();
+                if trimmed.is_empty() || trimmed == "{}" {
+                    continue;
+                }
+                if let Some(tag) = parse_obj(trimmed).get("sourceTag").and_then(Value::as_str) {
+                    map.entry((n.group_id, tag.to_string())).or_insert(n);
+                }
+            }
+            map
+        })
+    }
+
+    fn raw_unavailable(&self, id: i64, visited: &mut HashSet<i64>) -> Option<String> {
+        let source = match self.nodes_by_id.get(&id).copied() {
             Some(s) => s,
             None => return Some("链路引用的节点已删除".to_string()),
         };
@@ -487,7 +576,7 @@ pub fn chain_unavailable_reason(data: &AppData, node: &Node) -> Option<String> {
             if let Some(members) = bean.get("node_ids").and_then(Value::as_array) {
                 for m in members {
                     if let Some(mid) = m.as_i64() {
-                        if let Some(r) = raw(mid, data, nodes, visited) {
+                        if let Some(r) = self.raw_unavailable(mid, visited) {
                             return Some(r);
                         }
                     }
@@ -496,17 +585,14 @@ pub fn chain_unavailable_reason(data: &AppData, node: &Node) -> Option<String> {
         }
         let detour = bean.get("detour").and_then(Value::as_str).unwrap_or("");
         if !detour.trim().is_empty() && detour != "direct" {
-            let upstream = data.nodes.iter().find(|n| {
-                n.group_id == source.group_id
-                    && parse_obj(&n.metadata)
-                        .get("sourceTag")
-                        .and_then(Value::as_str)
-                        == Some(detour)
-            });
+            let upstream = self
+                .source_tag_map()
+                .get(&(source.group_id, detour.to_string()))
+                .copied();
             match upstream {
                 None => return Some("原始上游节点已失效".to_string()),
                 Some(u) => {
-                    if let Some(r) = raw(u.id, data, nodes, visited) {
+                    if let Some(r) = self.raw_unavailable(u.id, visited) {
                         return Some(r);
                     }
                 }
@@ -515,35 +601,64 @@ pub fn chain_unavailable_reason(data: &AppData, node: &Node) -> Option<String> {
         None
     }
 
-    if let Some(r) = raw(node.id, data, &nodes, &mut visited) {
-        return Some(r);
-    }
-    let targets = effective_chain_targets(data, node);
-    for target in [&targets.front, &targets.landing] {
-        if let Some(rest) = target.strip_prefix("node:") {
-            if let Ok(id) = rest.parse::<i64>() {
-                if let Some(r) = raw(id, data, &nodes, &mut visited) {
-                    return Some(r);
-                }
+    pub fn chain_unavailable_reason(&self, node: &Node) -> Option<String> {
+        let can_cache = self
+            .nodes_by_id
+            .get(&node.id)
+            .is_some_and(|n| std::ptr::eq(*n, node));
+        if can_cache {
+            if let Some(cached) = self.reason_cache.borrow().get(&node.id) {
+                return cached.clone();
             }
-        } else if let Some(rest) = target.strip_prefix("group:") {
-            if let Ok(id) = rest.parse::<i64>() {
-                if !groups.contains_key(&id) {
-                    return Some("链路引用的分组已删除".to_string());
-                }
-                let members: Vec<&Node> = data.nodes.iter().filter(|n| n.group_id == id).collect();
-                if members.is_empty() {
-                    return Some("链路引用的分组没有节点".to_string());
-                }
-                for m in members {
-                    if let Some(r) = raw(m.id, data, &nodes, &mut visited) {
+        }
+        let result = self.compute_chain_unavailable_reason(node);
+        if can_cache {
+            self.reason_cache
+                .borrow_mut()
+                .insert(node.id, result.clone());
+        }
+        result
+    }
+
+    fn compute_chain_unavailable_reason(&self, node: &Node) -> Option<String> {
+        if let Some(Some(reason)) = self.derived_group_reasons.get(&node.group_id) {
+            return Some(reason.clone());
+        }
+        let mut visited = HashSet::new();
+        if let Some(r) = self.raw_unavailable(node.id, &mut visited) {
+            return Some(r);
+        }
+        let targets = self.effective_chain_targets(node);
+        for target in [&targets.front, &targets.landing] {
+            if let Some(rest) = target.strip_prefix("node:") {
+                if let Ok(id) = rest.parse::<i64>() {
+                    if let Some(r) = self.raw_unavailable(id, &mut visited) {
                         return Some(r);
+                    }
+                }
+            } else if let Some(rest) = target.strip_prefix("group:") {
+                if let Ok(id) = rest.parse::<i64>() {
+                    if !self.groups_by_id.contains_key(&id) {
+                        return Some("链路引用的分组已删除".to_string());
+                    }
+                    let members = match self.nodes_by_group.get(&id) {
+                        Some(m) if !m.is_empty() => m,
+                        _ => return Some("链路引用的分组没有节点".to_string()),
+                    };
+                    for m in members {
+                        if let Some(r) = self.raw_unavailable(m.id, &mut visited) {
+                            return Some(r);
+                        }
                     }
                 }
             }
         }
+        None
     }
-    None
+}
+
+pub fn chain_unavailable_reason(data: &AppData, node: &Node) -> Option<String> {
+    ChainIndex::new(data).chain_unavailable_reason(node)
 }
 
 pub fn chain_path_labels(data: &AppData, node_id: i64) -> Vec<String> {

@@ -1,4 +1,4 @@
-use locus_core::chain_routing::chain_unavailable_reason;
+use locus_core::chain_routing::ChainIndex;
 use locus_core::config_builder::{build_config, Purpose};
 use locus_core::models::{AppData, Group, MergeGroup, Node};
 use locus_core::multicore_planner::{plan_extra_core_with_allocator, CORE_MIHOMO, CORE_XRAY};
@@ -148,9 +148,10 @@ fn benchmark_config_build_and_chain_check_scaling() {
         let data = build_synthetic_app_data(n);
 
         let t0 = Instant::now();
+        let index = ChainIndex::new(&data);
         let mut unavailable = 0usize;
         for node in &data.nodes {
-            if chain_unavailable_reason(&data, node).is_some() {
+            if index.chain_unavailable_reason(node).is_some() {
                 unavailable += 1;
             }
         }
