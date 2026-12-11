@@ -65,10 +65,21 @@ class MultiCoreEngine(
     val trackedTags: List<String> get() = singBox.trackedTags
     val configuredProxyDefault: String get() = singBox.configuredProxyDefault
 
-    fun start(config: String) {
+    private fun planOrCleanSingBox(config: String): Pair<ExtraCorePlan?, String> {
+        if (!config.contains("links_experimental_core")) {
+            return null to config
+        }
         val plan = MultiCorePlanner.plan(config)
+        return if (plan == null) {
+            null to MultiCorePlanner.withCoreKind(config, MultiCorePlanner.CORE_SING_BOX)
+        } else {
+            plan to plan.singBoxConfig
+        }
+    }
+
+    fun start(config: String) {
+        val (plan, clean) = planOrCleanSingBox(config)
         if (plan == null) {
-            val clean = MultiCorePlanner.withCoreKind(config, MultiCorePlanner.CORE_SING_BOX)
             singBox.start(clean)
             activeExtraKind = null
             return
@@ -119,9 +130,8 @@ class MultiCoreEngine(
     fun wake() = singBox.wake()
 
     fun validate(config: String) {
-        val plan = MultiCorePlanner.plan(config)
+        val (plan, clean) = planOrCleanSingBox(config)
         if (plan == null) {
-            val clean = MultiCorePlanner.withCoreKind(config, MultiCorePlanner.CORE_SING_BOX)
             singBox.validate(clean)
             return
         }
@@ -149,9 +159,8 @@ class MultiCoreEngine(
         active: () -> Boolean = { true },
         block: suspend (String) -> T,
     ): T {
-        val plan = MultiCorePlanner.plan(config)
+        val (plan, clean) = planOrCleanSingBox(config)
         if (plan == null) {
-            val clean = MultiCorePlanner.withCoreKind(config, MultiCorePlanner.CORE_SING_BOX)
             val resolved = singBox.resolvedTestConfig(clean, url, timeout, active)
             return block(resolved)
         }
@@ -186,9 +195,8 @@ class MultiCoreEngine(
         singleAttempt: Boolean = false,
         active: () -> Boolean = { true },
     ): Int {
-        val plan = MultiCorePlanner.plan(config)
+        val (plan, clean) = planOrCleanSingBox(config)
         if (plan == null) {
-            val clean = MultiCorePlanner.withCoreKind(config, MultiCorePlanner.CORE_SING_BOX)
             return singBox.test(clean, url, timeout, prepared, frontDelays, singleAttempt, active)
         }
         if (!active()) throw CancellationException("测速已取消")

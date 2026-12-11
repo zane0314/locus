@@ -57,7 +57,7 @@ internal fun targetLatencyLabel(data:com.zane.zanebox.data.AppData,target:String
     com.zane.zanebox.core.RustCore.callNullableString(
         "targetLatencyLabel",
         JSONObject()
-            .put("data", data.toJson())
+            .put("data", data.toRustJson())
             .put("target", target)
             .put("testing", org.json.JSONArray(testing.toList())),
     )

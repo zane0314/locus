@@ -190,8 +190,10 @@ import org.json.JSONObject
         }
         "merges"->UiPageList("节点汇总组",onDismiss,action={IconButton(onClick={mergeEdit(null)},modifier=Modifier.testTag("add_merge")){Icon(Icons.Outlined.Add,"添加汇总组")}}) {
             if(data.merges.isEmpty())item{UiRow("暂无汇总组","合并多个分组或指定节点为分流目标")}
-            items(data.merges,key={it.id}){m->UiCard{UiRow(m.name,uiText("%s 个指定节点 · %s 个分组 · %s",m.nodeIds.size,m.groupIds.size,uiText(if(m.mode=="urltest")"自动测速" else "手动选择")),Icons.Outlined.Hub,onClick={mergeEdit(m)},translateTitle=false,modifier=Modifier.testTag("merge_${m.id}"),trailing={Row(verticalAlignment=Alignment.CenterVertically) {
-                targetLatencyLabel(data,"merge:${m.id}",testing)?.let { label->LatencyAction(label,"merge_latency_${m.id}"){vm.service.testTarget("merge:${m.id}")} }
+            items(data.merges,key={it.id}){m->
+                val mergeLatency=remember(data,m.id,testing){targetLatencyLabel(data,"merge:${m.id}",testing)}
+                UiCard{UiRow(m.name,uiText("%s 个指定节点 · %s 个分组 · %s",m.nodeIds.size,m.groupIds.size,uiText(if(m.mode=="urltest")"自动测速" else "手动选择")),Icons.Outlined.Hub,onClick={mergeEdit(m)},translateTitle=false,modifier=Modifier.testTag("merge_${m.id}"),trailing={Row(verticalAlignment=Alignment.CenterVertically) {
+                mergeLatency?.let { label->LatencyAction(label,"merge_latency_${m.id}"){vm.service.testTarget("merge:${m.id}")} }
                 UiMenu(listOf("编辑" to {mergeEdit(m)},"删除" to {confirmation=t("删除汇总组 %s？",m.name) to {vm.deleteMerge(m.id)}}))
             }})}}
         }

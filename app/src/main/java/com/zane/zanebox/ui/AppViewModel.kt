@@ -27,6 +27,7 @@ import com.zane.zanebox.backup.WebDavEntry
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.collect
+import kotlinx.coroutines.flow.flowOn
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
@@ -80,7 +81,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
         }
         viewModelScope.launch { SubscriptionScheduler.updates.collect { reloadRequests.trySend(Unit) } }
-        viewModelScope.launch { data.map { value -> value.groups.map { group -> listOf(group.id,group.enabled,group.subscriptionUrl,group.updatedAt,SubscriptionOptions.signature(group.options)) } }.distinctUntilChanged().drop(1).collect { withContext(Dispatchers.IO) { SubscriptionScheduler.reconcile(getApplication(),store.snapshot()) } } }
+        viewModelScope.launch {
+            data.map { it.groups }
+                .distinctUntilChanged()
+                .map { groups -> groups.map { group -> listOf(group.id,group.enabled,group.subscriptionUrl,group.updatedAt,SubscriptionOptions.signature(group.options)) } }
+                .distinctUntilChanged()
+                .flowOn(Dispatchers.Default)
+                .drop(1)
+                .collect { withContext(Dispatchers.IO) { SubscriptionScheduler.reconcile(getApplication(),store.snapshot()) } }
+        }
         viewModelScope.launch { service.events.collect { message.value = it;reloadRequests.trySend(Unit) } }
         viewModelScope.launch { service.testResults.collect { reloadRequests.trySend(Unit) } }
         viewModelScope.launch { service.nodeStatusUpdates.collect { reloadRequests.trySend(Unit) } }

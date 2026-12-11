@@ -56,7 +56,7 @@ internal val builtinSmartRuleFiles = mapOf(
 
 internal fun normalizeSmartTarget(value: String) = if (value.isBlank() || value.startsWith("region:")) "proxy" else value
 internal fun smartTarget(data: AppData, key: String): String =
-    RustCore.callString("smartTarget", JSONObject().put("data", data.toJson()).put("key", key))
+    normalizeSmartTarget(data.setting("smart.$key.target", "proxy"))
 
 internal val unsupportedSmartRuleTypes = setOf("USER-AGENT", "IP-ASN", "OR")
 internal fun builtinSmartRuleText(key: String, read: (String) -> String): String = builtinSmartRuleFiles[key].orEmpty().joinToString("\n") { read("anybox-rules/$it.list") }
