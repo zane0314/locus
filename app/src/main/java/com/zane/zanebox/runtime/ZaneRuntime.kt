@@ -187,7 +187,11 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         androidx.core.content.ContextCompat.registerReceiver(this,wakeReceiver,IntentFilter(Intent.ACTION_SCREEN_ON).apply{addAction("$packageName.SUBSCRIPTION_UPDATE");addAction("$packageName.AUTO_TEST");addAction(android.os.PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)},androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
         val initialization=resources.initialize {
             access.withLock {
-                currentCoroutineContext().ensureActive();store.reload();currentCoroutineContext().ensureActive();platform.initialize();currentCoroutineContext().ensureActive()
+                currentCoroutineContext().ensureActive();store.reload();currentCoroutineContext().ensureActive()
+                if(store.snapshot().settings[com.zane.zanebox.data.SettingDefaults.MTU_MIGRATION_KEY]!=com.zane.zanebox.data.SettingDefaults.MTU_MIGRATION_VERSION) {
+                    store.update { com.zane.zanebox.data.SettingDefaults.withMigratedMtuDefault(it) }
+                }
+                currentCoroutineContext().ensureActive();platform.initialize();currentCoroutineContext().ensureActive()
                 val saved=store.snapshot().setting("trafficData")
                 if(saved.isNotBlank())runCatching {val data=JSONObject(saved);listOf("apps","domains","nodes").forEach {counters.put(it,data.optJSONObject(it) ?: JSONObject())}}
                 ready.complete(Unit)
@@ -532,7 +536,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         val file=File(noBackupFilesDir,name)
         try {
             require(file.length() in 1..64*1024*1024L) { "恢复文件大小无效" }
-            val incoming=AppData.fromJson(file.readText(Charsets.UTF_8))
+            val incoming=com.zane.zanebox.data.SettingDefaults.withRestoredMtuMigrationState(AppData.fromJson(file.readText(Charsets.UTF_8)),store.snapshot().settings)
             if(incoming.nodes.isNotEmpty())engine.validate(runtimeConfig(incoming))
             val running=current.get().connectionState==RuntimeState.CONNECTED
             val previousRuntime=appliedData

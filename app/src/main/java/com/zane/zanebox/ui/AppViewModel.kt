@@ -57,7 +57,15 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             try {
                 withContext(Dispatchers.IO) {
                     store.reload()
-                    if(store.snapshot().setting("factoryRouteDefaultsVersion")!="1")store.update{com.zane.zanebox.config.withFactoryRouteDefaults(it,java.util.Locale.getDefault().country)}
+                    val snapshot=store.snapshot()
+                    if(snapshot.setting("factoryRouteDefaultsVersion")!="1" || snapshot.settings[SettingDefaults.MTU_MIGRATION_KEY]!=SettingDefaults.MTU_MIGRATION_VERSION) {
+                        store.update { current ->
+                            val routed=if(current.setting("factoryRouteDefaultsVersion")!="1") {
+                                com.zane.zanebox.config.withFactoryRouteDefaults(current,java.util.Locale.getDefault().country)
+                            } else current
+                            SettingDefaults.withMigratedMtuDefault(routed)
+                        }
+                    }
                 }
                 initialized.complete(Unit);service.connect()
             } catch(e:Exception) {initialized.completeExceptionally(e);message.value=e.message ?: "数据库加载失败"}
@@ -125,7 +133,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             }
             if(key!="browseGroupId")message.value="已保存"
             if(key in setOf("networkReset","acquireWakeLock","rulesUpdateInterval","rulesUpdateDelay"))withContext(Dispatchers.Main){service.refreshSettings()}
-        } else edit(onSaved={if(key.startsWith("smartUrl."))service.refreshSettings()},autoApply=settingsApply(key)==SettingsApply.AUTO) { it.copy(settings = it.settings + (key to value)) }
+        } else edit(onSaved={if(key.startsWith("smartUrl."))service.refreshSettings()},autoApply=settingsApply(key)==SettingsApply.AUTO) {
+            val extra=if(key=="mtu") mapOf(key to value,SettingDefaults.MTU_MIGRATION_KEY to SettingDefaults.MTU_MIGRATION_VERSION) else mapOf(key to value)
+            it.copy(settings = it.settings + extra)
+        }
     }
     fun reconcileUiSkin()=task {syncUiSkin()}
     private suspend fun syncUiSkin() {
@@ -147,7 +158,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         }
     }
     private fun invalidateUiSkin() {uiSkinChoice.incrementAndGet();pendingUiSkin.value=null}
-    fun resetSettings() {invalidateUiSkin();edit { it.copy(settings=emptyMap()) }}
+    fun resetSettings() {invalidateUiSkin();edit { SettingDefaults.withRestoredMtuMigrationState(it.copy(settings=emptyMap()),it.settings) }}
+    private fun restoreNormalized(incoming:AppData) = service.restore(SettingDefaults.withRestoredMtuMigrationState(incoming,store.snapshot().settings))
     fun extraCoreProxyPort(): Int? {
         if (service.snapshot.value.state != 2) return null
         val snapshot = data.value
@@ -262,7 +274,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         saved("节点已保存")
         withContext(Dispatchers.Main) { onSaved() }
     }
-    fun factoryReset() {invalidateUiSkin();task { service.restore(com.zane.zanebox.config.withFactoryRouteDefaults(AppData(),java.util.Locale.getDefault().country));message.value="正在清除应用配置" }}
+    fun factoryReset() {invalidateUiSkin();task { restoreNormalized(com.zane.zanebox.config.withFactoryRouteDefaults(AppData(),java.util.Locale.getDefault().country));message.value="正在清除应用配置" }}
     fun clearCache()=task {
         require(service.snapshot.value.state !in 1..3) { "清除缓存前请先断开连接" }
         getApplication<Application>().cacheDir.listFiles()?.forEach { require(it.deleteRecursively()) { "缓存清除失败" } }
@@ -330,7 +342,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                         updateGroupNow(renamed)
                     }
                     is PendingImport.Nodes -> insertParsed(pending.report,groupId,name)
-                    is PendingImport.Backup -> { service.restore(pending.data);message.value="备份已验证，正在应用" }
+                    is PendingImport.Backup -> { restoreNormalized(pending.data);message.value="备份已验证，正在应用" }
                 }
                 pendingImport.value=null
                 pendingSubscriptionGroup=null
@@ -393,7 +405,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     private fun dav():WebDavClient { val d=store.snapshot();return WebDavClient(d.setting("webdavUrl"),d.setting("webdavUser"),d.setting("webdavPassword")) }
     fun listWebdav() = task { webdavEntries.value=dav().list();message.value="WebDAV 连接成功：${webdavEntries.value.size} 个备份" }
     fun uploadWebdav() = task { dav().upload(BackupManager(getApplication()).export(store.snapshot()));webdavEntries.value=dav().list();message.value="云备份已上传" }
-    fun restoreWebdav(entry:WebDavEntry) {invalidateUiSkin();task { service.restore(BackupManager(getApplication()).`import`(dav().download(entry)));message.value="云备份已验证，正在应用" }}
+    fun restoreWebdav(entry:WebDavEntry) {invalidateUiSkin();task { restoreNormalized(BackupManager(getApplication()).`import`(dav().download(entry)));message.value="云备份已验证，正在应用" }}
     fun deleteWebdav(entry:WebDavEntry) = task { dav().delete(entry);webdavEntries.value=dav().list();message.value="云备份已删除" }
     fun updateAllSmartRules() {
         val keys=data.value.settings.filterKeys { it.startsWith("smartUrl.") }.filterValues { it.isNotBlank() }.keys
@@ -456,7 +468,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
     fun restore(uri: Uri) {invalidateUiSkin();task {
         val bytes = readImportBytes { getApplication<Application>().contentResolver.openInputStream(uri) }
-        service.restore(BackupManager(getApplication()).`import`(bytes)); message.value = "备份已验证，正在应用"
+        restoreNormalized(BackupManager(getApplication()).`import`(bytes)); message.value = "备份已验证，正在应用"
     }}
     fun backup(uri: Uri,scope:com.zane.zanebox.backup.BackupScope=com.zane.zanebox.backup.BackupScope()) = task { val bytes=BackupManager(getApplication()).export(com.zane.zanebox.backup.backupSelection(store.snapshot(),scope));getApplication<Application>().contentResolver.openOutputStream(uri)!!.use { it.write(bytes) }; message.value="备份已保存" }
     fun shareBackup(scope:com.zane.zanebox.backup.BackupScope)=task {

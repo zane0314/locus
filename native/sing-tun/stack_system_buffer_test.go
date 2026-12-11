@@ -1,11 +1,17 @@
 package tun
 
 import (
+	"context"
+	"errors"
+	"net"
 	"net/netip"
+	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
+	"github.com/sagernet/sing/common/logger"
 	M "github.com/sagernet/sing/common/metadata"
 )
 
@@ -123,5 +129,54 @@ func TestSystemUDPPacketWriter4And6BatchPool(t *testing.T) {
 	}
 	if string(header.UDP(gotIP6.Payload()).Payload()) != "ping6" {
 		t.Fatalf("unexpected v6 payload: %q", string(header.UDP(gotIP6.Payload()).Payload()))
+	}
+}
+
+type fakeAcceptConn struct {
+	net.Conn
+	remoteAddr net.Addr
+	closed     atomic.Bool
+}
+
+func (c *fakeAcceptConn) RemoteAddr() net.Addr { return c.remoteAddr }
+func (c *fakeAcceptConn) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+type fakeAcceptListener struct {
+	conns []*fakeAcceptConn
+	idx   int
+}
+
+func (l *fakeAcceptListener) Accept() (net.Conn, error) {
+	if l.idx >= len(l.conns) {
+		return nil, errors.New("listener closed")
+	}
+	c := l.conns[l.idx]
+	l.idx++
+	return c, nil
+}
+func (l *fakeAcceptListener) Close() error   { return nil }
+func (l *fakeAcceptListener) Addr() net.Addr { return &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 1} }
+
+func TestSystemAcceptLoopClosesUnknownSessionConn(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	unknownConn := &fakeAcceptConn{
+		remoteAddr: &net.TCPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 54321},
+	}
+	ln := &fakeAcceptListener{conns: []*fakeAcceptConn{unknownConn}}
+	sys := &System{
+		ctx:    ctx,
+		logger: logger.NOP(),
+	}
+	tcpNat := NewNat(ctx, 5*time.Second)
+
+	sys.acceptLoop(ln, tcpNat)
+
+	if !unknownConn.closed.Load() {
+		t.Fatal("expected acceptLoop to close connection when TCP NAT session is nil")
 	}
 }

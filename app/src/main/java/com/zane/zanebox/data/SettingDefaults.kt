@@ -4,6 +4,10 @@ package com.zane.zanebox.data
 internal object SettingDefaults {
     const val TEST_TIMEOUT_MS=4000
     const val TEST_CONCURRENCY=6
+    const val MTU_MIGRATION_KEY="mtuDefaultMigrationVersion"
+    const val MTU_MIGRATION_VERSION="1"
+    const val LEGACY_DEFAULT_MTU="1500"
+    const val DEFAULT_MTU="9000"
     val values=mapOf(
         "autoStart" to "false",
         "statsEnabled" to "true",
@@ -47,7 +51,7 @@ internal object SettingDefaults {
         "appLanguage" to "",
         "serviceMode" to "vpn",
         "tunStack" to "mixed",
-        "mtu" to "1500",
+        "mtu" to DEFAULT_MTU,
         "speedInterval" to "1000",
         "logLevel" to "warn",
         "routeMode" to "rule",
@@ -80,4 +84,30 @@ internal object SettingDefaults {
     fun value(key:String,fallback:String="")=values[key] ?: fallback
     fun testTimeout(value:String)=(value.toIntOrNull() ?: TEST_TIMEOUT_MS).coerceIn(1000,TEST_TIMEOUT_MS)
     fun testConcurrency(value:String)=(value.toIntOrNull() ?: TEST_CONCURRENCY).coerceIn(1,16)
+    /**
+     * One-time idempotent migration from legacy default MTU 1500 to 9000.
+     * Preserves custom values and never overrides a user who later reverts back to 1500.
+     */
+    fun withMigratedMtuDefault(data:AppData):AppData {
+        if(data.settings[MTU_MIGRATION_KEY]==MTU_MIGRATION_VERSION) return data
+        val next=LinkedHashMap(data.settings)
+        val savedMtu=next["mtu"]?.trim().orEmpty()
+        if(savedMtu.isEmpty() || savedMtu==LEGACY_DEFAULT_MTU) {
+            next["mtu"]=DEFAULT_MTU
+        }
+        next[MTU_MIGRATION_KEY]=MTU_MIGRATION_VERSION
+        return data.copy(settings=next)
+    }
+    /**
+     * Normalizes MTU migration state at backup/reset restore boundaries before validation and persistence.
+     * Preserves an existing device migration marker so restored explicit MTU values (e.g. 1500) are not
+     * later rewritten by UI/:bg startup migration, and normalizes unmigrated devices deterministically.
+     */
+    fun withRestoredMtuMigrationState(incoming:AppData,currentSettings:Map<String,String>):AppData {
+        if(incoming.settings[MTU_MIGRATION_KEY]==MTU_MIGRATION_VERSION) return incoming
+        if(currentSettings[MTU_MIGRATION_KEY]==MTU_MIGRATION_VERSION) {
+            return incoming.copy(settings=incoming.settings+(MTU_MIGRATION_KEY to MTU_MIGRATION_VERSION))
+        }
+        return withMigratedMtuDefault(incoming)
+    }
 }

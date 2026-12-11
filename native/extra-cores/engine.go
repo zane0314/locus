@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"sync"
@@ -35,8 +36,13 @@ var (
 	socks       *socksAdapter
 )
 
+const extraCoreMemoryLimitBytes int64 = 96 * 1024 * 1024
+
 func initialize() {
 	initOnce.Do(func() {
+		// Keep default GOGC=100 while capping extra-core heap growth at 96 MiB soft limit.
+		debug.SetMemoryLimit(extraCoreMemoryLimitBytes)
+
 		r := &net.Resolver{
 			PreferGo: true,
 			Dial: func(ctx context.Context, network, _ string) (net.Conn, error) {

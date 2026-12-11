@@ -49,9 +49,9 @@ func InitCore(process, cachePath, internalAssets, externalAssets string,
 	isBgProcess = strings.HasSuffix(process, ":bg")
 
 	// Tune Go runtime memory footprint for mobile environments:
-	// - Set GC percentage to 50 (default 100) to collect garbage earlier and prevent heap explosion.
+	// - Keep default GC percentage at 100 to avoid excessive GC CPU churn under high throughput.
 	// - Set soft memory limit to 128 MiB so the allocator proactively returns unused spans to OS.
-	debug.SetGCPercent(50)
+	debug.SetGCPercent(100)
 	debug.SetMemoryLimit(128 * 1024 * 1024)
 
 	intfNB4A = if1

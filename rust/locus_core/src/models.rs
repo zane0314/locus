@@ -159,7 +159,7 @@ pub fn setting_default(key: &str) -> &'static str {
         "appLanguage" => "",
         "serviceMode" => "vpn",
         "tunStack" => "mixed",
-        "mtu" => "1500",
+        "mtu" => "9000",
         "speedInterval" => "1000",
         "logLevel" => "warn",
         "routeMode" => "rule",

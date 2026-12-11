@@ -67,6 +67,7 @@ private val translations=mapOf(
     "代理内核" to tr("代理内核","代理核心","Proxy core"),
     "内核下载镜像" to tr("内核下载镜像","核心下載鏡像","Core download mirror"),
     "留空使用默认 GitHub Release，可填镜像基础地址" to tr("留空使用默认 GitHub Release，可填镜像基础地址","留空使用預設 GitHub Release，可填鏡像基礎位址","Leave blank for default GitHub Release, or enter a mirror base URL"),
+    "默认 9000，兼容档位 4064" to tr("默认 9000，兼容档位 4064","預設 9000，相容檔位 4064","Default 9000; 4064 for compatibility"),
     "内置" to tr("内置","內建","Built-in"),
     "已下载" to tr("已下载","已下載","Installed"),
     "未下载" to tr("未下载","未下載","Not installed"),

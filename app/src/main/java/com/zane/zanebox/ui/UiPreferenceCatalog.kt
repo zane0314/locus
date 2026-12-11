@@ -125,7 +125,7 @@ internal val preferenceAppearance=mapOf(
     "proxyCore" to PreferenceAppearance("代理内核","选择 sing-box、Xray 或 mihomo 转发引擎",R.drawable.zb_ref_baseline_developer_board_24),
     "extraCoreMirrorUrl" to PreferenceAppearance("内核下载镜像","留空使用默认 GitHub Release，可填镜像基础地址",0),
     "tunStack" to PreferenceAppearance("TUN 实现","",R.drawable.zb_ref_ic_baseline_flip_camera_android_24),
-    "mtu" to PreferenceAppearance("MTU","",R.drawable.zb_ref_baseline_public_24),
+    "mtu" to PreferenceAppearance("MTU","默认 9000，兼容档位 4064",R.drawable.zb_ref_baseline_public_24),
     "speedInterval" to PreferenceAppearance("速度通知更新间隔","",R.drawable.zb_ref_ic_baseline_shutter_speed_24),
     "statsEnabled" to PreferenceAppearance("配置流量统计","禁用后将不统计使用的流量",0),
     "showDirectSpeed" to PreferenceAppearance("显示直连速度","在通知中也显示不经过代理的流量速度",R.drawable.zb_ref_ic_baseline_speed_24),

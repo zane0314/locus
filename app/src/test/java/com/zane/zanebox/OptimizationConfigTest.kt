@@ -132,4 +132,113 @@ class OptimizationConfigTest {
         assertFalse(sniffOffRows.any { it.optString("action") == "sniff" && !it.has("sniffer") })
     }
 
+    @Test fun mtuDefaultsTo9000MigratesLegacy1500OnceAndPreservesCustomOrRevertedValues() {
+        assertEquals("9000", SettingDefaults.value("mtu"))
+        val mtuSummary = com.zane.zanebox.ui.preferenceAppearance["mtu"]?.summary.orEmpty()
+        assertTrue(mtuSummary.contains("9000") && mtuSummary.contains("4064"))
+        assertTrue(com.zane.zanebox.ui.translateText(mtuSummary, "en").contains("4064"))
+        assertTrue(com.zane.zanebox.ui.translateText(mtuSummary, "zh-TW").contains("4064"))
+
+        // Legacy default 1500 migrates once to 9000.
+        val migratedLegacy = SettingDefaults.withMigratedMtuDefault(AppData(settings = mapOf("mtu" to "1500")))
+        assertEquals("9000", migratedLegacy.setting("mtu"))
+        assertEquals(SettingDefaults.MTU_MIGRATION_VERSION, migratedLegacy.settings[SettingDefaults.MTU_MIGRATION_KEY])
+
+        // Unset MTU migrates once to 9000 and persists marker.
+        val migratedUnset = SettingDefaults.withMigratedMtuDefault(AppData())
+        assertEquals("9000", migratedUnset.setting("mtu"))
+        assertEquals(SettingDefaults.MTU_MIGRATION_VERSION, migratedUnset.settings[SettingDefaults.MTU_MIGRATION_KEY])
+
+        // Custom user values remain untouched while setting the migration marker.
+        for (custom in listOf("1400", "4064", "1280")) {
+            val migratedCustom = SettingDefaults.withMigratedMtuDefault(AppData(settings = mapOf("mtu" to custom)))
+            assertEquals(custom, migratedCustom.setting("mtu"))
+            assertEquals(SettingDefaults.MTU_MIGRATION_VERSION, migratedCustom.settings[SettingDefaults.MTU_MIGRATION_KEY])
+        }
+
+        // After migration, manually reverting back to 1500 is never overwritten again.
+        val reverted = migratedLegacy.copy(settings = migratedLegacy.settings + ("mtu" to "1500"))
+        val afterSecondRun = SettingDefaults.withMigratedMtuDefault(reverted)
+        assertEquals("1500", afterSecondRun.setting("mtu"))
+        assertEquals(SettingDefaults.MTU_MIGRATION_VERSION, afterSecondRun.settings[SettingDefaults.MTU_MIGRATION_KEY])
+    }
+
+    @Test fun restoredMtuMigrationStatePreservesDeviceMarkerAndNormalizesUnmigratedBackups() {
+        val migratedDeviceSettings = mapOf(
+            "mtu" to "9000",
+            SettingDefaults.MTU_MIGRATION_KEY to SettingDefaults.MTU_MIGRATION_VERSION,
+        )
+        val legacyBackup1500 = AppData(settings = mapOf("mtu" to "1500"))
+
+        // Migrated device restoring legacy backup with mtu=1500 and no marker keeps 1500 + device marker,
+        // and subsequent UI/:bg startup migration never overwrites it back to 9000.
+        val restoredOnMigrated = SettingDefaults.withRestoredMtuMigrationState(legacyBackup1500, migratedDeviceSettings)
+        assertEquals("1500", restoredOnMigrated.setting("mtu"))
+        assertEquals(SettingDefaults.MTU_MIGRATION_VERSION, restoredOnMigrated.settings[SettingDefaults.MTU_MIGRATION_KEY])
+        // Idempotent across UI pre-stage and :bg restore boundary.
+        assertEquals(restoredOnMigrated, SettingDefaults.withRestoredMtuMigrationState(restoredOnMigrated, migratedDeviceSettings))
+        val afterSubsequentInit = SettingDefaults.withMigratedMtuDefault(restoredOnMigrated)
+        assertEquals("1500", afterSubsequentInit.setting("mtu"))
+        assertEquals(SettingDefaults.MTU_MIGRATION_VERSION, afterSubsequentInit.settings[SettingDefaults.MTU_MIGRATION_KEY])
+
+        // Unmigrated device restoring legacy backup with mtu=1500 and no marker normalizes to 9000 + marker,
+        // staying stable across subsequent UI/:bg init.
+        val restoredOnUnmigrated = SettingDefaults.withRestoredMtuMigrationState(legacyBackup1500, emptyMap())
+        assertEquals("9000", restoredOnUnmigrated.setting("mtu"))
+        assertEquals(SettingDefaults.MTU_MIGRATION_VERSION, restoredOnUnmigrated.settings[SettingDefaults.MTU_MIGRATION_KEY])
+        assertEquals(restoredOnUnmigrated, SettingDefaults.withRestoredMtuMigrationState(restoredOnUnmigrated, emptyMap()))
+        assertEquals("9000", SettingDefaults.withMigratedMtuDefault(restoredOnUnmigrated).setting("mtu"))
+
+        // Unmigrated device restoring legacy backup with custom MTU preserves custom MTU + marker.
+        val legacyBackupCustom = AppData(settings = mapOf("mtu" to "4064"))
+        val restoredCustom = SettingDefaults.withRestoredMtuMigrationState(legacyBackupCustom, emptyMap())
+        assertEquals("4064", restoredCustom.setting("mtu"))
+        assertEquals(SettingDefaults.MTU_MIGRATION_VERSION, restoredCustom.settings[SettingDefaults.MTU_MIGRATION_KEY])
+        assertEquals("4064", SettingDefaults.withMigratedMtuDefault(restoredCustom).setting("mtu"))
+
+        // Unmigrated device restoring modern backup carrying explicit marker keeps backup's explicit 1500.
+        val modernBackupExplicit1500 = AppData(
+            settings = mapOf(
+                "mtu" to "1500",
+                SettingDefaults.MTU_MIGRATION_KEY to SettingDefaults.MTU_MIGRATION_VERSION,
+            ),
+        )
+        val restoredModern = SettingDefaults.withRestoredMtuMigrationState(modernBackupExplicit1500, emptyMap())
+        assertEquals("1500", restoredModern.setting("mtu"))
+        assertEquals(SettingDefaults.MTU_MIGRATION_VERSION, restoredModern.settings[SettingDefaults.MTU_MIGRATION_KEY])
+        assertEquals("1500", SettingDefaults.withMigratedMtuDefault(restoredModern).setting("mtu"))
+    }
+
+    @Test fun stageAConfigUsesMtu9000ScopedTcpSniffAndOmitsDeprecatedDnsCacheFlags() {
+        val root = JSONObject(ConfigBuilder.build(base))
+        val tun = root.getJSONArray("inbounds").getJSONObject(0)
+        assertEquals("tun", tun.getString("type"))
+        assertEquals(9000, tun.getInt("mtu"))
+
+        val dns = root.getJSONObject("dns")
+        assertFalse(dns.has("independent_cache"))
+        val cacheFile = root.getJSONObject("experimental").getJSONObject("cache_file")
+        assertTrue(cacheFile.getBoolean("enabled"))
+        assertFalse(cacheFile.has("store_rdrc"))
+
+        val rules = root.getJSONObject("route").getJSONArray("rules")
+        val udpSniff = rules.getJSONObject(0)
+        assertEquals("udp", udpSniff.getString("network"))
+        assertEquals("sniff", udpSniff.getString("action"))
+
+        val tcpSniff = rules.getJSONObject(1)
+        assertEquals("logical", tcpSniff.getString("type"))
+        assertEquals("and", tcpSniff.getString("mode"))
+        assertEquals("sniff", tcpSniff.getString("action"))
+        assertEquals("100ms", tcpSniff.getString("timeout"))
+        val subRules = tcpSniff.getJSONArray("rules")
+        assertEquals(2, subRules.length())
+        assertEquals("tcp", subRules.getJSONObject(0).getString("network"))
+        assertTrue(subRules.getJSONObject(1).getBoolean("invert"))
+        val excludedPorts = (0 until subRules.getJSONObject(1).getJSONArray("port").length()).map {
+            subRules.getJSONObject(1).getJSONArray("port").getInt(it)
+        }
+        assertEquals(listOf(22, 25, 110, 143, 465, 587, 993, 995, 3306, 5432, 6379), excludedPorts)
+    }
+
 }

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"net"
+	"runtime/debug"
 	"strings"
 	"testing"
 )
@@ -11,6 +12,13 @@ import (
 func TestUnknownVersionIsEmpty(t *testing.T) {
 	if got := Version("unknown"); got != "" {
 		t.Fatalf("expected empty unknown version, got %q", got)
+	}
+}
+
+func TestInitializeSetsExtraCoreMemoryLimit(t *testing.T) {
+	initialize()
+	if got := debug.SetMemoryLimit(-1); got != extraCoreMemoryLimitBytes {
+		t.Fatalf("expected memory limit %d, got %d", extraCoreMemoryLimitBytes, got)
 	}
 }
 

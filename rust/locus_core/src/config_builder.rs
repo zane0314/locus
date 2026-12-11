@@ -1253,7 +1253,20 @@ pub fn build_config(
     let mut rules: Vec<Value> = Vec::new();
     if !testing {
         if data.bool_setting("sniff", None) {
-            rules.push(json!({ "action": "sniff" }));
+            rules.push(json!({ "network": "udp", "action": "sniff" }));
+            rules.push(json!({
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    { "network": "tcp" },
+                    {
+                        "port": [22, 25, 110, 143, 465, 587, 993, 995, 3306, 5432, 6379],
+                        "invert": true
+                    }
+                ],
+                "action": "sniff",
+                "timeout": "100ms"
+            }));
         }
         rules.push(json!({ "protocol": "dns", "action": "hijack-dns" }));
         if data.bool_setting("resolveDestination", None) {
@@ -2701,9 +2714,17 @@ mod tests {
             assert!(loopback_idx < stun_idx && stun_idx < udp_idx && udp_idx < regex_idx);
             let sniff_idx = rules
                 .iter()
-                .position(|r| *r == json!({"action": "sniff"}))
-                .expect("missing sniff rule");
-            assert!(sniff_idx < loopback_idx);
+                .position(|r| *r == json!({"network": "udp", "action": "sniff"}))
+                .expect("missing udp sniff rule");
+            let tcp_sniff_idx = rules
+                .iter()
+                .position(|r| {
+                    r.get("type").and_then(Value::as_str) == Some("logical")
+                        && r.get("action").and_then(Value::as_str) == Some("sniff")
+                        && r.get("timeout").and_then(Value::as_str) == Some("100ms")
+                })
+                .expect("missing tcp logical sniff rule");
+            assert!(sniff_idx < tcp_sniff_idx && tcp_sniff_idx < loopback_idx);
             // Global sniff is already enabled, so no extra targeted stun sniff rule is emitted.
             assert!(!rules.iter().any(|r| {
                 *r == json!({"network": "udp", "action": "sniff", "sniffer": ["stun"]})
@@ -2762,5 +2783,45 @@ mod tests {
                 .unwrap();
         let rules = cfg["route"]["rules"].as_array().unwrap();
         assert!(rules.is_empty());
+    }
+
+    #[test]
+    fn defaults_mtu_9000_tcp_sniff_excludes_server_first_ports_and_omits_deprecated_dns_cache_options() {
+        assert_eq!(setting_default("mtu"), "9000");
+        let data = sample_app_data(&[]);
+        let cfg: Value =
+            serde_json::from_str(&build_config(&data, Purpose::Main, 0, "sec", None).unwrap())
+                .unwrap();
+
+        let tun = cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i.get("type").and_then(Value::as_str) == Some("tun"))
+            .expect("missing tun inbound");
+        assert_eq!(tun["mtu"], json!(9000));
+
+        assert!(cfg["dns"].get("independent_cache").is_none());
+        assert!(cfg["experimental"]["cache_file"].get("store_rdrc").is_none());
+
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0], json!({ "network": "udp", "action": "sniff" }));
+        assert_eq!(
+            rules[1],
+            json!({
+                "type": "logical",
+                "mode": "and",
+                "rules": [
+                    { "network": "tcp" },
+                    {
+                        "port": [22, 25, 110, 143, 465, 587, 993, 995, 3306, 5432, 6379],
+                        "invert": true
+                    }
+                ],
+                "action": "sniff",
+                "timeout": "100ms"
+            })
+        );
+        assert_eq!(rules[2], json!({ "protocol": "dns", "action": "hijack-dns" }));
     }
 }

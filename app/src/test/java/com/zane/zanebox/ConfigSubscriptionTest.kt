@@ -31,7 +31,7 @@ class ConfigSubscriptionTest {
     }
     @Test fun ruleTargetsAndDnsSets() {
         val data=AppData(nodes=listOf(node),groups=listOf(Group(1,"组")),merges=listOf(MergeGroup(2,"合并",groupIds=listOf(1))),rules=listOf(RouteRule(1,"国内",domains="geosite:cn,geoip:cn",outbound="direct"),RouteRule(2,"拒绝",domains="ads.example",outbound="block"),RouteRule(3,"合并",domains="site.example",outbound="merge:2")))
-        val root=JSONObject(ConfigBuilder.build(data.copy(settings=data.settings+("fakeDns" to "false")))); assertEquals("reject",root.getJSONObject("route").getJSONArray("rules").getJSONObject(3).getString("action"))
+        val root=JSONObject(ConfigBuilder.build(data.copy(settings=data.settings+("fakeDns" to "false")))); assertEquals("reject",root.getJSONObject("route").getJSONArray("rules").getJSONObject(4).getString("action"))
         val dns=root.getJSONObject("dns").getJSONArray("rules").getJSONObject(0).getJSONArray("rule_set")
         assertEquals(1,dns.length());assertEquals("geosite:cn",dns.getString(0))
     }
@@ -51,8 +51,8 @@ class ConfigSubscriptionTest {
         val hop=(0 until outs.length()).map { outs.getJSONObject(it) }.first { it.getString("tag")=="node-1-hop" }
         assertEquals("node-2",hop.getString("detour"))
         val rules=root.getJSONObject("route").getJSONArray("rules")
-        assertEquals(443,rules.getJSONObject(2).getJSONArray("port").getInt(0));assertEquals("proxy",rules.getJSONObject(3).getString("outbound"))
-        assertEquals("last.example",rules.getJSONObject(4).getJSONArray("domain_suffix").getString(0))
+        assertEquals(443,rules.getJSONObject(3).getJSONArray("port").getInt(0));assertEquals("proxy",rules.getJSONObject(4).getString("outbound"))
+        assertEquals("last.example",rules.getJSONObject(5).getJSONArray("domain_suffix").getString(0))
         // Referenced members use their raw connection; their own group wrappers do not recurse.
         ConfigBuilder.build(data.copy(groups=listOf(Group(1,"原始引用",frontProxy=2),Group(2,"原始引用",frontProxy=1))))
     }
@@ -72,7 +72,7 @@ class ConfigSubscriptionTest {
     }
     @Test fun serviceModesApplicationFiltersAndGlobals() {
         val base=AppData(nodes=listOf(node),groups=listOf(Group(1,"组")),rules=listOf(RouteRule(1,"用户",domains="custom.example")),settings=mapOf("smart.ai.target" to "auto","smartRules.ai" to "DOMAIN,ai.example"))
-        listOf("global","direct").forEach { mode -> val root=JSONObject(ConfigBuilder.build(base.copy(settings=base.settings+mapOf("routeMode" to mode))));assertEquals(2,root.getJSONObject("route").getJSONArray("rules").length());assertEquals(if(mode=="direct") "direct" else "proxy",root.getJSONObject("route").getString("final")) }
+        listOf("global","direct").forEach { mode -> val root=JSONObject(ConfigBuilder.build(base.copy(settings=base.settings+mapOf("routeMode" to mode))));assertEquals(3,root.getJSONObject("route").getJSONArray("rules").length());assertEquals(if(mode=="direct") "direct" else "proxy",root.getJSONObject("route").getString("final")) }
         listOf("include","exclude").forEach { appMode ->
             val root=JSONObject(ConfigBuilder.build(base.copy(settings=mapOf("perAppEnabled" to "true","perAppMode" to appMode,"perAppPackages" to "com.zane.one\ncom.zane.two","bypassLan" to "true","strictRoute" to "false"))))
             val tun=root.getJSONArray("inbounds").getJSONObject(0);assertEquals(2,tun.getJSONArray("${appMode}_package").length());assertFalse(tun.getBoolean("strict_route"));assertTrue(tun.has("route_exclude_address"))
