@@ -56,6 +56,11 @@ NATIVE_ABI="arm64-v8a"
 NATIVE_ENTRY="jni/$NATIVE_ABI/libgojni.so"
 NATIVE_TAGS='with_conntrack,with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api'
 NATIVE_LDFLAGS='-s -w -X github.com/sagernet/sing-box/constant.Version=1.14.4 -extldflags=-Wl,-z,max-page-size=16384'
+GVISOR_MOD='github.com/sagernet/gvisor'
+GVISOR_VERSION='v0.0.0-20260727.0-sing-box-mod.1'
+GVISOR_PATCH="$NATIVE_ROOT/patches/gvisor-$GVISOR_VERSION.patch"
+GVISOR_OVERLAY_DIR="$NATIVE_ROOT/.build/gvisor"
+GVISOR_OVERLAY_STAMP="$NATIVE_ROOT/.build/gvisor.stamp"
 EXTRA_CORES_MIHOMO_VERSION='v1.19.34'
 EXTRA_CORES_XRAY_REV='676eaf66f8f0'
 EXTRA_CORES_LIBXRAY_VERSION='v1.261109.0'
@@ -169,10 +174,50 @@ native_input_hash() {
     "android-api=$ANDROID_API" \
     "abi=$NATIVE_ABI" \
     "go=$GO_VERSION" \
+    "gvisor=$GVISOR_VERSION" \
     "ndk=$NDK_VERSION" \
     "gomobile=$GOMOBILE_VERSION" \
     "tags=$NATIVE_TAGS" \
     "ldflags=$NATIVE_LDFLAGS"
+}
+
+prepare_gvisor_overlay() {
+  [ -f "$GVISOR_PATCH" ] || die "missing gVisor patch: $GVISOR_PATCH"
+  local desired_stamp current_stamp gomodcache upstream_dir tmp_dir
+  desired_stamp="$(
+    "$PYTHON_BIN" - "$GVISOR_VERSION" "$GVISOR_PATCH" <<'PY'
+import hashlib, sys
+h = hashlib.sha256()
+h.update((sys.argv[1] + "\n").encode("utf-8"))
+with open(sys.argv[2], "rb") as fp:
+    h.update(fp.read())
+print(h.hexdigest())
+PY
+  )"
+  current_stamp=""
+  [ -f "$GVISOR_OVERLAY_STAMP" ] && current_stamp="$(sed -n '1p' "$GVISOR_OVERLAY_STAMP")"
+  if [ -f "$GVISOR_OVERLAY_DIR/go.mod" ] && [ "$current_stamp" = "$desired_stamp" ]; then
+    return 0
+  fi
+
+  gomodcache="$("$GO_BIN" env GOMODCACHE)"
+  upstream_dir="$gomodcache/$GVISOR_MOD@$GVISOR_VERSION"
+  if [ ! -f "$upstream_dir/go.mod" ]; then
+    log "downloading locked upstream $GVISOR_MOD@$GVISOR_VERSION"
+    (cd "$NATIVE_ROOT/sing-tun" && GOFLAGS='' "$GO_BIN" mod download "$GVISOR_MOD@$GVISOR_VERSION")
+  fi
+  [ -f "$upstream_dir/go.mod" ] || die "missing upstream gVisor module in cache: $upstream_dir"
+
+  mkdir -p "$NATIVE_ROOT/.build"
+  tmp_dir="$NATIVE_ROOT/.build/gvisor.tmp.$$"
+  rm -rf "$tmp_dir"
+  cp -R "$upstream_dir" "$tmp_dir"
+  chmod -R u+w "$tmp_dir"
+  patch -d "$tmp_dir" -p1 -s < "$GVISOR_PATCH"
+  rm -rf "$GVISOR_OVERLAY_DIR"
+  mv "$tmp_dir" "$GVISOR_OVERLAY_DIR"
+  printf '%s\n' "$desired_stamp" > "$GVISOR_OVERLAY_STAMP"
+  log "prepared patched gVisor overlay ($GVISOR_VERSION) in $GVISOR_OVERLAY_DIR"
 }
 
 extra_cores_input_hash() {
@@ -434,6 +479,7 @@ build_native() {
   if [ "${FORCE_BUILD:-0}" != 1 ] && [ -s "$AAR" ] && [ "$input_hash" = "$previous_hash" ]; then
     log "native sources unchanged; reusing $AAR"
   else
+    prepare_gvisor_overlay
     mkdir -p "$BUILD_DIR/android"
     aar_tmp="$BUILD_DIR/libcore.new.aar"
     rm -f "$aar_tmp"

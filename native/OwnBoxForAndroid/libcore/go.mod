@@ -105,7 +105,7 @@ require (
 // SINGBOX_VERSION 克隆并校验 SagerNet/sing-box 到仓库同级目录（../../sing-box）。
 replace github.com/sagernet/sing-box => ../../sing-box
 
-replace github.com/sagernet/gvisor => ../../gvisor
+replace github.com/sagernet/gvisor => ../../.build/gvisor
 
 replace github.com/sagernet/sing-shadowsocks => ../../sing-shadowsocks
 

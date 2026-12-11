@@ -199,6 +199,6 @@ require (
 	zombiezen.com/go/capnproto2 v2.18.2+incompatible // indirect
 )
 
-replace github.com/sagernet/gvisor => ../gvisor
+replace github.com/sagernet/gvisor => ../.build/gvisor
 
 replace github.com/sagernet/sing-shadowsocks => ../sing-shadowsocks

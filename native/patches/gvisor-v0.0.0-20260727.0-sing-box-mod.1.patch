@@ -1,0 +1,459 @@
+--- a/pkg/tcpip/link/fdbased/endpoint.go
++++ b/pkg/tcpip/link/fdbased/endpoint.go
+@@ -138,6 +138,8 @@
+ 	mu endpointRWMutex `state:"nosave"`
+ 	// +checklocks:mu
+ 	dispatcher stack.NetworkDispatcher
++	// terminal prevents restarting released dispatchers. Protected by mu.
++	terminal bool `state:"nosave"`
+ 
+ 	// packetDispatchMode controls the packet dispatcher used by this
+ 	// endpoint.
+@@ -301,6 +303,13 @@
+ 		}
+ 	}
+ 
++	success := false
++	defer func() {
++		if !success {
++			e.Close()
++		}
++	}()
++
+ 	// Fanout id allocated by the kernel for this endpoint. All AF_PACKET FDs
+ 	// belonging to this endpoint must use the same id. -1 means no AF_PACKET
+ 	// FD has allocated an id yet; 0 is a valid fanout id.
+@@ -363,38 +372,24 @@
+ 		e.inboundDispatchers = append(e.inboundDispatchers, inboundDispatcher)
+ 	}
+ 
++	success = true
+ 	return e, nil
+ }
+ 
+ func createInboundDispatcher(e *endpoint, fd int, isSocket bool, opts *Options) (linkDispatcher, error) {
+-	// By default use the readv() dispatcher as it works with all kinds of
+-	// FDs (tap/tun/unix domain sockets and af_packet).
+-	inboundDispatcher, err := newReadVDispatcher(fd, e, opts)
+-	if err != nil {
+-		return nil, fmt.Errorf("newReadVDispatcher(%d, %+v) = %v", fd, e, err)
+-	}
+-
++	// Select before allocating: a socket dispatcher must not abandon a readv dispatcher.
+ 	if isSocket {
+ 		switch e.packetDispatchMode {
+ 		case PacketMMap:
+-			inboundDispatcher, err = newPacketMMapDispatcher(fd, e, opts)
+-			if err != nil {
+-				return nil, fmt.Errorf("newPacketMMapDispatcher(%d, %+v) = %v", fd, e, err)
+-			}
++			return newPacketMMapDispatcher(fd, e, opts)
+ 		case RecvMMsg:
+-			// If the provided FD is a socket then we optimize
+-			// packet reads by using recvmmsg() instead of read() to
+-			// read packets in a batch.
+-			inboundDispatcher, err = newRecvMMsgDispatcher(fd, e, opts)
+-			if err != nil {
+-				return nil, fmt.Errorf("newRecvMMsgDispatcher(%d, %+v) = %v", fd, e, err)
+-			}
++			return newRecvMMsgDispatcher(fd, e, opts)
+ 		case Readv:
+ 		default:
+ 			return nil, fmt.Errorf("unknown dispatch mode %d", e.packetDispatchMode)
+ 		}
+ 	}
+-	return inboundDispatcher, nil
++	return newReadVDispatcher(fd, e, opts)
+ }
+ 
+ // IsPacketSocket checks if the FD is an AF_PACKET socket.
+@@ -488,13 +483,25 @@
+ func (e *endpoint) Attach(dispatcher stack.NetworkDispatcher) {
+ 	e.mu.Lock()
+ 
+-	// nil means the NIC is being removed.
+-	if dispatcher == nil && e.dispatcher != nil {
+-		for _, dispatcher := range e.inboundDispatchers {
+-			dispatcher.Stop()
++	if e.terminal {
++		e.mu.Unlock()
++		if dispatcher == nil {
++			e.Wait()
+ 		}
++		return
++	}
++	// nil permanently removes the NIC, including one that was never attached.
++	if dispatcher == nil {
++		e.terminal = true
++		for _, inbound := range e.inboundDispatchers {
++			if e.dispatcher == nil {
++				inbound.release()
++			} else {
++				inbound.Stop()
++			}
++		}
+ 		e.dispatcher = nil
+-		// NOTE(gvisor.dev/issue/11456): Unlock e.mu before e.Wait().
++		// Readers need e.mu while draining, so wait after unlocking.
+ 		e.mu.Unlock()
+ 		e.Wait()
+ 		return
+@@ -918,7 +925,7 @@
+ }
+ 
+ // Close implements stack.LinkEndpoint.
+-func (e *endpoint) Close() {}
++func (e *endpoint) Close() { e.Attach(nil) }
+ 
+ // SetOnCloseAction implements stack.LinkEndpoint.
+ func (*endpoint) SetOnCloseAction(func()) {}
+--- a/pkg/tcpip/link/fdbased/lifecycle_test.go
++++ b/pkg/tcpip/link/fdbased/lifecycle_test.go
+@@ -0,0 +1,170 @@
++//go:build linux
++
++package fdbased
++
++import (
++	"os"
++	"path/filepath"
++	"sync"
++	"testing"
++	"time"
++
++	"github.com/sagernet/gvisor/pkg/tcpip"
++	"github.com/sagernet/gvisor/pkg/tcpip/link/stopfd"
++	"github.com/sagernet/gvisor/pkg/tcpip/stack"
++	"golang.org/x/sys/unix"
++)
++
++type discardDispatcher struct{}
++
++func (discardDispatcher) DeliverNetworkPacket(tcpip.NetworkProtocolNumber, *stack.PacketBuffer) {}
++func (discardDispatcher) DeliverLinkPacket(tcpip.NetworkProtocolNumber, *stack.PacketBuffer)    {}
++
++func eventFDs(t *testing.T) int {
++	t.Helper()
++	entries, err := os.ReadDir("/proc/self/fd")
++	if err != nil {
++		t.Fatal(err)
++	}
++	count := 0
++	for _, entry := range entries {
++		target, _ := os.Readlink(filepath.Join("/proc/self/fd", entry.Name()))
++		if target == "anon_inode:[eventfd]" {
++			count++
++		}
++	}
++	return count
++}
++
++func socketPair(t *testing.T) [2]int {
++	t.Helper()
++	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_SEQPACKET|unix.SOCK_CLOEXEC, 0)
++	if err != nil {
++		t.Fatal(err)
++	}
++	t.Cleanup(func() { unix.Close(fds[0]); unix.Close(fds[1]) })
++	return fds
++}
++
++func checkEventFDs(t *testing.T, want int) {
++	t.Helper()
++	if got := eventFDs(t); got != want {
++		t.Fatalf("eventfds = %d, want %d", got, want)
++	}
++}
++
++func TestEndpointLifetime(t *testing.T) {
++	for _, mode := range []PacketDispatchMode{Readv, RecvMMsg} {
++		t.Run(mode.String(), func(t *testing.T) {
++			for cycle := 0; cycle < 20; cycle++ {
++				fds := socketPair(t)
++				baseline := eventFDs(t)
++				ep, err := New(&Options{FDs: []int{fds[0]}, MTU: 1500, ProcessorsPerChannel: 1, PacketDispatchMode: mode})
++				if err != nil {
++					t.Fatal(err)
++				}
++				checkEventFDs(t, baseline+1)
++				if cycle%2 == 0 {
++					ep.Attach(discardDispatcher{})
++				}
++				var wg sync.WaitGroup
++				for i := 0; i < 4; i++ {
++					wg.Go(ep.Close)
++				}
++				wg.Wait()
++				ep.Attach(nil)
++				ep.Attach(discardDispatcher{})
++				if ep.IsAttached() {
++					t.Fatal("terminal endpoint attached again")
++				}
++				checkEventFDs(t, baseline)
++				if _, err := unix.FcntlInt(uintptr(fds[0]), unix.F_GETFD, 0); err != nil {
++					t.Fatalf("caller-owned fd closed: %v", err)
++				}
++			}
++		})
++	}
++}
++
++func TestEndpointNaturalExitThenDetach(t *testing.T) {
++	fds := socketPair(t)
++	baseline := eventFDs(t)
++	ep, err := New(&Options{FDs: []int{fds[0]}, MTU: 1500, ProcessorsPerChannel: 1})
++	if err != nil {
++		t.Fatal(err)
++	}
++	ep.Attach(discardDispatcher{})
++	if err := unix.Shutdown(fds[1], unix.SHUT_WR); err != nil {
++		t.Fatal(err)
++	}
++	done := make(chan struct{})
++	go func() { ep.Wait(); close(done) }()
++	select {
++	case <-done:
++	case <-time.After(5 * time.Second):
++		t.Fatal("read loop did not exit on EOF")
++	}
++	checkEventFDs(t, baseline)
++	ep.Attach(nil)
++	ep.Close()
++	checkEventFDs(t, baseline)
++}
++
++func TestConstructorRollback(t *testing.T) {
++	fds := socketPair(t)
++	for _, opts := range []*Options{
++		{FDs: []int{fds[0], -1}},
++		{FDs: []int{fds[0]}, PacketDispatchMode: PacketDispatchMode(100)},
++		{FDs: []int{fds[0]}, PacketDispatchMode: PacketMMap},
++		{FDs: []int{fds[0], fds[1]}, PreConfigured: true, IsPacketSocket: []bool{false}},
++	} {
++		opts.ProcessorsPerChannel = 1
++		baseline := eventFDs(t)
++		if ep, err := New(opts); err == nil {
++			ep.Close()
++			t.Fatal("expected construction failure")
++		}
++		checkEventFDs(t, baseline)
++	}
++}
++
++func TestStopFDCloseAndReuse(t *testing.T) {
++	baseline := eventFDs(t)
++	for cycle := 0; cycle < 100; cycle++ {
++		sf, err := stopfd.New()
++		if err != nil {
++			t.Fatal(err)
++		}
++		original := sf.EFD
++		var wg sync.WaitGroup
++		for i := 0; i < 4; i++ {
++			wg.Go(sf.Stop)
++			wg.Go(func() {
++				if err := sf.Close(); err != nil {
++					t.Error(err)
++				}
++			})
++		}
++		wg.Wait()
++		replacement, err := unix.Eventfd(0, unix.EFD_NONBLOCK)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if replacement != original {
++			if err := unix.Dup3(replacement, original, unix.O_CLOEXEC); err != nil {
++				t.Fatal(err)
++			}
++			unix.Close(replacement)
++		}
++		sf.Stop()
++		if err := sf.Close(); err != nil {
++			t.Fatal(err)
++		}
++		var value [8]byte
++		if _, err := unix.Read(original, value[:]); err != unix.EAGAIN {
++			t.Fatalf("reused fd changed by Stop/Close: %v", err)
++		}
++		unix.Close(original)
++	}
++	checkEventFDs(t, baseline)
++}
+--- a/pkg/tcpip/link/fdbased/mmap.go
++++ b/pkg/tcpip/link/fdbased/mmap.go
+@@ -116,7 +116,7 @@
+ //
+ // +stateify savable
+ type packetMMapDispatcher struct {
+-	stopfd.StopFD
++	*stopfd.StopFD
+ 	// fd is the file descriptor used to send and receive packets.
+ 	fd int
+ 
+@@ -136,6 +136,7 @@
+ }
+ 
+ func (d *packetMMapDispatcher) release() {
++	d.StopFD.Close()
+ 	d.mgr.close()
+ }
+ 
+--- a/pkg/tcpip/link/fdbased/mmap_unsafe.go
++++ b/pkg/tcpip/link/fdbased/mmap_unsafe.go
+@@ -57,6 +57,12 @@
+ 		fd:     fd,
+ 		e:      e,
+ 	}
++	success := false
++	defer func() {
++		if !success {
++			d.StopFD.Close()
++		}
++	}()
+ 	pageSize := unix.Getpagesize()
+ 	if tpBlockSize%pageSize != 0 {
+ 		return nil, fmt.Errorf("tpBlockSize: %d is not page aligned, pagesize: %d", tpBlockSize, pageSize)
+@@ -80,6 +86,7 @@
+ 	d.mgr = newProcessorManager(opts, e)
+ 	d.mgr.start()
+ 	d.ringBuffer = buf
++	success = true
+ 	return d, nil
+ }
+ 
+--- a/pkg/tcpip/link/fdbased/packet_dispatchers.go
++++ b/pkg/tcpip/link/fdbased/packet_dispatchers.go
+@@ -150,7 +150,7 @@
+ //
+ // +stateify savable
+ type readVDispatcher struct {
+-	stopfd.StopFD
++	*stopfd.StopFD
+ 	// fd is the file descriptor used to send and receive packets.
+ 	fd int
+ 
+@@ -182,6 +182,7 @@
+ }
+ 
+ func (d *readVDispatcher) release() {
++	d.StopFD.Close()
+ 	d.buf.release()
+ 	d.mgr.close()
+ }
+@@ -214,7 +215,7 @@
+ //
+ // +stateify savable
+ type recvMMsgDispatcher struct {
+-	stopfd.StopFD
++	*stopfd.StopFD
+ 	// fd is the file descriptor used to send and receive packets.
+ 	fd int
+ 
+@@ -270,6 +271,7 @@
+ }
+ 
+ func (d *recvMMsgDispatcher) release() {
++	d.StopFD.Close()
+ 	for _, iov := range d.bufs {
+ 		iov.release()
+ 	}
+--- a/pkg/tcpip/link/stopfd/stopfd.go
++++ b/pkg/tcpip/link/stopfd/stopfd.go
+@@ -20,6 +20,7 @@
+ 
+ import (
+ 	"fmt"
++	"sync"
+ 
+ 	"golang.org/x/sys/unix"
+ )
+@@ -28,21 +29,28 @@
+ //
+ // +stateify savable
+ type StopFD struct {
+-	EFD int
++	EFD     int
++	mu      sync.Mutex `state:"nosave"`
++	stopped bool
+ }
+ 
+ // New returns a new, initialized StopFD.
+-func New() (StopFD, error) {
++func New() (*StopFD, error) {
+ 	efd, err := unix.Eventfd(0, unix.EFD_NONBLOCK)
+ 	if err != nil {
+-		return StopFD{EFD: -1}, fmt.Errorf("failed to create eventfd: %w", err)
++		return nil, fmt.Errorf("failed to create eventfd: %w", err)
+ 	}
+-	return StopFD{EFD: efd}, nil
++	return &StopFD{EFD: efd}, nil
+ }
+ 
+ // Stop writes to the eventfd and notifies the dispatcher to stop. It does not
+ // block.
+ func (sf *StopFD) Stop() {
++	sf.mu.Lock()
++	defer sf.mu.Unlock()
++	if sf.EFD < 0 || sf.stopped {
++		return
++	}
+ 	increment := []byte{1, 0, 0, 0, 0, 0, 0, 0}
+ 	if n, err := unix.Write(sf.EFD, increment); n != len(increment) || err != nil {
+ 		// There are two possible errors documented in eventfd(2) for writing:
+@@ -51,4 +59,18 @@
+ 		// thus no EAGAIN.
+ 		panic(fmt.Sprintf("write(EFD) = (%d, %s), want (%d, nil)", n, err, len(increment)))
+ 	}
++	sf.stopped = true
++}
++
++// Close releases the eventfd after its reader has exited, or before it starts.
++// It is safe to call concurrently with Stop and more than once.
++func (sf *StopFD) Close() error {
++	sf.mu.Lock()
++	defer sf.mu.Unlock()
++	if sf.EFD < 0 {
++		return nil
++	}
++	fd := sf.EFD
++	sf.EFD = -1
++	return unix.Close(fd)
+ }
+--- a/pkg/tcpip/link/stopfd/stopfd_state_autogen.go
++++ b/pkg/tcpip/link/stopfd/stopfd_state_autogen.go
+@@ -18,6 +18,7 @@
+ func (sf *StopFD) StateFields() []string {
+ 	return []string{
+ 		"EFD",
++		"stopped",
+ 	}
+ }
+ 
+@@ -27,6 +28,7 @@
+ func (sf *StopFD) StateSave(stateSinkObject state.Sink) {
+ 	sf.beforeSave()
+ 	stateSinkObject.Save(0, &sf.EFD)
++	stateSinkObject.Save(1, &sf.stopped)
+ }
+ 
+ func (sf *StopFD) afterLoad(context.Context) {}
+@@ -34,6 +36,7 @@
+ // +checklocksignore
+ func (sf *StopFD) StateLoad(ctx context.Context, stateSourceObject state.Source) {
+ 	stateSourceObject.Load(0, &sf.EFD)
++	stateSourceObject.Load(1, &sf.stopped)
+ }
+ 
+ func init() {
+--- a/pkg/tcpip/link/xdp/endpoint.go
++++ b/pkg/tcpip/link/xdp/endpoint.go
+@@ -64,7 +64,7 @@
+ 	control *xdp.ControlBlock
+ 
+ 	// stopFD is used to stop the dispatch loop.
+-	stopFD stopfd.StopFD
++	stopFD *stopfd.StopFD
+ 
+ 	// addr is the address of the endpoint.
+ 	//
