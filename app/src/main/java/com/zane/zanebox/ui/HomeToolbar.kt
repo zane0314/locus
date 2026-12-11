@@ -45,6 +45,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.role
+import androidx.compose.ui.semantics.toggleableState
+import androidx.compose.ui.state.ToggleableState
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.text.font.FontFamily
@@ -125,6 +127,120 @@ import androidx.compose.ui.viewinterop.AndroidView
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable internal fun HomeQuickControlsRow(
+    routeMode:String,
+    onSelectRouteMode:((String)->Unit)?=null,
+    blockWebRtc:Boolean=false,
+    onToggleWebRtc:((Boolean)->Unit)?=null,
+    enabled:Boolean=true,
+    modifier:Modifier=Modifier,
+) {
+    val routeModes=listOf("rule" to "规则","global" to "全局","direct" to "直连")
+    val currentRouteLabel=routeModes.firstOrNull { it.first.equals(routeMode,ignoreCase=true) }?.second ?: "规则"
+    var routeMenuOpen by remember { mutableStateOf(false) }
+    val routeActive=routeMode=="global"
+    val routeBg by animateColorAsState(if(routeActive)skinPalette.chipSelectedBg else skinSurfaceElevated,ZaneMotion.fastEffects(),label="routePillBg")
+    val routeBorder by animateColorAsState(if(routeActive)skinPrimary.copy(alpha=.75f) else skinDivider,ZaneMotion.fastEffects(),label="routePillBorder")
+    val webrtcBg by animateColorAsState(if(blockWebRtc)skinPalette.chipSelectedBg else skinSurfaceElevated,ZaneMotion.fastEffects(),label="webrtcPillBg")
+    val webrtcBorder by animateColorAsState(if(blockWebRtc)skinPrimary.copy(alpha=.75f) else skinDivider,ZaneMotion.fastEffects(),label="webrtcPillBorder")
+    val webrtcDot by animateColorAsState(if(blockWebRtc)skinSuccess else skinSecondaryText,ZaneMotion.fastEffects(),label="webrtcDot")
+    val routeInteraction=remember { MutableInteractionSource() }
+    val webrtcInteraction=remember { MutableInteractionSource() }
+    val pillShape=MaterialTheme.shapes.extraSmall
+
+    FlowRow(
+        modifier=modifier.fillMaxWidth(),
+        horizontalArrangement=Arrangement.spacedBy(8.dp),
+        verticalArrangement=Arrangement.spacedBy(2.dp),
+    ) {
+        if(onSelectRouteMode!=null) {
+            val routeDescription=uiText("路由模式")+"："+uiText(currentRouteLabel)
+            Box {
+                Box(
+                    modifier=Modifier.defaultMinSize(minWidth=48.dp,minHeight=48.dp)
+                        .clickable(enabled=enabled,interactionSource=routeInteraction,indication=null,role=Role.DropdownList) { routeMenuOpen=true }
+                        .semantics { contentDescription=routeDescription }
+                        .testTag("home_routing_mode_switcher"),
+                    contentAlignment=Alignment.CenterStart,
+                ) {
+                    Surface(
+                        color=routeBg,
+                        shape=pillShape,
+                        border=BorderStroke(1.dp,routeBorder),
+                        modifier=Modifier.pressScale(routeInteraction,enabled=enabled).clip(pillShape).indication(routeInteraction,ripple()),
+                    ) {
+                        Row(
+                            Modifier.heightIn(min=32.dp).padding(start=9.dp,end=5.dp,top=4.dp,bottom=4.dp),
+                            verticalAlignment=Alignment.CenterVertically,
+                        ) {
+                            Icon(Icons.Outlined.AccountTree,null,Modifier.size(14.dp),tint=if(routeActive)skinOnSurface else skinSecondaryText)
+                            Spacer(Modifier.width(5.dp))
+                            Text(
+                                uiText(currentRouteLabel),
+                                fontSize=12.sp,
+                                lineHeight=16.sp,
+                                fontWeight=FontWeight.Medium,
+                                color=skinOnSurface,
+                                maxLines=1,
+                                overflow=TextOverflow.Ellipsis,
+                            )
+                            Icon(Icons.Outlined.ArrowDropDown,null,Modifier.size(16.dp),tint=skinSecondaryText)
+                        }
+                    }
+                }
+                DropdownMenu(expanded=routeMenuOpen,onDismissRequest={routeMenuOpen=false}) {
+                    routeModes.forEach { (id,modeLabel) ->
+                        val isActive=routeMode.equals(id,ignoreCase=true)
+                        DropdownMenuItem(
+                            text={Text(uiText(modeLabel),fontWeight=if(isActive)FontWeight.SemiBold else FontWeight.Normal)},
+                            onClick={routeMenuOpen=false;onSelectRouteMode(id)},
+                            modifier=Modifier.testTag("routing_mode_chip_$id"),
+                        )
+                    }
+                }
+            }
+        }
+        if(onToggleWebRtc!=null) {
+            val webrtcLabel=uiText(if(blockWebRtc)"WebRTC 屏蔽" else "WebRTC 放行")
+            Box(
+                modifier=Modifier.defaultMinSize(minWidth=48.dp,minHeight=48.dp)
+                    .clickable(enabled=enabled,interactionSource=webrtcInteraction,indication=null,role=Role.Switch) { onToggleWebRtc(!blockWebRtc) }
+                    .semantics {
+                        toggleableState=ToggleableState(blockWebRtc)
+                        contentDescription=webrtcLabel
+                    }
+                    .testTag("home_webrtc_toggle"),
+                contentAlignment=Alignment.CenterStart,
+            ) {
+                Surface(
+                    color=webrtcBg,
+                    shape=pillShape,
+                    border=BorderStroke(1.dp,webrtcBorder),
+                    modifier=Modifier.pressScale(webrtcInteraction,enabled=enabled).clip(pillShape).indication(webrtcInteraction,ripple()),
+                ) {
+                    Row(
+                        Modifier.heightIn(min=32.dp).padding(horizontal=10.dp,vertical=4.dp),
+                        verticalAlignment=Alignment.CenterVertically,
+                    ) {
+                        Surface(color=webrtcDot,shape=CircleShape,modifier=Modifier.size(7.dp)) {}
+                        Spacer(Modifier.width(6.dp))
+                        Text(
+                            webrtcLabel,
+                            fontSize=12.sp,
+                            lineHeight=16.sp,
+                            fontWeight=if(blockWebRtc)FontWeight.SemiBold else FontWeight.Medium,
+                            color=skinOnSurface,
+                            maxLines=1,
+                            overflow=TextOverflow.Ellipsis,
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
 @Composable internal fun WhiteConnectionCard(
     selected:String,
     subtitle:String,
@@ -134,6 +250,9 @@ import androidx.compose.ui.viewinterop.AndroidView
     onToggle:()->Unit,
     proxyCore:String="sing-box",
     onSelectCore:((String)->Unit)?=null,
+    onSelectRouteMode:((String)->Unit)?=null,
+    blockWebRtc:Boolean=false,
+    onToggleWebRtc:((Boolean)->Unit)?=null,
 ) {
     val view=LocalView.current
     var previousState by remember { mutableIntStateOf(state) }
@@ -176,7 +295,16 @@ import androidx.compose.ui.viewinterop.AndroidView
         color=MaterialTheme.colorScheme.surface,
         border=BorderStroke(1.dp,cardBorderColor),
     ) {
-        Column(Modifier.padding(horizontal=14.dp,vertical=12.dp),verticalArrangement=Arrangement.spacedBy(8.dp)) {
+        val hasQuickControls=onSelectRouteMode!=null || onToggleWebRtc!=null
+        Column(
+            Modifier.padding(
+                start=14.dp,
+                end=14.dp,
+                top=12.dp,
+                bottom=if(hasQuickControls)6.dp else 12.dp,
+            ),
+            verticalArrangement=Arrangement.spacedBy(8.dp),
+        ) {
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.SpaceBetween) {
                 Row(verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(7.dp)) {
                     Surface(color=dotColor,shape=CircleShape,modifier=Modifier.size(8.dp)) {}
@@ -195,7 +323,9 @@ import androidx.compose.ui.viewinterop.AndroidView
                 fontWeight=FontWeight.SemiBold,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.testTag("home_selected_node"))
             Row(Modifier.fillMaxWidth(),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                 Row(Modifier.weight(1f),verticalAlignment=Alignment.CenterVertically,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
-                    Text(uiText(if(serviceMode=="vpn")"VPN 模式" else "本地代理")+" · "+uiText(when(routeMode){"global"->"全局";"direct"->"直连";else->"智能分流"}),
+                    val modeSummary=if(onSelectRouteMode!=null) uiText(if(serviceMode=="vpn")"VPN 模式" else "本地代理")
+                        else uiText(if(serviceMode=="vpn")"VPN 模式" else "本地代理")+" · "+uiText(when(routeMode){"global"->"全局";"direct"->"直连";else->"智能分流"})
+                    Text(modeSummary,
                         fontSize=12.sp,color=skinSecondaryText,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.weight(1f,fill=false))
                     if(onSelectCore!=null) {
                         Box {
@@ -253,6 +383,15 @@ import androidx.compose.ui.viewinterop.AndroidView
                         Text(labelText,fontSize=14.sp,fontWeight=FontWeight.SemiBold,maxLines=1)
                     }
                 }
+            }
+            if(hasQuickControls) {
+                HomeQuickControlsRow(
+                    routeMode=routeMode,
+                    onSelectRouteMode=onSelectRouteMode,
+                    blockWebRtc=blockWebRtc,
+                    onToggleWebRtc=onToggleWebRtc,
+                    enabled=state!=1 && state!=3,
+                )
             }
         }
     }

@@ -1259,6 +1259,23 @@ pub fn build_config(
         if data.bool_setting("resolveDestination", None) {
             rules.push(json!({ "action": "resolve", "server": "dns-direct" }));
         }
+        if data.bool_setting("blockWebRtc", None) {
+            rules.push(json!({
+                "ip_cidr": ["127.0.0.0/8", "::1/128"],
+                "action": "route",
+                "outbound": "direct",
+            }));
+            if !data.bool_setting("sniff", None) {
+                rules.push(json!({
+                    "network": "udp",
+                    "action": "sniff",
+                    "sniffer": ["stun"],
+                }));
+            }
+            rules.push(json!({ "protocol": ["stun"], "action": "reject" }));
+            rules.push(json!({ "network": "udp", "port": [3478, 5349, 19302], "action": "reject" }));
+            rules.push(json!({ "domain_regex": ["^(stun|turn)\\."], "action": "reject" }));
+        }
         if data.bool_setting("bypassLanInCore", None) {
             rules.push(json!({ "ip_is_private": true, "action": "route", "outbound": "direct" }));
         }
@@ -2585,4 +2602,165 @@ pub fn validate_config(config: &str) -> Result<(), String> {
 // Re-export smart_target_node_ids so config_builder callers can access it cleanly.
 pub fn config_smart_target_node_ids(data: &AppData, target: &str) -> Vec<i64> {
     smart_target_node_ids(data, target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::models::{setting_default, Group, Node, RouteRule};
+
+    fn sample_app_data(settings: &[(&str, &str)]) -> AppData {
+        let mut data = AppData {
+            nodes: vec![Node {
+                id: 1,
+                group_id: 1,
+                name: "Test Node".to_string(),
+                outbound: r#"{"type":"socks","server":"127.0.0.1","server_port":1080}"#.to_string(),
+                share_link: String::new(),
+                ping: -1,
+                tx: 0,
+                rx: 0,
+                order: 0,
+                status: 0,
+                metadata: "{}".to_string(),
+            }],
+            groups: vec![Group {
+                id: 1,
+                name: "Default".to_string(),
+                subscription_url: String::new(),
+                enabled: true,
+                order: 0,
+                updated_at: 0,
+                user_info: String::new(),
+                front_proxy: 0,
+                landing_proxy: 0,
+                options: "{}".to_string(),
+            }],
+            rules: vec![RouteRule {
+                id: 1,
+                name: "Direct Example".to_string(),
+                domains: "example.com".to_string(),
+                packages: String::new(),
+                ip_cidrs: String::new(),
+                outbound: "direct".to_string(),
+                enabled: true,
+                order: 0,
+                advanced: "{}".to_string(),
+                prioritize: false,
+            }],
+            ..Default::default()
+        };
+        data.settings.insert("selectedNodeId".into(), "1".into());
+        data.settings.insert("selectedGroupId".into(), "1".into());
+        for (k, v) in settings {
+            data.settings.insert((*k).into(), (*v).into());
+        }
+        data
+    }
+
+    #[test]
+    fn block_webrtc_defaults_off_and_inserts_rules_in_rule_and_global_modes() {
+        assert_eq!(setting_default("blockWebRtc"), "false");
+
+        let default_cfg: Value =
+            serde_json::from_str(&build_config(&sample_app_data(&[]), Purpose::Main, 0, "sec", None).unwrap())
+                .unwrap();
+        let default_rules = default_cfg["route"]["rules"].as_array().unwrap();
+        assert!(!default_rules
+            .iter()
+            .any(|r| r.get("action").and_then(Value::as_str) == Some("reject")));
+
+        for mode in ["rule", "global", "direct"] {
+            let enabled_data = sample_app_data(&[("routeMode", mode), ("blockWebRtc", "true")]);
+            let cfg: Value =
+                serde_json::from_str(&build_config(&enabled_data, Purpose::Main, 0, "sec", None).unwrap())
+                    .unwrap();
+            let rules = cfg["route"]["rules"].as_array().unwrap();
+            let loopback_idx = rules
+                .iter()
+                .position(|r| {
+                    *r == json!({
+                        "ip_cidr": ["127.0.0.0/8", "::1/128"],
+                        "action": "route",
+                        "outbound": "direct",
+                    })
+                })
+                .expect("missing loopback direct exception rule");
+            let stun_idx = rules
+                .iter()
+                .position(|r| *r == json!({"protocol": ["stun"], "action": "reject"}))
+                .expect("missing stun reject rule");
+            let udp_idx = rules
+                .iter()
+                .position(|r| *r == json!({"network": "udp", "port": [3478, 5349, 19302], "action": "reject"}))
+                .expect("missing udp port reject rule");
+            let regex_idx = rules
+                .iter()
+                .position(|r| *r == json!({"domain_regex": ["^(stun|turn)\\."], "action": "reject"}))
+                .expect("missing domain_regex reject rule");
+            assert!(loopback_idx < stun_idx && stun_idx < udp_idx && udp_idx < regex_idx);
+            let sniff_idx = rules
+                .iter()
+                .position(|r| *r == json!({"action": "sniff"}))
+                .expect("missing sniff rule");
+            assert!(sniff_idx < loopback_idx);
+            // Global sniff is already enabled, so no extra targeted stun sniff rule is emitted.
+            assert!(!rules.iter().any(|r| {
+                *r == json!({"network": "udp", "action": "sniff", "sniffer": ["stun"]})
+            }));
+            if let Some(first_non_loopback_route_idx) = rules.iter().enumerate().position(|(i, r)| {
+                i != loopback_idx && r.get("action").and_then(Value::as_str) == Some("route")
+            }) {
+                assert!(regex_idx < first_non_loopback_route_idx);
+            }
+        }
+
+        let disabled_again = sample_app_data(&[("routeMode", "global"), ("blockWebRtc", "false")]);
+        let restored: Value =
+            serde_json::from_str(&build_config(&disabled_again, Purpose::Main, 0, "sec", None).unwrap())
+                .unwrap();
+        let restored_rules = restored["route"]["rules"].as_array().unwrap();
+        assert!(!restored_rules
+            .iter()
+            .any(|r| r.get("action").and_then(Value::as_str) == Some("reject")));
+    }
+
+    #[test]
+    fn block_webrtc_injects_targeted_udp_stun_sniff_when_global_sniff_is_off() {
+        let data = sample_app_data(&[("sniff", "false"), ("blockWebRtc", "true"), ("routeMode", "rule")]);
+        let cfg: Value =
+            serde_json::from_str(&build_config(&data, Purpose::Main, 0, "sec", None).unwrap())
+                .unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(!rules.iter().any(|r| *r == json!({"action": "sniff"})));
+        let loopback_idx = rules
+            .iter()
+            .position(|r| {
+                *r == json!({
+                    "ip_cidr": ["127.0.0.0/8", "::1/128"],
+                    "action": "route",
+                    "outbound": "direct",
+                })
+            })
+            .expect("missing loopback direct rule");
+        let stun_sniff_idx = rules
+            .iter()
+            .position(|r| *r == json!({"network": "udp", "action": "sniff", "sniffer": ["stun"]}))
+            .expect("missing targeted UDP STUN sniff rule");
+        let stun_reject_idx = rules
+            .iter()
+            .position(|r| *r == json!({"protocol": ["stun"], "action": "reject"}))
+            .expect("missing stun reject rule");
+        assert!(loopback_idx < stun_sniff_idx && stun_sniff_idx < stun_reject_idx);
+    }
+
+    #[test]
+    fn block_webrtc_is_not_added_for_test_purpose() {
+        let data = sample_app_data(&[("blockWebRtc", "true")]);
+        let cfg: Value =
+            serde_json::from_str(&build_config(&data, Purpose::Test, 1, "sec", None).unwrap())
+                .unwrap();
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(rules.is_empty());
+    }
 }

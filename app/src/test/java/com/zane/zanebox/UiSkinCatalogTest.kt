@@ -5,6 +5,7 @@ import com.zane.zanebox.ui.AppleLight
 import com.zane.zanebox.ui.RaycastDark
 import com.zane.zanebox.ui.SootDark
 import com.zane.zanebox.ui.VercelLight
+import com.zane.zanebox.ui.allSkinPalettes
 import com.zane.zanebox.ui.preferenceSections
 import com.zane.zanebox.ui.resolvedUiSkin
 import com.zane.zanebox.ui.launcherAliasForSkin
@@ -74,6 +75,13 @@ class UiSkinCatalogTest {
                 assertTrue("${skin.name} secondaryText AA >= 4.5", contrast(skin.secondaryText, surface) >= 4.5)
                 assertTrue("${skin.name} textTertiary AA >= 4.5", contrast(skin.textTertiary, surface) >= 4.5)
             }
+        }
+
+        // Home quick-control pills (route mode switcher & WebRTC toggle) use onSurface on surfaceElevated and chipSelectedBg.
+        assertEquals(9, allSkinPalettes.size)
+        for (skin in allSkinPalettes) {
+            assertTrue("${skin.name} home pill inactive AA >= 4.5", contrast(skin.onSurface, skin.surfaceElevated) >= 4.5)
+            assertTrue("${skin.name} home pill active AA >= 4.5", contrast(skin.onSurface, skin.chipSelectedBg) >= 4.5)
         }
 
         val backgrounds = listOf(

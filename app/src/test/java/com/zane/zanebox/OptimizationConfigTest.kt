@@ -86,4 +86,50 @@ class OptimizationConfigTest {
         assertFalse("DOMAIN,aistudio.google.com" in aiList)
     }
 
+    @Test fun blockWebRtcDefaultsOffAndBuildsRejectRulesForRuleAndGlobalModes() {
+        assertEquals("false", SettingDefaults.value("blockWebRtc"))
+        val pref = com.zane.zanebox.ui.preferenceSections(AppData()).flatMap { it.second }.single { it.key == "blockWebRtc" }
+        assertTrue(pref.boolean)
+        assertEquals("false", pref.default)
+        assertTrue(com.zane.zanebox.ui.preferenceAppearance["blockWebRtc"]?.summary?.isNotBlank() == true)
+
+        val defaultRules = JSONObject(ConfigBuilder.build(base)).getJSONObject("route").getJSONArray("rules")
+        assertFalse((0 until defaultRules.length()).any { defaultRules.getJSONObject(it).optString("action") == "reject" })
+
+        for (mode in listOf("rule", "global", "direct")) {
+            val enabled = base.copy(settings = base.settings + mapOf("routeMode" to mode, "blockWebRtc" to "true"))
+            val rules = JSONObject(ConfigBuilder.build(enabled)).getJSONObject("route").getJSONArray("rules")
+            val rows = (0 until rules.length()).map { rules.getJSONObject(it) }
+            val loopbackIdx = rows.indexOfFirst {
+                it.optString("action") == "route" &&
+                    it.optString("outbound") == "direct" &&
+                    it.optJSONArray("ip_cidr")?.optString(0) == "127.0.0.0/8"
+            }
+            val stunIdx = rows.indexOfFirst { it.optString("action") == "reject" && it.optJSONArray("protocol")?.optString(0) == "stun" }
+            val udpIdx = rows.indexOfFirst { it.optString("action") == "reject" && it.optString("network") == "udp" && it.optJSONArray("port")?.length() == 3 }
+            val regexIdx = rows.indexOfFirst { it.optString("action") == "reject" && it.optJSONArray("domain_regex")?.optString(0) == "^(stun|turn)\\." }
+            assertTrue("missing loopback direct exception in $mode", loopbackIdx >= 0)
+            assertTrue("missing stun reject in $mode", stunIdx > loopbackIdx)
+            assertTrue("missing udp reject in $mode", udpIdx > stunIdx)
+            assertTrue("missing domain_regex reject in $mode", regexIdx > udpIdx)
+            val firstNonLoopbackRouteIdx = rows.indices.firstOrNull { i -> i != loopbackIdx && rows[i].optString("action") == "route" } ?: -1
+            if (firstNonLoopbackRouteIdx >= 0) {
+                assertTrue("webrtc reject rules must precede proxy/route rules in $mode", regexIdx < firstNonLoopbackRouteIdx)
+            }
+        }
+
+        val sniffOff = base.copy(settings = base.settings + mapOf("sniff" to "false", "blockWebRtc" to "true", "routeMode" to "rule"))
+        val sniffOffRules = JSONObject(ConfigBuilder.build(sniffOff)).getJSONObject("route").getJSONArray("rules")
+        val sniffOffRows = (0 until sniffOffRules.length()).map { sniffOffRules.getJSONObject(it) }
+        val targetedSniffIdx = sniffOffRows.indexOfFirst {
+            it.optString("action") == "sniff" &&
+                it.optString("network") == "udp" &&
+                it.optJSONArray("sniffer")?.optString(0) == "stun"
+        }
+        val stunRejectIdx = sniffOffRows.indexOfFirst { it.optString("action") == "reject" && it.optJSONArray("protocol")?.optString(0) == "stun" }
+        assertTrue("missing targeted udp stun sniff when sniff=false", targetedSniffIdx >= 0)
+        assertTrue("targeted udp stun sniff must precede stun reject", targetedSniffIdx < stunRejectIdx)
+        assertFalse(sniffOffRows.any { it.optString("action") == "sniff" && !it.has("sniffer") })
+    }
+
 }

@@ -54,7 +54,7 @@ func (f *UDPForwarder) HandlePacket(id stack.TransportEndpointID, pkt *stack.Pac
 	destination := M.SocksaddrFrom(AddrFromAddress(id.LocalAddress), id.LocalPort)
 	data := pkt.Data()
 	payload, _ := data.PullUp(data.Size())
-	f.udpNat.NewPacket([][]byte{payload}, source, destination, pkt)
+	f.udpNat.newSinglePacket(payload, source, destination, pkt)
 	return true
 }
 
@@ -134,6 +134,8 @@ func (w *UDPBackWriter) HandshakeFailure(err error) error {
 }
 
 func (w *UDPBackWriter) WritePacket(packetBuffer *buf.Buffer, destination M.Socksaddr) error {
+	defer packetBuffer.Release()
+
 	if !destination.IsIP() {
 		return E.Cause(os.ErrInvalid, "invalid destination")
 	} else if destination.IsIPv4() && w.sourceNetwork == header.IPv6ProtocolNumber {
@@ -141,8 +143,6 @@ func (w *UDPBackWriter) WritePacket(packetBuffer *buf.Buffer, destination M.Sock
 	} else if destination.IsIPv6() && (w.sourceNetwork == header.IPv4ProtocolNumber) {
 		return E.New("send IPv6 packet to IPv4 connection")
 	}
-
-	defer packetBuffer.Release()
 
 	route, err := w.stack.FindRoute(
 		DefaultNIC,
@@ -156,9 +156,10 @@ func (w *UDPBackWriter) WritePacket(packetBuffer *buf.Buffer, destination M.Sock
 	}
 	defer route.Release()
 
+	payloadBytes := packetBuffer.Bytes()
 	packet := stack.NewPacketBuffer(stack.PacketBufferOptions{
 		ReserveHeaderBytes: header.UDPMinimumSize + int(route.MaxHeaderLength()),
-		Payload:            buffer.MakeWithData(packetBuffer.Bytes()),
+		Payload:            buffer.MakeWithData(payloadBytes),
 	})
 	defer packet.DecRef()
 
@@ -174,7 +175,7 @@ func (w *UDPBackWriter) WritePacket(packetBuffer *buf.Buffer, destination M.Sock
 	if route.RequiresTXTransportChecksum() && w.sourceNetwork == header.IPv6ProtocolNumber {
 		xsum := udpHdr.CalculateChecksum(checksum.Combine(
 			route.PseudoHeaderChecksum(header.UDPProtocolNumber, pLen),
-			packet.Data().Checksum(),
+			checksum.Checksum(payloadBytes, 0),
 		))
 		if xsum != math.MaxUint16 {
 			xsum = ^xsum

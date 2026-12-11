@@ -176,6 +176,10 @@ internal val AppleLight = LinearLight.copy(
     switchTrackOff=Color(0xFFD2D2D7),
 )
 
+internal val allSkinPalettes = listOf(
+    PrismLight, LinearLight, ClaudeLight, SupabaseDark, MiroLight, SootDark, RaycastDark, VercelLight, AppleLight
+)
+
 val LocalZaneSkin = compositionLocalOf { PrismLight }
 
 val skinPalette: ZaneSkinPalette

@@ -275,6 +275,7 @@ pub fn plan_extra_core_with_allocator(
         .and_then(Value::as_array)
         .cloned()
         .unwrap_or_default();
+    let webrtc_blocked = has_webrtc_block_rules(&existing_route_rules);
     let mut new_route_rules = Vec::with_capacity(existing_route_rules.len() + 1);
     new_route_rules.push(json!({
         "inbound": [DNS_BRIDGE_TAG],
@@ -337,17 +338,67 @@ pub fn plan_extra_core_with_allocator(
     dns_obj.insert("rules".into(), Value::Array(new_dns_rules));
 
     let core_config = if kind == CORE_XRAY {
+        let mut final_xray_rules = Vec::with_capacity(xray_rules.len() + if webrtc_blocked { 3 } else { 0 });
+        if webrtc_blocked {
+            if !extra_outbounds
+                .iter()
+                .any(|o| o.get("tag").and_then(Value::as_str) == Some("direct"))
+            {
+                extra_outbounds.push(json!({
+                    "protocol": "freedom",
+                    "tag": "direct",
+                }));
+            }
+            if !extra_outbounds
+                .iter()
+                .any(|o| o.get("tag").and_then(Value::as_str) == Some("block"))
+            {
+                extra_outbounds.push(json!({
+                    "protocol": "blackhole",
+                    "tag": "block",
+                }));
+            }
+            final_xray_rules.push(json!({
+                "type": "field",
+                "ip": ["127.0.0.0/8", "::1/128"],
+                "outboundTag": "direct",
+            }));
+            final_xray_rules.push(json!({
+                "type": "field",
+                "network": "udp",
+                "port": "3478,5349,19302",
+                "outboundTag": "block",
+            }));
+            final_xray_rules.push(json!({
+                "type": "field",
+                "domain": ["regexp:^(stun|turn)\\."],
+                "outboundTag": "block",
+            }));
+        }
+        final_xray_rules.extend(xray_rules);
         json!({
             "inbounds": extra_inbounds,
             "outbounds": extra_outbounds,
-            "routing": { "rules": xray_rules },
+            "routing": { "rules": final_xray_rules },
         })
     } else {
+        let mihomo_rules: Vec<Value> = if webrtc_blocked {
+            vec![
+                json!("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"),
+                json!("IP-CIDR6,::1/128,DIRECT,no-resolve"),
+                json!("AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT"),
+                json!("AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT"),
+                json!("AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT"),
+                json!("DOMAIN-REGEX,^(stun|turn)\\.,REJECT"),
+            ]
+        } else {
+            Vec::new()
+        };
         json!({
             "listeners": extra_inbounds,
             "proxies": extra_outbounds,
             "mode": "rule",
-            "rules": [],
+            "rules": mihomo_rules,
         })
     };
 
@@ -362,6 +413,21 @@ pub fn plan_extra_core_with_allocator(
         extra_core_config: extra_envelope.to_string(),
         ports,
     }))
+}
+
+fn has_webrtc_block_rules(rules: &[Value]) -> bool {
+    rules.iter().any(|r| {
+        r.get("action").and_then(Value::as_str) == Some("reject")
+            && (r
+                .get("protocol")
+                .and_then(Value::as_array)
+                .is_some_and(|arr| arr.iter().any(|v| v.as_str() == Some("stun")))
+                || r.get("domain_regex")
+                    .and_then(Value::as_array)
+                    .is_some_and(|arr| {
+                        arr.iter().any(|v| v.as_str() == Some("^(stun|turn)\\."))
+                    }))
+    })
 }
 
 fn check_allowed_keys(obj: &Map<String, Value>, allowed: &[&str], scope: &str) -> Result<(), String> {
@@ -1078,5 +1144,81 @@ mod tests {
         });
         let none_plan = plan_extra_core_with_allocator(&pure_ninja.to_string(), &mut || Ok(26000)).unwrap();
         assert!(none_plan.is_none());
+    }
+
+    #[test]
+    fn propagates_webrtc_block_rules_to_xray_and_mihomo() {
+        for kind in [CORE_XRAY, CORE_MIHOMO] {
+            let cfg = json!({
+                "links_experimental_core": kind,
+                "inbounds": [],
+                "outbounds": [
+                    {
+                        "type": "vless",
+                        "tag": "node-1",
+                        "server": "1.2.3.4",
+                        "server_port": 443,
+                        "uuid": "11111111-1111-1111-1111-111111111111",
+                        "tls": { "enabled": true, "server_name": "ex.com" }
+                    },
+                    { "type": "direct", "tag": "direct" },
+                    { "type": "selector", "tag": "proxy", "outbounds": ["node-1"], "default": "node-1" }
+                ],
+                "route": {
+                    "rules": [
+                        { "action": "sniff" },
+                        { "protocol": "dns", "action": "hijack-dns" },
+                        { "protocol": ["stun"], "action": "reject" },
+                        { "network": "udp", "port": [3478, 5349, 19302], "action": "reject" },
+                        { "domain_regex": ["^(stun|turn)\\."], "action": "reject" }
+                    ],
+                    "final": "proxy",
+                    "default_domain_resolver": "dns-direct"
+                },
+                "dns": {
+                    "servers": [{ "type": "local", "tag": "dns-direct" }],
+                    "rules": []
+                }
+            });
+            let mut p = 27000u16;
+            let plan = plan_extra_core_with_allocator(&cfg.to_string(), &mut || {
+                let cur = p;
+                p += 1;
+                Ok(cur)
+            })
+            .unwrap()
+            .unwrap();
+            let sb: Value = serde_json::from_str(&plan.sing_box_config).unwrap();
+            let sb_rules = sb["route"]["rules"].as_array().unwrap();
+            assert!(sb_rules.iter().any(|r| *r == json!({"protocol": ["stun"], "action": "reject"})));
+
+            let extra: Value = serde_json::from_str(&plan.extra_core_config).unwrap();
+            if kind == CORE_XRAY {
+                let rules = extra["coreConfig"]["routing"]["rules"].as_array().unwrap();
+                assert_eq!(rules[0], json!({"type": "field", "ip": ["127.0.0.0/8", "::1/128"], "outboundTag": "direct"}));
+                assert_eq!(rules[1], json!({"type": "field", "network": "udp", "port": "3478,5349,19302", "outboundTag": "block"}));
+                assert_eq!(rules[2], json!({"type": "field", "domain": ["regexp:^(stun|turn)\\."], "outboundTag": "block"}));
+                let outbounds = extra["coreConfig"]["outbounds"].as_array().unwrap();
+                assert!(outbounds
+                    .iter()
+                    .any(|o| o["protocol"] == "freedom" && o["tag"] == "direct"));
+                assert!(outbounds
+                    .iter()
+                    .any(|o| o["protocol"] == "blackhole" && o["tag"] == "block"));
+            } else {
+                let rules = extra["coreConfig"]["rules"].as_array().unwrap();
+                assert_eq!(
+                    rules,
+                    &vec![
+                        json!("IP-CIDR,127.0.0.0/8,DIRECT,no-resolve"),
+                        json!("IP-CIDR6,::1/128,DIRECT,no-resolve"),
+                        json!("AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT"),
+                        json!("AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT"),
+                        json!("AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT"),
+                        json!("DOMAIN-REGEX,^(stun|turn)\\.,REJECT"),
+                    ]
+                );
+            }
+        }
     }
 }

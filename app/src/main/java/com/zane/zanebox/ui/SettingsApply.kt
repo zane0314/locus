@@ -16,7 +16,7 @@ private val liveSettings=setOf(
     "testTimeout","testConcurrency","autoTestSelectedNode","rulesProvider","rulesGeoipUrl","rulesGeositeUrl","rulesUpdateInterval","rulesUpdateDelay",
     "allowInsecureOnRequest","appTLSVersion","webdavUrl","webdavUser","webdavPassword","exitProbeUrl")
 private val autoSettings=setOf(
-    "proxyCore","routeMode","tunStack","mtu","statsEnabled","meteredNetwork","logLevel","bypassLan","bypassLanInCore","concurrentDial","sniff","resolveDestination",
+    "proxyCore","routeMode","blockWebRtc","tunStack","mtu","statsEnabled","meteredNetwork","logLevel","bypassLan","bypassLanInCore","concurrentDial","sniff","resolveDestination",
     "ipv6Mode","ipv6","dnsStrategy","dnsRemote","dnsDirect","dnsStrategyRemote","dnsStrategyDirect","dnsStrategyServer","domainStrategy","dnsHosts",
     "enableDnsRouting","fakeDns","testUrl","unifiedDelay","tcpConcurrent","urlTestInterval","urlTestTolerance","autoTestPowerMode","enableTLSFragment","muxEnabled","muxProtocol","muxMaxStreams","muxPadding")
 internal fun settingsApply(key:String):SettingsApply=when {

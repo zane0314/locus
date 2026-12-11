@@ -116,6 +116,16 @@ class UiSkinNavigationTest {
         compose.onNodeWithTag("core_switcher").performClick()
         compose.onNodeWithTag("core_chip_sing-box").assertIsDisplayed().performClick()
         compose.waitUntil(10000){vm.data.value.setting("proxyCore")=="sing-box"}
+        compose.onNodeWithTag("home_routing_mode_switcher").assertIsDisplayed().performClick()
+        compose.onNodeWithTag("routing_mode_chip_global").assertIsDisplayed().performClick()
+        compose.waitUntil(10000){vm.data.value.setting("routeMode")=="global"}
+        compose.onNodeWithTag("home_routing_mode_switcher").performClick()
+        compose.onNodeWithTag("routing_mode_chip_rule").assertIsDisplayed().performClick()
+        compose.waitUntil(10000){vm.data.value.setting("routeMode")=="rule"}
+        compose.onNodeWithTag("home_webrtc_toggle").assertIsDisplayed().performClick()
+        compose.waitUntil(10000){vm.data.value.bool("blockWebRtc")}
+        compose.onNodeWithTag("home_webrtc_toggle").performClick()
+        compose.waitUntil(10000){!vm.data.value.bool("blockWebRtc")}
         compose.onNodeWithTag("node_2").performClick()
         compose.waitUntil(10000){vm.data.value.selectedNodeId==2L}
         compose.onNodeWithTag("home_selected_node").assertTextContains("验收节点 2",substring=true)

@@ -320,7 +320,7 @@ func (s *UDPNat) unregisterClass(conn *udpNatConn) {
 
 func (s *UDPNat) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destination M.Socksaddr, userData any) {
 	conn, ok := s.getOrCreateConn(source, destination, userData)
-	if !ok {
+	if !ok || conn.isClosed() || len(conn.packetChan) == cap(conn.packetChan) {
 		return
 	}
 	readWaitOptions := conn.loadReadWaitOptions()
@@ -332,6 +332,18 @@ func (s *UDPNat) NewPacket(bufferSlices [][]byte, source M.Socksaddr, destinatio
 	for _, bufferSlice := range bufferSlices {
 		buffer.Write(bufferSlice)
 	}
+	readWaitOptions.PostReturn(buffer)
+	conn.enqueue(buffer, destination)
+}
+
+func (s *UDPNat) newSinglePacket(payload []byte, source M.Socksaddr, destination M.Socksaddr, userData any) {
+	conn, ok := s.getOrCreateConn(source, destination, userData)
+	if !ok || conn.isClosed() || len(conn.packetChan) == cap(conn.packetChan) {
+		return
+	}
+	readWaitOptions := conn.loadReadWaitOptions()
+	buffer := readWaitOptions.NewBufferSize(len(payload))
+	_, _ = buffer.Write(payload)
 	readWaitOptions.PostReturn(buffer)
 	conn.enqueue(buffer, destination)
 }
@@ -428,6 +440,11 @@ func (c *udpNatConn) enqueue(buffer *buf.Buffer, destination M.Socksaddr) {
 		return
 	default:
 	}
+	if len(c.packetChan) == cap(c.packetChan) {
+		buffer.Release()
+		c.packetAccess.RUnlock()
+		return
+	}
 	packet := N.NewPacketBuffer()
 	*packet = N.PacketBuffer{
 		Buffer:      buffer,
@@ -449,7 +466,7 @@ func (s *UDPNat) NewPacketBatch(buffers []*buf.Buffer, sources []M.Socksaddr, de
 	}
 	for index, buffer := range buffers {
 		conn, ok := s.getOrCreateConn(sources[index], destination, userData)
-		if !ok {
+		if !ok || conn.isClosed() || len(conn.packetChan) == cap(conn.packetChan) {
 			buffer.Release()
 			continue
 		}

@@ -52,6 +52,18 @@ func TestValidateMihomoConfig(t *testing.T) {
 	if err := Validate("mihomo", nonLoopback); err == nil {
 		t.Fatal("mihomo config with non-loopback listener should fail validation")
 	}
+
+	withWebRtcBlock := `{"dnsServer":"127.0.0.1:1053","coreConfig":{"mode":"rule","log-level":"warning","listeners":[{"name":"socks-in","type":"socks","port":10809,"listen":"127.0.0.1","udp":true,"proxy":"DIRECT"}],"rules":["IP-CIDR,127.0.0.0/8,DIRECT,no-resolve","IP-CIDR6,::1/128,DIRECT,no-resolve","AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT","AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT","AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT","DOMAIN-REGEX,^(stun|turn)\\.,REJECT"]}}`
+	if err := Validate("mihomo", withWebRtcBlock); err != nil {
+		t.Fatalf("mihomo config with WebRTC block rules rejected: %v", err)
+	}
+}
+
+func TestValidateXrayConfigWithWebRtcBlockRules(t *testing.T) {
+	withWebRtcBlock := `{"dnsServer":"127.0.0.1:1053","coreConfig":{"log":{"loglevel":"warning"},"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":10808,"protocol":"socks","settings":{"udp":true,"ip":"127.0.0.1"}}],"outbounds":[{"tag":"node-1","protocol":"freedom"},{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}],"routing":{"rules":[{"type":"field","ip":["127.0.0.0/8","::1/128"],"outboundTag":"direct"},{"type":"field","network":"udp","port":"3478,5349,19302","outboundTag":"block"},{"type":"field","domain":["regexp:^(stun|turn)\\."],"outboundTag":"block"},{"type":"field","inboundTag":["socks-in"],"outboundTag":"node-1"}]}}}`
+	if err := Validate("xray", withWebRtcBlock); err != nil {
+		t.Fatalf("xray config with WebRTC block rules rejected: %v", err)
+	}
 }
 
 func TestValidateEnvelopeRejectsBadInputs(t *testing.T) {

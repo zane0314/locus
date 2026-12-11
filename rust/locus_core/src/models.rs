@@ -129,6 +129,7 @@ pub fn setting_default(key: &str) -> &'static str {
         "hideFromRecentApps" => "false",
         "bypassLan" => "false",
         "bypassLanInCore" => "false",
+        "blockWebRtc" => "false",
         "concurrentDial" => "false",
         "tcpConcurrent" => "true",
         "unifiedDelay" => "true",

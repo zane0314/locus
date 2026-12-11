@@ -16,6 +16,7 @@ internal object SettingDefaults {
         "hideFromRecentApps" to "false",
         "bypassLan" to "false",
         "bypassLanInCore" to "false",
+        "blockWebRtc" to "false",
         "concurrentDial" to "false",
         "tcpConcurrent" to "true",
         "unifiedDelay" to "true",

@@ -271,8 +271,20 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                                 onToggle=::toggle,
                                 proxyCore=data.setting("proxyCore"),
                                 onSelectCore={ core -> vm.setting("proxyCore", core) },
+                                onSelectRouteMode={ mode -> vm.setting("routeMode", mode) },
+                                blockWebRtc=data.bool("blockWebRtc"),
+                                onToggleWebRtc={ enabled -> vm.setting("blockWebRtc", enabled.toString()) },
                             )
                             Spacer(Modifier.height(10.dp))
+                        } else {
+                            HomeQuickControlsRow(
+                                routeMode=data.setting("routeMode"),
+                                onSelectRouteMode={ mode -> vm.setting("routeMode", mode) },
+                                blockWebRtc=data.bool("blockWebRtc"),
+                                onToggleWebRtc={ enabled -> vm.setting("blockWebRtc", enabled.toString()) },
+                                enabled=runtime.state!=1 && runtime.state!=3,
+                                modifier=Modifier.padding(bottom=4.dp),
+                            )
                         }
                         AnimatedVisibility(
                             visible=searching,

@@ -19,8 +19,11 @@ import (
 )
 
 var (
-	_ net.Conn     = (*gTCPConn)(nil)
-	_ N.ReadWaiter = (*gTCPConn)(nil)
+	_ net.Conn           = (*gTCPConn)(nil)
+	_ N.ReadWaiter       = (*gTCPConn)(nil)
+	_ N.ExtendedWriter   = (*gTCPConn)(nil)
+	_ N.VectorisedWriter = (*gTCPConn)(nil)
+	_ N.WriteCloser      = (*gTCPConn)(nil)
 )
 
 type gTCPConn struct {
@@ -34,6 +37,11 @@ type gTCPConn struct {
 
 	readMu         sync.Mutex
 	readWaitOption N.ReadWaitOptions
+	readWriter     tcpip.SliceWriter
+
+	writeMu     sync.Mutex
+	writeReader bytes.Reader
+	writeVec    gTCPBuffersPayloader
 }
 
 func newGTCPConn(wq *waiter.Queue, ep tcpip.Endpoint, localAddr net.Addr, remoteAddr net.Addr) *gTCPConn {
@@ -54,7 +62,10 @@ func (c *gTCPConn) InitializeReadWaiter(options N.ReadWaitOptions) (needCopy boo
 
 func (c *gTCPConn) WaitReadBuffer() (*buf.Buffer, error) {
 	c.readMu.Lock()
-	defer c.readMu.Unlock()
+	defer func() {
+		c.readWriter = nil
+		c.readMu.Unlock()
+	}()
 
 	deadline := c.readCancel()
 	for {
@@ -62,8 +73,9 @@ func (c *gTCPConn) WaitReadBuffer() (*buf.Buffer, error) {
 			return nil, err
 		}
 		buffer := c.readWaitOption.NewBuffer()
-		writer := tcpip.SliceWriter(buffer.FreeBytes())
-		result, err := c.ep.Read(&writer, tcpip.ReadOptions{})
+		c.readWriter = tcpip.SliceWriter(buffer.FreeBytes())
+		result, err := c.ep.Read(&c.readWriter, tcpip.ReadOptions{})
+		c.readWriter = nil
 		if _, wouldBlock := err.(*tcpip.ErrWouldBlock); wouldBlock {
 			buffer.Release()
 			continue
@@ -85,10 +97,13 @@ func (c *gTCPConn) WaitReadBuffer() (*buf.Buffer, error) {
 
 func (c *gTCPConn) Read(b []byte) (int, error) {
 	c.readMu.Lock()
-	defer c.readMu.Unlock()
+	defer func() {
+		c.readWriter = nil
+		c.readMu.Unlock()
+	}()
 
-	writer := tcpip.SliceWriter(b)
-	n, err := c.readTo(&writer, c.readCancel())
+	c.readWriter = tcpip.SliceWriter(b)
+	n, err := c.readTo(&c.readWriter, c.readCancel())
 	if n != 0 {
 		c.ep.ModerateRecvBuf(n)
 	}
@@ -165,23 +180,37 @@ func (c *gTCPConn) Write(b []byte) (int, error) {
 	default:
 	}
 
+	c.writeMu.Lock()
+	defer func() {
+		c.writeReader.Reset(nil)
+		c.writeMu.Unlock()
+	}()
+
+	deadline = c.writeCancel()
+	select {
+	case <-deadline:
+		return 0, c.newOpError("write", os.ErrDeadlineExceeded)
+	default:
+	}
+
 	var (
-		reader bytes.Reader
 		nBytes int
-		entry  waiter.Entry
+		entry  *waiter.Entry
 		ch     <-chan struct{}
 	)
 	for nBytes != len(b) {
-		reader.Reset(b[nBytes:])
-		n, err := c.ep.Write(&reader, tcpip.WriteOptions{})
+		c.writeReader.Reset(b[nBytes:])
+		n, err := c.ep.Write(&c.writeReader, tcpip.WriteOptions{})
 		nBytes += int(n)
 		switch err.(type) {
 		case nil:
 		case *tcpip.ErrWouldBlock:
 			if ch == nil {
-				entry, ch = waiter.NewChannelEntry(waiter.WritableEvents)
-				c.wq.EventRegister(&entry)
-				defer c.wq.EventUnregister(&entry)
+				var e waiter.Entry
+				e, ch = waiter.NewChannelEntry(waiter.WritableEvents)
+				entry = &e
+				c.wq.EventRegister(entry)
+				defer c.wq.EventUnregister(entry)
 			} else {
 				select {
 				case <-deadline:
@@ -197,7 +226,185 @@ func (c *gTCPConn) Write(b []byte) (int, error) {
 	return nBytes, nil
 }
 
+func (c *gTCPConn) WriteBuffer(buffer *buf.Buffer) error {
+	defer buffer.Release()
+	_, err := c.Write(buffer.Bytes())
+	return err
+}
+
+func (c *gTCPConn) WriteVectorised(buffers []*buf.Buffer) error {
+	defer buf.ReleaseMulti(buffers)
+	if len(buffers) == 0 {
+		_, err := c.Write(nil)
+		return err
+	}
+	if len(buffers) == 1 {
+		if buffers[0] == nil {
+			_, err := c.Write(nil)
+			return err
+		}
+		_, err := c.Write(buffers[0].Bytes())
+		return err
+	}
+
+	deadline := c.writeCancel()
+	select {
+	case <-deadline:
+		return c.newOpError("write", os.ErrDeadlineExceeded)
+	default:
+	}
+
+	c.writeMu.Lock()
+	defer func() {
+		c.writeVec.clear()
+		c.writeMu.Unlock()
+	}()
+
+	deadline = c.writeCancel()
+	select {
+	case <-deadline:
+		return c.newOpError("write", os.ErrDeadlineExceeded)
+	default:
+	}
+
+	c.writeVec.reset(buffers)
+	total := c.writeVec.rem
+	if total == 0 {
+		return nil
+	}
+
+	var (
+		nBytes int
+		entry  *waiter.Entry
+		ch     <-chan struct{}
+	)
+	for nBytes != total {
+		c.writeVec.seek(nBytes, total)
+		n, err := c.ep.Write(&c.writeVec, tcpip.WriteOptions{})
+		nBytes += int(n)
+		switch err.(type) {
+		case nil:
+		case *tcpip.ErrWouldBlock:
+			if ch == nil {
+				var e waiter.Entry
+				e, ch = waiter.NewChannelEntry(waiter.WritableEvents)
+				entry = &e
+				c.wq.EventRegister(entry)
+				defer c.wq.EventUnregister(entry)
+			} else {
+				select {
+				case <-deadline:
+					return c.newOpError("write", os.ErrDeadlineExceeded)
+				case <-ch:
+					continue
+				}
+			}
+		default:
+			return c.newOpError("write", gonet.TranslateNetstackError(err))
+		}
+	}
+	return nil
+}
+
+type gTCPBuffersPayloader struct {
+	buffers []*buf.Buffer
+	index   int
+	offset  int
+	rem     int
+}
+
+func (p *gTCPBuffersPayloader) reset(buffers []*buf.Buffer) {
+	p.buffers = buffers
+	p.index = 0
+	p.offset = 0
+	total := 0
+	for _, b := range buffers {
+		if b != nil {
+			total += b.Len()
+		}
+	}
+	p.rem = total
+}
+
+func (p *gTCPBuffersPayloader) clear() {
+	p.buffers = nil
+	p.index = 0
+	p.offset = 0
+	p.rem = 0
+}
+
+func (p *gTCPBuffersPayloader) seek(pos, total int) {
+	if pos <= 0 {
+		p.index = 0
+		p.offset = 0
+		p.rem = total
+		return
+	}
+	if pos >= total {
+		p.index = len(p.buffers)
+		p.offset = 0
+		p.rem = 0
+		return
+	}
+	skip := pos
+	for i, b := range p.buffers {
+		if b == nil {
+			continue
+		}
+		l := b.Len()
+		if skip < l {
+			p.index = i
+			p.offset = skip
+			p.rem = total - pos
+			return
+		}
+		skip -= l
+	}
+	p.index = len(p.buffers)
+	p.offset = 0
+	p.rem = 0
+}
+
+func (p *gTCPBuffersPayloader) Len() int {
+	return p.rem
+}
+
+func (p *gTCPBuffersPayloader) Read(dst []byte) (int, error) {
+	if p.rem == 0 {
+		return 0, io.EOF
+	}
+	total := 0
+	for len(dst) > 0 && p.index < len(p.buffers) {
+		b := p.buffers[p.index]
+		if b == nil {
+			p.index++
+			p.offset = 0
+			continue
+		}
+		src := b.Bytes()
+		if p.offset >= len(src) {
+			p.index++
+			p.offset = 0
+			continue
+		}
+		n := copy(dst, src[p.offset:])
+		dst = dst[n:]
+		p.offset += n
+		p.rem -= n
+		total += n
+		if p.offset >= len(src) {
+			p.index++
+			p.offset = 0
+		}
+	}
+	if total == 0 {
+		return 0, io.EOF
+	}
+	return total, nil
+}
+
 func (c *gTCPConn) Close() error {
+	c.gTCPDeadline.close()
 	c.ep.Close()
 	return nil
 }
@@ -249,6 +456,7 @@ func (c *gTCPConn) newOpError(op string, err error) *net.OpError {
 type gTCPDeadline struct {
 	mu sync.Mutex
 
+	closed        bool
 	readTimer     *time.Timer
 	readCancelCh  chan struct{}
 	writeTimer    *time.Timer
@@ -258,6 +466,24 @@ type gTCPDeadline struct {
 func (d *gTCPDeadline) init() {
 	d.readCancelCh = make(chan struct{})
 	d.writeCancelCh = make(chan struct{})
+}
+
+func (d *gTCPDeadline) close() {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return
+	}
+	d.closed = true
+	if d.readTimer != nil {
+		d.readTimer.Stop()
+		d.readTimer = nil
+	}
+	if d.writeTimer != nil {
+		d.writeTimer.Stop()
+		d.writeTimer = nil
+	}
+	d.mu.Unlock()
 }
 
 func (d *gTCPDeadline) readCancel() <-chan struct{} {
@@ -297,6 +523,9 @@ func (d *gTCPDeadline) SetWriteDeadline(t time.Time) error {
 }
 
 func (d *gTCPDeadline) setDeadline(cancelCh *chan struct{}, timer **time.Timer, t time.Time) {
+	if d.closed {
+		return
+	}
 	if *timer != nil && !(*timer).Stop() {
 		*cancelCh = make(chan struct{})
 	}

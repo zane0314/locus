@@ -47,6 +47,7 @@ internal fun preferenceSections(data:AppData)=listOf(
     ),
     "路由设置" to listOf(
         choice("routeMode","路由模式",SettingDefaults.value("routeMode"),"rule" to "规则","global" to "全局","direct" to "直连"),
+        boolean("blockWebRtc","屏蔽 WebRTC"),
         Preference("perAppEnabled","分应用代理",SettingDefaults.value("perAppEnabled")),
         boolean("bypassLan","绕过局域网"),
         boolean("bypassLanInCore","在内核中绕过局域网"),
@@ -135,6 +136,7 @@ internal val preferenceAppearance=mapOf(
     "logLevel" to PreferenceAppearance("日志级别","",R.drawable.zb_ref_ic_baseline_bug_report_24),
     "globalCustomConfig" to PreferenceAppearance("自定义配置","",R.drawable.zb_ref_ic_baseline_layers_24),
     "perAppEnabled" to PreferenceAppearance("分应用代理","代理被勾选应用的流量",R.drawable.zb_ref_ic_navigation_apps),
+    "blockWebRtc" to PreferenceAppearance("屏蔽 WebRTC","拦截 STUN/TURN 防 IP 泄漏，开启期间可能影响网页音视频通话与 STUN 测试",R.drawable.zb_ref_ic_action_lock),
     "bypassLan" to PreferenceAppearance("绕过局域网地址","",R.drawable.zb_ref_ic_baseline_legend_toggle_24),
     "bypassLanInCore" to PreferenceAppearance("在核心中绕过 LAN","",0),
     "concurrentDial" to PreferenceAppearance("并发拨号","启用并发连接以更快地建立网络，可能会增加电池使用量",R.drawable.zb_ref_ic_baseline_compare_arrows_24),
