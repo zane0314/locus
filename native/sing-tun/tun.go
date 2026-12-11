@@ -55,6 +55,15 @@ type DarwinTUN interface {
 	BatchWrite(buffers []*buf.Buffer) error
 }
 
+// DrainReadTUN is an optional interface implemented by non-vnetHdr TUN devices
+// that wait for at least one packet via the netpoller and then non-blockingly
+// drain up to DrainBatchSize() queued packets before a single dispatcher Flush.
+type DrainReadTUN interface {
+	Tun
+	DrainBatchSize() int
+	ReadBatchDrain(buffers [][]byte, readN []int) (int, error)
+}
+
 const (
 	DefaultIPRoute2TableIndex                    = 2022
 	DefaultIPRoute2RuleIndex                     = 9000

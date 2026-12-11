@@ -38,17 +38,22 @@ class ExtraCoreManagerTest {
         assertTrue("missing generated extra-cores-manifest.json", manifestFile.isFile)
         val specs = ExtraCoreManifest.parse(manifestFile.readText(Charsets.UTF_8))
         assertEquals(setOf("xray", "mihomo"), specs.keys)
+        val buildScript = File("../native/build-native.sh").readText(Charsets.UTF_8)
+        val expectedTag = Regex("""EXTRA_CORES_RELEASE_TAG="\$\{EXTRA_CORES_RELEASE_TAG:-(v[0-9]+\.[0-9]+\.[0-9]+)\}"""")
+            .find(buildScript)?.groupValues?.get(1)
+            ?: error("missing default EXTRA_CORES_RELEASE_TAG in native/build-native.sh")
+
         val xray = specs.getValue("xray")
         assertEquals("locus-core-xray-arm64-v8a.so.xz", xray.assetName)
         assertEquals("libextra_xray.so", xray.soName)
-        assertEquals("v1.0.19", xray.releaseTag)
-        assertEquals("https://github.com/zane0314/locus/releases/download/v1.0.19/locus-core-xray-arm64-v8a.so.xz", xray.url)
+        assertEquals(expectedTag, xray.releaseTag)
+        assertEquals("https://github.com/zane0314/locus/releases/download/$expectedTag/locus-core-xray-arm64-v8a.so.xz", xray.url)
 
         val mihomo = specs.getValue("mihomo")
         assertEquals("locus-core-mihomo-arm64-v8a.so.xz", mihomo.assetName)
         assertEquals("libextra_mihomo.so", mihomo.soName)
-        assertEquals("v1.0.19", mihomo.releaseTag)
-        assertEquals("https://github.com/zane0314/locus/releases/download/v1.0.19/locus-core-mihomo-arm64-v8a.so.xz", mihomo.url)
+        assertEquals(expectedTag, mihomo.releaseTag)
+        assertEquals("https://github.com/zane0314/locus/releases/download/$expectedTag/locus-core-mihomo-arm64-v8a.so.xz", mihomo.url)
     }
 
     @Test

@@ -109,7 +109,7 @@ class ThroughputAcceptanceTest {
             try {
                 vpnClient.connect()
                 kotlinx.coroutines.runBlocking { vpnClient.readSnapshot() }
-                for ((stack, mtu) in listOf("mixed" to "1500", "mixed" to "4064", "mixed" to "9000", "gvisor" to "9000")) {
+                for ((stack, mtu) in listOf("mixed" to "1500", "mixed" to "4064", "mixed" to "9000", "system" to "9000", "gvisor" to "9000")) {
                     store.replace(
                         AppData(
                             nodes = listOf(node),

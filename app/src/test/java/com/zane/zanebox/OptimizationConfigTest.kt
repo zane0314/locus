@@ -241,4 +241,46 @@ class OptimizationConfigTest {
         assertEquals(listOf(22, 25, 110, 143, 465, 587, 993, 995, 3306, 5432, 6379), excludedPorts)
     }
 
+    @Test fun systemTunStackKeepsFakeDnsHijackWebRtcBlockingAndDefaultRemainsMixed() {
+        assertEquals("mixed", SettingDefaults.value("tunStack"))
+        val data = base.copy(
+            settings = base.settings + mapOf(
+                "tunStack" to "system",
+                "fakeDns" to "true",
+                "blockWebRtc" to "true",
+                "ipv6Mode" to "prefer_ipv4",
+            ),
+        )
+        val root = JSONObject(ConfigBuilder.build(data))
+        val tun = root.getJSONArray("inbounds").getJSONObject(0)
+        assertEquals("tun", tun.getString("type"))
+        assertEquals("system", tun.getString("stack"))
+        assertEquals(9000, tun.getInt("mtu"))
+        assertEquals(2, tun.getJSONArray("address").length())
+
+        val dnsServers = root.getJSONObject("dns").getJSONArray("servers")
+        val fake = (0 until dnsServers.length()).map { dnsServers.getJSONObject(it) }.single { it.optString("tag") == "dns-fake" }
+        assertEquals("fakeip", fake.getString("type"))
+        assertTrue(fake.has("inet4_range"))
+        assertTrue(fake.has("inet6_range"))
+
+        val rules = root.getJSONObject("route").getJSONArray("rules")
+        val rows = (0 until rules.length()).map { rules.getJSONObject(it) }
+        assertEquals("udp", rows[0].getString("network"))
+        assertEquals("sniff", rows[0].getString("action"))
+        assertEquals("logical", rows[1].getString("type"))
+        assertEquals("sniff", rows[1].getString("action"))
+        assertEquals("hijack-dns", rows[2].getString("action"))
+
+        val loopbackIdx = rows.indexOfFirst {
+            it.optString("action") == "route" &&
+                it.optString("outbound") == "direct" &&
+                it.optJSONArray("ip_cidr")?.optString(0) == "127.0.0.0/8"
+        }
+        val stunIdx = rows.indexOfFirst { it.optString("action") == "reject" && it.optJSONArray("protocol")?.optString(0) == "stun" }
+        val udpIdx = rows.indexOfFirst { it.optString("action") == "reject" && it.optString("network") == "udp" && it.optJSONArray("port")?.length() == 3 }
+        val regexIdx = rows.indexOfFirst { it.optString("action") == "reject" && it.optJSONArray("domain_regex")?.optString(0) == "^(stun|turn)\\." }
+        assertTrue(loopbackIdx >= 0 && stunIdx > loopbackIdx && udpIdx > stunIdx && regexIdx > udpIdx)
+    }
+
 }

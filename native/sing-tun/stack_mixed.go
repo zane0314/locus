@@ -4,6 +4,7 @@ package tun
 
 import (
 	"errors"
+	"io"
 	"syscall"
 
 	"github.com/sagernet/gvisor/pkg/buffer"
@@ -100,6 +101,12 @@ func (m *Mixed) tunLoop() {
 		m.batchLoopDarwin(darwinTUN)
 		return
 	}
+	if drainTUN, isDrainTUN := m.tun.(DrainReadTUN); isDrainTUN {
+		if batchSize := drainTUN.DrainBatchSize(); batchSize > 1 {
+			m.drainLoop(drainTUN, batchSize)
+			return
+		}
+	}
 	packetBuffer := make([]byte, m.mtu+PacketOffset)
 	var readRetry ReadRetry
 	for {
@@ -128,6 +135,51 @@ func (m *Mixed) tunLoop() {
 			}
 		}
 		m.dispatcher.Flush()
+	}
+}
+
+func (m *Mixed) drainLoop(drainTUN DrainReadTUN, batchSize int) {
+	packetBuffers := make([][]byte, batchSize)
+	packetSizes := make([]int, batchSize)
+	stride := m.mtu + PacketOffset
+	backing := make([]byte, batchSize*stride)
+	for i := range packetBuffers {
+		packetBuffers[i] = backing[i*stride : (i+1)*stride]
+	}
+	var readRetry ReadRetry
+	for {
+		n, err := drainTUN.ReadBatchDrain(packetBuffers, packetSizes)
+		if err == nil {
+			readRetry.Reset()
+		}
+		if n > 0 {
+			for i := 0; i < n; i++ {
+				packetSize := packetSizes[i]
+				if packetSize-PacketOffset < header.IPv4MinimumSize {
+					continue
+				}
+				rawPacket := packetBuffers[i][:packetSize]
+				packet := packetBuffers[i][PacketOffset:packetSize]
+				if m.processPacket(packet) {
+					_, writeErr := drainTUN.Write(rawPacket)
+					if writeErr != nil {
+						m.logger.Trace(E.Cause(writeErr, "write packet"))
+					}
+				}
+			}
+			m.dispatcher.Flush()
+		}
+		if err != nil {
+			if IsRecoverableReadError(err) {
+				m.logger.Debug(E.Cause(err, "read packet"))
+				readRetry.Wait(err)
+				continue
+			}
+			if !E.IsClosed(err) && !errors.Is(err, io.EOF) {
+				m.logger.Error(E.Cause(err, "read packet"))
+			}
+			return
+		}
 	}
 }
 

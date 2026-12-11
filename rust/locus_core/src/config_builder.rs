@@ -2824,4 +2824,68 @@ mod tests {
         );
         assert_eq!(rules[2], json!({ "protocol": "dns", "action": "hijack-dns" }));
     }
+
+    #[test]
+    fn system_stack_keeps_fakedns_dns_hijack_webrtc_reject_and_dual_stack_tun() {
+        assert_eq!(setting_default("tunStack"), "mixed");
+        let data = sample_app_data(&[
+            ("tunStack", "system"),
+            ("fakeDns", "true"),
+            ("blockWebRtc", "true"),
+            ("ipv6Mode", "prefer_ipv4"),
+        ]);
+        let cfg: Value =
+            serde_json::from_str(&build_config(&data, Purpose::Main, 0, "sec", None).unwrap())
+                .unwrap();
+
+        let tun = cfg["inbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|i| i.get("type").and_then(Value::as_str) == Some("tun"))
+            .expect("missing tun inbound");
+        assert_eq!(tun["stack"], json!("system"));
+        assert_eq!(tun["mtu"], json!(9000));
+        let tun_addrs = tun["address"].as_array().unwrap();
+        assert_eq!(tun_addrs.len(), 2);
+
+        let dns_servers = cfg["dns"]["servers"].as_array().unwrap();
+        let fake = dns_servers
+            .iter()
+            .find(|s| s.get("tag").and_then(Value::as_str) == Some("dns-fake"))
+            .expect("missing dns-fake server");
+        assert_eq!(fake["type"], json!("fakeip"));
+        assert!(fake.get("inet4_range").is_some());
+        assert!(fake.get("inet6_range").is_some());
+
+        let rules = cfg["route"]["rules"].as_array().unwrap();
+        assert_eq!(rules[0], json!({ "network": "udp", "action": "sniff" }));
+        assert_eq!(rules[1]["type"], json!("logical"));
+        assert_eq!(rules[1]["action"], json!("sniff"));
+        assert_eq!(rules[2], json!({ "protocol": "dns", "action": "hijack-dns" }));
+        let loopback_idx = rules
+            .iter()
+            .position(|r| {
+                r.get("action").and_then(Value::as_str) == Some("route")
+                    && r.get("outbound").and_then(Value::as_str) == Some("direct")
+                    && r.get("ip_cidr").and_then(Value::as_array).is_some()
+            })
+            .expect("missing loopback direct exception");
+        let stun_idx = rules
+            .iter()
+            .position(|r| {
+                r.get("action").and_then(Value::as_str) == Some("reject")
+                    && r.get("protocol") == Some(&json!(["stun"]))
+            })
+            .expect("missing stun reject");
+        let udp_port_idx = rules
+            .iter()
+            .position(|r| {
+                r.get("action").and_then(Value::as_str) == Some("reject")
+                    && r.get("network").and_then(Value::as_str) == Some("udp")
+                    && r.get("port") == Some(&json!([3478, 5349, 19302]))
+            })
+            .expect("missing webrtc udp port reject");
+        assert!(loopback_idx < stun_idx && stun_idx < udp_port_idx);
+    }
 }

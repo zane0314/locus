@@ -3,6 +3,7 @@ package tun
 import (
 	"context"
 	"errors"
+	"io"
 	"net"
 	"net/netip"
 	"os"
@@ -222,6 +223,12 @@ func (s *System) tunLoop() {
 		s.batchLoopDarwin(darwinTUN)
 		return
 	}
+	if drainTUN, isDrainTUN := s.tun.(DrainReadTUN); isDrainTUN {
+		if batchSize := drainTUN.DrainBatchSize(); batchSize > 1 {
+			s.drainLoop(drainTUN, batchSize)
+			return
+		}
+	}
 	packetBuffer := make([]byte, s.mtu+PacketOffset)
 	var readRetry ReadRetry
 	for {
@@ -250,6 +257,51 @@ func (s *System) tunLoop() {
 			}
 		}
 		s.dispatcher.Flush()
+	}
+}
+
+func (s *System) drainLoop(drainTUN DrainReadTUN, batchSize int) {
+	packetBuffers := make([][]byte, batchSize)
+	packetSizes := make([]int, batchSize)
+	stride := s.mtu + PacketOffset
+	backing := make([]byte, batchSize*stride)
+	for i := range packetBuffers {
+		packetBuffers[i] = backing[i*stride : (i+1)*stride]
+	}
+	var readRetry ReadRetry
+	for {
+		n, err := drainTUN.ReadBatchDrain(packetBuffers, packetSizes)
+		if err == nil {
+			readRetry.Reset()
+		}
+		if n > 0 {
+			for i := 0; i < n; i++ {
+				packetSize := packetSizes[i]
+				if packetSize-PacketOffset < header.IPv4MinimumSize {
+					continue
+				}
+				rawPacket := packetBuffers[i][:packetSize]
+				packet := packetBuffers[i][PacketOffset:packetSize]
+				if s.processPacket(packet) {
+					_, writeErr := drainTUN.Write(rawPacket)
+					if writeErr != nil {
+						s.logger.Trace(E.Cause(writeErr, "write packet"))
+					}
+				}
+			}
+			s.dispatcher.Flush()
+		}
+		if err != nil {
+			if IsRecoverableReadError(err) {
+				s.logger.Debug(E.Cause(err, "read packet"))
+				readRetry.Wait(err)
+				continue
+			}
+			if !E.IsClosed(err) && !errors.Is(err, io.EOF) {
+				s.logger.Error(E.Cause(err, "read packet"))
+			}
+			return
+		}
 	}
 }
 

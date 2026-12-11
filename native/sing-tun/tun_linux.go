@@ -26,7 +26,10 @@ import (
 	"golang.org/x/sys/unix"
 )
 
-var _ LinuxTUN = (*NativeTun)(nil)
+var (
+	_ LinuxTUN     = (*NativeTun)(nil)
+	_ DrainReadTUN = (*NativeTun)(nil)
+)
 
 type NativeTun struct {
 	tunFd               int
@@ -37,8 +40,10 @@ type NativeTun struct {
 	readAccess          sync.Mutex
 	writeAccess         sync.Mutex
 	vnetHdr             bool
+	drainNonblock       bool
 	writeBuffer         []byte
 	readRawConn         syscall.RawConn
+	readDrainer         *rawConnDrainer
 	pendingBuffer       []byte
 	pendingLength       int
 	vnetHdrWriteBuf     []byte
@@ -69,6 +74,7 @@ func New(options Options) (Tun, error) {
 			if err != nil {
 				return nil, E.Errors(err, unix.Close(tunFd))
 			}
+			nativeTun.initDrainRead()
 			return nativeTun, nil
 		})
 	}
@@ -85,6 +91,7 @@ func New(options Options) (Tun, error) {
 			}
 		}
 	}
+	nativeTun.initDrainRead()
 	return nativeTun, nil
 }
 
@@ -187,6 +194,51 @@ func (t *NativeTun) configure(tunLink netlink.Link) error {
 	}
 
 	return nil
+}
+
+func (t *NativeTun) initDrainRead() {
+	if t.vnetHdr || t.tunFile == nil {
+		return
+	}
+	flags, err := unix.FcntlInt(uintptr(t.tunFd), unix.F_GETFL, 0)
+	if err != nil || flags&unix.O_NONBLOCK == 0 {
+		return
+	}
+	rawConn, err := t.tunFile.SyscallConn()
+	if err != nil {
+		return
+	}
+	t.readRawConn = rawConn
+	t.readDrainer = newRawConnDrainer(rawConn)
+	t.drainNonblock = true
+}
+
+func (t *NativeTun) DrainBatchSize() int {
+	if t.vnetHdr || !t.drainNonblock || t.readDrainer == nil {
+		return 0
+	}
+	return defaultDrainBatchSize
+}
+
+func (t *NativeTun) ReadBatchDrain(buffers [][]byte, readN []int) (int, error) {
+	if t.vnetHdr || !t.drainNonblock || t.readDrainer == nil {
+		if len(buffers) == 0 || len(readN) == 0 {
+			return 0, nil
+		}
+		n, err := t.Read(buffers[0])
+		if err != nil {
+			return 0, err
+		}
+		readN[0] = n
+		return 1, nil
+	}
+	t.readAccess.Lock()
+	defer t.readAccess.Unlock()
+	count, err := t.readDrainer.Drain(buffers, readN)
+	if err != nil && errors.Is(err, syscall.EBADFD) {
+		err = os.ErrClosed
+	}
+	return count, err
 }
 
 func (t *NativeTun) enableGSO() error {
