@@ -37,6 +37,8 @@ import kotlinx.coroutines.sync.withLock
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     val store = ZaneStore(app,autoLoad=false)
+    val extraCores = com.zane.zanebox.core.ExtraCoreManager(app)
+    val extraCoreStatuses get() = extraCores.statuses
     private val initialized=kotlinx.coroutines.CompletableDeferred<Unit>()
     val service = ServiceClient(app)
     val data = store.data
@@ -146,6 +148,75 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
     private fun invalidateUiSkin() {uiSkinChoice.incrementAndGet();pendingUiSkin.value=null}
     fun resetSettings() {invalidateUiSkin();edit { it.copy(settings=emptyMap()) }}
+    fun extraCoreProxyPort(): Int? {
+        if (service.snapshot.value.state != 2) return null
+        val snapshot = data.value
+        if (snapshot.bool("disableMixedInbound")) return null
+        return snapshot.setting("mixedPort").toIntOrNull()?.takeIf { it in 1..65535 }
+    }
+    fun isExtraCoreInstalled(kind: String): Boolean =
+        kind.equals(com.zane.zanebox.core.MultiCorePlanner.CORE_SING_BOX, ignoreCase = true) ||
+            extraCores.isInstalled(kind)
+    fun downloadExtraCore(
+        kind: String,
+        autoSelect: Boolean = true,
+        onSuccess: () -> Unit = {},
+        onError: (String) -> Unit = {},
+    ) {
+        viewModelScope.launch {
+            try {
+                initialized.await()
+                val mirror = store.snapshot().setting("extraCoreMirrorUrl")
+                val proxyPort = extraCoreProxyPort()
+                extraCores.download(kind, mirrorUrl = mirror, proxyPort = proxyPort)
+                if (autoSelect) {
+                    setting("proxyCore", kind)
+                }
+                message.value = "内核下载完成"
+                onSuccess()
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                message.value = "已取消内核下载"
+            } catch (e: Throwable) {
+                val err = e.message?.takeIf { it.isNotBlank() } ?: "内核下载失败"
+                message.value = if (err == "下载失败：HTTP %s") "内核下载失败" else err
+                onError(err)
+            }
+        }
+    }
+    fun cancelExtraCoreDownload(kind: String) {
+        extraCores.cancelDownload(kind)
+    }
+    fun deleteExtraCore(kind: String) = task {
+        if (extraCores.isDownloading(kind)) {
+            message.value = "内核正在下载，请先取消下载后再删除"
+            return@task
+        }
+        val currentCore = store.snapshot().setting("proxyCore")
+        val wasUsing = currentCore.equals(kind, ignoreCase = true)
+        withContext(Dispatchers.Main) { service.cancelTests() }
+        if (service.snapshot.value.state != 0) {
+            withContext(Dispatchers.Main) { service.stop() }
+            val deadline = System.currentTimeMillis() + 5_000L
+            while (service.snapshot.value.state != 0 && System.currentTimeMillis() < deadline) {
+                kotlinx.coroutines.delay(100)
+            }
+            if (service.snapshot.value.state != 0) {
+                message.value = "停止代理超时，已中止删除内核"
+                return@task
+            }
+        }
+        val deleted = extraCores.delete(kind)
+        if (!deleted) {
+            message.value = "删除内核失败，请重试"
+            return@task
+        }
+        if (wasUsing) {
+            store.update { it.copy(settings = it.settings + ("proxyCore" to com.zane.zanebox.core.MultiCorePlanner.CORE_SING_BOX)) }
+            message.value = "内核已删除，已回切 sing-box"
+        } else {
+            message.value = "内核已删除"
+        }
+    }
     fun reorderNodes(ids:List<Long>)=task {store.update{it.reorderNodes(ids)};message.value="节点顺序已保存"}
     fun reorderGroups(ids:List<Long>)=task {store.update{it.reorderGroups(ids)};message.value="分组顺序已保存"}
     fun reorderRules(front:Boolean,ids:List<Long>)=edit{it.reorderRules(front,ids)}

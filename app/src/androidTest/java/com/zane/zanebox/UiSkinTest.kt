@@ -112,10 +112,16 @@ class UiSkinNavigationTest {
         compose.onNodeWithTag("connect_toggle").assertIsDisplayed().assertIsEnabled()
         compose.onNodeWithTag("core_switcher").assertIsDisplayed().performClick()
         compose.onNodeWithTag("core_chip_xray").assertIsDisplayed().performClick()
-        compose.waitUntil(10000){vm.data.value.setting("proxyCore")=="xray"}
-        compose.onNodeWithTag("core_switcher").performClick()
-        compose.onNodeWithTag("core_chip_sing-box").assertIsDisplayed().performClick()
-        compose.waitUntil(10000){vm.data.value.setting("proxyCore")=="sing-box"}
+        if (vm.isExtraCoreInstalled("xray")) {
+            compose.waitUntil(10000){vm.data.value.setting("proxyCore")=="xray"}
+            compose.onNodeWithTag("core_switcher").performClick()
+            compose.onNodeWithTag("core_chip_sing-box").assertIsDisplayed().performClick()
+            compose.waitUntil(10000){vm.data.value.setting("proxyCore")=="sing-box"}
+        } else {
+            compose.onNodeWithTag("extra_core_download_dialog").assertIsDisplayed()
+            compose.onNodeWithTag("extra_core_download_cancel").performClick()
+            assertEquals("sing-box", vm.data.value.setting("proxyCore"))
+        }
         compose.onNodeWithTag("home_routing_mode_switcher").assertIsDisplayed().performClick()
         compose.onNodeWithTag("routing_mode_chip_global").assertIsDisplayed().performClick()
         compose.waitUntil(10000){vm.data.value.setting("routeMode")=="global"}

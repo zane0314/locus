@@ -43,6 +43,7 @@ internal object SettingDefaults {
         "launcherIcon" to "default",
         "theme" to "dark",
         "proxyCore" to "sing-box",
+        "extraCoreMirrorUrl" to "",
         "appLanguage" to "",
         "serviceMode" to "vpn",
         "tunStack" to "mixed",

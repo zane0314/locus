@@ -73,6 +73,8 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
     val runtime by remember(vm){homeRuntimeSnapshots(vm.service.snapshot)}.collectAsStateWithLifecycle(initialValue=remember(vm){vm.service.snapshot.value})
     val autoNodeId by vm.service.autoNodeId.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
+    val coreStatuses by vm.extraCoreStatuses.collectAsStateWithLifecycle()
+    var downloadCoreKind by remember { mutableStateOf<String?>(null) }
     val pending by vm.pendingImport.collectAsStateWithLifecycle()
     val importing by vm.importing.collectAsStateWithLifecycle()
     var page by rememberSaveable { mutableIntStateOf(0) }
@@ -270,7 +272,11 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                                 routeMode=data.setting("routeMode"),
                                 onToggle=::toggle,
                                 proxyCore=data.setting("proxyCore"),
-                                onSelectCore={ core -> vm.setting("proxyCore", core) },
+                                onSelectCore={ core ->
+                                    if (vm.isExtraCoreInstalled(core)) vm.setting("proxyCore", core)
+                                    else downloadCoreKind = core
+                                },
+                                coreStatuses=coreStatuses,
                                 onSelectRouteMode={ mode -> vm.setting("routeMode", mode) },
                                 blockWebRtc=data.bool("blockWebRtc"),
                                 onToggleWebRtc={ enabled -> vm.setting("blockWebRtc", enabled.toString()) },
@@ -451,6 +457,16 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
             qr?.let{QrDialog(it,vm){qr=null}}
             speedNode?.let{SpeedDialog(vm,it){speedNode=null}}
             confirm?.let{(text,action)->UiAlertDialog(onDismissRequest={confirm=null},title={Text(uiText("确认操作"))},text={Text(uiText(text))},confirmButton={TextButton(onClick={action();confirm=null}){Text(uiText("确认"))}},dismissButton={TextButton(onClick={confirm=null}){Text(uiText("取消"))}})}
+            downloadCoreKind?.let { kind ->
+                ExtraCoreDownloadDialog(
+                    kind=kind,
+                    status=coreStatuses[kind],
+                    proxyPort=vm.extraCoreProxyPort(),
+                    onStart={ vm.downloadExtraCore(kind, autoSelect = true, onSuccess = { downloadCoreKind = null }) },
+                    onCancel={ vm.cancelExtraCoreDownload(kind) },
+                    onDismiss={ downloadCoreKind = null },
+                )
+            }
             pending?.let{ImportDialog(it,data,busy || importing,{name,groupId->vm.confirmImport(name,groupId)},vm::cancelImport)}
         }
         }

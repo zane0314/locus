@@ -10,7 +10,7 @@ import android.os.ParcelFileDescriptor
 import android.os.Process
 
 /**
- * Hosts `libextra_cores.so` (Xray / mihomo) in an isolated process (`:extraMain` or `:extraTest`)
+ * Hosts on-demand `libextra_xray.so` / `libextra_mihomo.so` in an isolated process (`:extraMain` or `:extraTest`)
  * so each extra kernel has clean process-level lifecycle isolation and exits cleanly on stop/unbind.
  */
 abstract class ExtraCoreService : Service() {
@@ -67,7 +67,7 @@ abstract class ExtraCoreService : Service() {
             checkCallerUid()
             return synchronized(lock) {
                 check(!stopping) { "附加内核进程正在退出" }
-                ExtraCoreNative.validate(kind, config)
+                ExtraCoreNative.validate(applicationContext, kind, config)
             }
         }
 
@@ -89,7 +89,7 @@ abstract class ExtraCoreService : Service() {
                         }
                     }
                 } ?: ExtraCoreProtect { true }
-                val err = ExtraCoreNative.start(kind, config, bridge)
+                val err = ExtraCoreNative.start(applicationContext, kind, config, bridge)
                 if (err.isNotEmpty()) {
                     stopAndExitLocked()
                 }
@@ -104,7 +104,7 @@ abstract class ExtraCoreService : Service() {
 
         override fun version(kind: String): String {
             checkCallerUid()
-            return synchronized(lock) { ExtraCoreNative.version(kind) }
+            return synchronized(lock) { ExtraCoreNative.version(applicationContext, kind) }
         }
     }
 

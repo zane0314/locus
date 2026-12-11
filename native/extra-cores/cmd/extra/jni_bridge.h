@@ -1,3 +1,6 @@
+#ifndef EXTRA_JNI_BRIDGE_H
+#define EXTRA_JNI_BRIDGE_H
+
 #include <jni.h>
 #include <pthread.h>
 #include <stdlib.h>
@@ -110,9 +113,7 @@ int extra_protect(int fd) {
 	return ok;
 }
 
-JNIEXPORT jbyteArray JNICALL
-Java_com_zane_zanebox_core_ExtraCoreNative_nativeVersion(JNIEnv* env, jclass cls, jbyteArray kind) {
-	(void)cls;
+static jbyteArray bridge_version(JNIEnv* env, jbyteArray kind) {
 	char* k = copy_jbyte_array(env, kind);
 	if (k == NULL) {
 		return to_jbyte_array_const(env, "");
@@ -122,9 +123,7 @@ Java_com_zane_zanebox_core_ExtraCoreNative_nativeVersion(JNIEnv* env, jclass cls
 	return to_jbyte_array(env, res);
 }
 
-JNIEXPORT jbyteArray JNICALL
-Java_com_zane_zanebox_core_ExtraCoreNative_nativeValidate(JNIEnv* env, jclass cls, jbyteArray kind, jbyteArray config) {
-	(void)cls;
+static jbyteArray bridge_validate(JNIEnv* env, jbyteArray kind, jbyteArray config) {
 	char* k = copy_jbyte_array(env, kind);
 	char* c = copy_jbyte_array(env, config);
 	if (k == NULL || c == NULL) {
@@ -138,9 +137,7 @@ Java_com_zane_zanebox_core_ExtraCoreNative_nativeValidate(JNIEnv* env, jclass cl
 	return to_jbyte_array(env, res);
 }
 
-JNIEXPORT jbyteArray JNICALL
-Java_com_zane_zanebox_core_ExtraCoreNative_nativeStart(JNIEnv* env, jclass cls, jbyteArray kind, jbyteArray config, jobject protector) {
-	(void)cls;
+static jbyteArray bridge_start(JNIEnv* env, jbyteArray kind, jbyteArray config, jobject protector) {
 	clear_protector(env);
 	if (protector != NULL) {
 		jclass pcls = (*env)->GetObjectClass(env, protector);
@@ -179,10 +176,34 @@ Java_com_zane_zanebox_core_ExtraCoreNative_nativeStart(JNIEnv* env, jclass cls, 
 	return to_jbyte_array(env, res);
 }
 
-JNIEXPORT jbyteArray JNICALL
-Java_com_zane_zanebox_core_ExtraCoreNative_nativeStop(JNIEnv* env, jclass cls) {
-	(void)cls;
+static jbyteArray bridge_stop(JNIEnv* env) {
 	char* res = ExtraStop();
 	clear_protector(env);
 	return to_jbyte_array(env, res);
 }
+
+#define EXTRA_DEFINE_JNI_EXPORTS(CLASS_NAME)                                                         \
+	JNIEXPORT jbyteArray JNICALL                                                                     \
+	Java_com_zane_zanebox_core_##CLASS_NAME##_nativeVersion(JNIEnv* env, jclass cls, jbyteArray k) { \
+		(void)cls;                                                                                   \
+		return bridge_version(env, k);                                                               \
+	}                                                                                                \
+	JNIEXPORT jbyteArray JNICALL                                                                     \
+	Java_com_zane_zanebox_core_##CLASS_NAME##_nativeValidate(                                        \
+		JNIEnv* env, jclass cls, jbyteArray k, jbyteArray c) {                                       \
+		(void)cls;                                                                                   \
+		return bridge_validate(env, k, c);                                                           \
+	}                                                                                                \
+	JNIEXPORT jbyteArray JNICALL                                                                     \
+	Java_com_zane_zanebox_core_##CLASS_NAME##_nativeStart(                                           \
+		JNIEnv* env, jclass cls, jbyteArray k, jbyteArray c, jobject p) {                            \
+		(void)cls;                                                                                   \
+		return bridge_start(env, k, c, p);                                                           \
+	}                                                                                                \
+	JNIEXPORT jbyteArray JNICALL                                                                     \
+	Java_com_zane_zanebox_core_##CLASS_NAME##_nativeStop(JNIEnv* env, jclass cls) {                  \
+		(void)cls;                                                                                   \
+		return bridge_stop(env);                                                                     \
+	}
+
+#endif

@@ -253,6 +253,8 @@ import org.json.JSONObject
 @Composable private fun PreferencesPage(data:AppData,vm:AppViewModel,onDismiss:()->Unit,open:(String)->Unit,form:(String,List<Pair<String,String>>,(List<String>)->Unit)->Unit) {
     var selecting by remember{mutableStateOf<Preference?>(null)}
     var confirmation by remember{mutableStateOf<Pair<String,()->Unit>?>(null)}
+    var downloadCoreKind by remember{mutableStateOf<String?>(null)}
+    val coreStatuses by vm.extraCoreStatuses.collectAsStateWithLifecycle()
     val context=LocalContext.current
     val sections=preferenceSections(data)
     fun resolvedIpv6Mode():String = data.resolvedIpv6Mode()
@@ -276,6 +278,51 @@ import org.json.JSONObject
                     if(index<prefs.lastIndex)HorizontalDivider(Modifier.padding(start=if(hasIcon)50.dp else 16.dp,end=16.dp),thickness=.5.dp,color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=.4f))
                 }
             }}
+            if(title=="软件设置") {
+                item{UiSection("附加内核管理")}
+                item{UiCard {
+                    com.zane.zanebox.core.ExtraCoreManager.SUPPORTED_KINDS.forEachIndexed { idx, kind ->
+                        val st = coreStatuses[kind]
+                        val coreName = com.zane.zanebox.core.ExtraCoreNative.displayName(kind)
+                        val sub = when {
+                            st?.isDownloading == true -> uiText("正在下载 %s…", coreName)
+                            st?.isInstalled == true -> uiText("已下载 · %s", bytes(st.installedBytes))
+                            else -> uiText("未下载 · 压缩包 %s", bytes(st?.compressedBytes ?: 0L))
+                        }
+                        UiRow(
+                            title=coreName,
+                            subtitle=sub,
+                            icon=Icons.Outlined.Memory,
+                            translateTitle=false,
+                            translateSubtitle=false,
+                            chevron=false,
+                            modifier=Modifier.testTag("extra_core_row_$kind"),
+                            trailing={
+                                when {
+                                    st?.isDownloading == true -> TextButton(
+                                        onClick={ vm.cancelExtraCoreDownload(kind) },
+                                        modifier=Modifier.testTag("extra_core_cancel_$kind"),
+                                    ) { Text(uiText("取消")) }
+                                    st?.isInstalled == true -> {
+                                        val deletePrompt = uiText("删除 %s 内核？若当前正在使用，将先停止连接并回切至 sing-box。", coreName)
+                                        TextButton(
+                                            onClick={ confirmation = deletePrompt to { vm.deleteExtraCore(kind) } },
+                                            modifier=Modifier.testTag("extra_core_delete_$kind"),
+                                        ) { Text(uiText("删除")) }
+                                    }
+                                    else -> TextButton(
+                                        onClick={ downloadCoreKind = kind },
+                                        modifier=Modifier.testTag("extra_core_download_$kind"),
+                                    ) { Text(uiText("开始下载")) }
+                                }
+                            },
+                        )
+                        if (idx < com.zane.zanebox.core.ExtraCoreManager.SUPPORTED_KINDS.lastIndex) {
+                            HorizontalDivider(Modifier.padding(start=50.dp,end=16.dp),thickness=.5.dp,color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=.4f))
+                        }
+                    }
+                }}
+            }
             if(title=="代理共享")item{UiCard{UiRow("局域网地址",lanAddresses());UiRow("共享代理端口",if(data.bool("shareEnabled"))data.setting("sharePort")else data.setting("mixedPort"))}}
         }
         item{UiSection("后台运行")}
@@ -283,10 +330,37 @@ import org.json.JSONObject
         item{UiSection("数据管理")}
         item{UiCard{UiRow("重置设置","保留节点、分组和路由规则",onClick={confirmation="将应用设置恢复默认值？" to {vm.resetSettings()}},modifier=Modifier.testTag("reset_settings"));UiRow("清除缓存",onClick={confirmation="清除应用缓存？" to {vm.clearCache()}},modifier=Modifier.testTag("clear_cache"));UiRow("恢复出厂设置","清除节点、分组、规则和设置",onClick={confirmation="清除全部应用配置？此操作会断开代理。" to {vm.factoryReset()}},modifier=Modifier.testTag("factory_reset"))}}
     }
-    selecting?.let{p->ChoiceDialog(p.title,when(p.key){"ipv6Mode"->resolvedIpv6Mode();"uiSkin"->resolvedUiSkin(data.setting(p.key,p.default));else->data.setting(p.key,p.default)},p.choices,{selecting=null}){value->
-        if(p.key=="serviceMode" && vm.service.snapshot.value.state in 1..3)vm.message.value="切换服务模式前请先断开连接"
-        else runCatching {vm.setting(p.key,value)}.onFailure {vm.message.value=it.message ?: "设置失败"}
-    }}
+    selecting?.let{p->
+        val choicesWithStatus = if (p.key == "proxyCore") {
+            p.choices.map { (id, label) ->
+                id to "${uiText(label)} · ${extraCoreStateBadge(id, coreStatuses)}"
+            }
+        } else p.choices
+        ChoiceDialog(
+            p.title,
+            when(p.key){"ipv6Mode"->resolvedIpv6Mode();"uiSkin"->resolvedUiSkin(data.setting(p.key,p.default));else->data.setting(p.key,p.default)},
+            choicesWithStatus,
+            {selecting=null},
+            translateChoices = p.key != "proxyCore",
+        ){value->
+            if(p.key=="serviceMode" && vm.service.snapshot.value.state in 1..3)vm.message.value="切换服务模式前请先断开连接"
+            else if(p.key=="proxyCore" && !vm.isExtraCoreInstalled(value)) {
+                downloadCoreKind = value
+            }
+            else runCatching {vm.setting(p.key,value)}.onFailure {vm.message.value=it.message ?: "设置失败"}
+        }
+    }
+
+    downloadCoreKind?.let { kind ->
+        ExtraCoreDownloadDialog(
+            kind=kind,
+            status=coreStatuses[kind],
+            proxyPort=vm.extraCoreProxyPort(),
+            onStart={ vm.downloadExtraCore(kind, autoSelect = true, onSuccess = { downloadCoreKind = null }) },
+            onCancel={ vm.cancelExtraCoreDownload(kind) },
+            onDismiss={ downloadCoreKind = null },
+        )
+    }
 
     confirmation?.let{(title,action)->UiAlertDialog(onDismissRequest={confirmation=null},title={Text(uiText("确认操作"))},text={Text(uiText(title))},confirmButton={TextButton(onClick={action();confirmation=null}){Text(uiText("确认"))}},dismissButton={TextButton(onClick={confirmation=null}){Text(uiText("取消"))}})}
 
@@ -303,6 +377,7 @@ internal fun validatePreference(key:String,value:String) {
         "urlTestInterval"->require(value.matches(Regex("[1-9][0-9]*(ms|s|m|h)"))){"间隔无效"}
         "globalCustomConfig"->if(value.isNotBlank())JSONObject(value)
         "testUrl","rulesGeositeUrl","rulesGeoipUrl"->{val u=java.net.URI(value);require(u.scheme in listOf("http","https") && !u.host.isNullOrBlank() && u.userInfo==null){ "请输入有效 URL" }}
+        "extraCoreMirrorUrl"->com.zane.zanebox.core.ExtraCoreManifest.validateMirrorUrl(value)
     }
 }
 

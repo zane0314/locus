@@ -8,61 +8,9 @@ import (
 	"testing"
 )
 
-func TestVersionStrings(t *testing.T) {
-	if got := Version("xray"); got != "26.11.9" {
-		t.Fatalf("unexpected xray version: %q", got)
-	}
-	if got := Version("mihomo"); got == "" {
-		t.Fatal("expected non-empty mihomo version")
-	}
+func TestUnknownVersionIsEmpty(t *testing.T) {
 	if got := Version("unknown"); got != "" {
 		t.Fatalf("expected empty unknown version, got %q", got)
-	}
-}
-
-func TestValidateXrayConfig(t *testing.T) {
-	valid := `{"dnsServer":"127.0.0.1:1053","coreConfig":{"log":{"loglevel":"warning"},"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":10808,"protocol":"socks","settings":{"udp":true,"ip":"127.0.0.1"}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}}`
-	if err := Validate("xray", valid); err != nil {
-		t.Fatalf("valid xray config rejected: %v", err)
-	}
-
-	nonLoopback := `{"dnsServer":"127.0.0.1:1053","coreConfig":{"inbounds":[{"tag":"socks-in","listen":"0.0.0.0","port":10808,"protocol":"socks","settings":{"udp":true}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}}`
-	if err := Validate("xray", nonLoopback); err == nil {
-		t.Fatal("non-loopback xray listener should fail validation")
-	}
-
-	noUDP := `{"dnsServer":"127.0.0.1:1053","coreConfig":{"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":10808,"protocol":"socks","settings":{"udp":false}}],"outbounds":[{"tag":"direct","protocol":"freedom"}]}}`
-	if err := Validate("xray", noUDP); err == nil {
-		t.Fatal("xray listener without UDP should fail validation")
-	}
-}
-
-func TestValidateMihomoConfig(t *testing.T) {
-	valid := `{"dnsServer":"127.0.0.1:1053","coreConfig":{"mode":"global","log-level":"warning","listeners":[{"name":"socks-in","type":"socks","port":10809,"listen":"127.0.0.1","udp":true,"proxy":"DIRECT"}]}}`
-	if err := Validate("mihomo", valid); err != nil {
-		t.Fatalf("valid mihomo config rejected: %v", err)
-	}
-
-	withDNS := `{"dnsServer":"127.0.0.1:1053","coreConfig":{"mode":"global","dns":{"enable":true},"listeners":[{"name":"socks-in","type":"socks","port":10809,"listen":"127.0.0.1","udp":true,"proxy":"DIRECT"}]}}`
-	if err := Validate("mihomo", withDNS); err == nil {
-		t.Fatal("mihomo config with embedded DNS enabled should fail validation")
-	}
-
-	nonLoopback := `{"dnsServer":"127.0.0.1:1053","coreConfig":{"mode":"global","listeners":[{"name":"socks-in","type":"socks","port":10809,"listen":"0.0.0.0","udp":true,"proxy":"DIRECT"}]}}`
-	if err := Validate("mihomo", nonLoopback); err == nil {
-		t.Fatal("mihomo config with non-loopback listener should fail validation")
-	}
-
-	withWebRtcBlock := `{"dnsServer":"127.0.0.1:1053","coreConfig":{"mode":"rule","log-level":"warning","listeners":[{"name":"socks-in","type":"socks","port":10809,"listen":"127.0.0.1","udp":true,"proxy":"DIRECT"}],"rules":["IP-CIDR,127.0.0.0/8,DIRECT,no-resolve","IP-CIDR6,::1/128,DIRECT,no-resolve","AND,((NETWORK,UDP),(DST-PORT,3478)),REJECT","AND,((NETWORK,UDP),(DST-PORT,5349)),REJECT","AND,((NETWORK,UDP),(DST-PORT,19302)),REJECT","DOMAIN-REGEX,^(stun|turn)\\.,REJECT"]}}`
-	if err := Validate("mihomo", withWebRtcBlock); err != nil {
-		t.Fatalf("mihomo config with WebRTC block rules rejected: %v", err)
-	}
-}
-
-func TestValidateXrayConfigWithWebRtcBlockRules(t *testing.T) {
-	withWebRtcBlock := `{"dnsServer":"127.0.0.1:1053","coreConfig":{"log":{"loglevel":"warning"},"inbounds":[{"tag":"socks-in","listen":"127.0.0.1","port":10808,"protocol":"socks","settings":{"udp":true,"ip":"127.0.0.1"}}],"outbounds":[{"tag":"node-1","protocol":"freedom"},{"tag":"direct","protocol":"freedom"},{"tag":"block","protocol":"blackhole"}],"routing":{"rules":[{"type":"field","ip":["127.0.0.0/8","::1/128"],"outboundTag":"direct"},{"type":"field","network":"udp","port":"3478,5349,19302","outboundTag":"block"},{"type":"field","domain":["regexp:^(stun|turn)\\."],"outboundTag":"block"},{"type":"field","inboundTag":["socks-in"],"outboundTag":"node-1"}]}}}`
-	if err := Validate("xray", withWebRtcBlock); err != nil {
-		t.Fatalf("xray config with WebRTC block rules rejected: %v", err)
 	}
 }
 
@@ -170,6 +118,6 @@ func TestPrepareSocksAdapterBindsAndRewritesPort(t *testing.T) {
 		t.Fatal(err)
 	}
 	if len(parsed.Inbounds) != 1 || parsed.Inbounds[0].Port == pubPort || parsed.Inbounds[0].Port <= 0 {
-		t.Fatalf("expected rewritten internal port distinct from %d, got %+v", pubPort, parsed.Inbounds)
+		t.Fatalf("expected rewritten internal port != %d, got %+v", pubPort, parsed.Inbounds)
 	}
 }

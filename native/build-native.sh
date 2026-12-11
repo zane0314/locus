@@ -10,7 +10,15 @@ BUILD_DIR="$LIBCORE_ROOT/.build"
 AAR="$BUILD_DIR/libcore.aar"
 INPUT_HASH_FILE="$BUILD_DIR/native-input.sha256"
 EXTRA_CORES_BUILD_DIR="$EXTRA_CORES_ROOT/.build"
-EXTRA_CORES_SO="$PROJECT_ROOT/app/src/main/jniLibs/arm64-v8a/libextra_cores.so"
+EXTRA_CORES_PACK_DIR="$PROJECT_ROOT/.build/extra-core-packs"
+EXTRA_CORES_LEGACY_SO="$PROJECT_ROOT/app/src/main/jniLibs/arm64-v8a/libextra_cores.so"
+EXTRA_CORES_XRAY_SO="$EXTRA_CORES_BUILD_DIR/libextra_xray.so"
+EXTRA_CORES_MIHOMO_SO="$EXTRA_CORES_BUILD_DIR/libextra_mihomo.so"
+EXTRA_CORES_XRAY_XZ="$EXTRA_CORES_PACK_DIR/locus-core-xray-arm64-v8a.so.xz"
+EXTRA_CORES_MIHOMO_XZ="$EXTRA_CORES_PACK_DIR/locus-core-mihomo-arm64-v8a.so.xz"
+EXTRA_CORES_MANIFEST="$PROJECT_ROOT/app/src/main/assets/extra-cores-manifest.json"
+EXTRA_CORES_RELEASE_TAG="${EXTRA_CORES_RELEASE_TAG:-v1.0.19}"
+EXTRA_CORES_RELEASE_BASE="https://github.com/zane0314/locus/releases/download/$EXTRA_CORES_RELEASE_TAG"
 EXTRA_CORES_HASH_FILE="$EXTRA_CORES_BUILD_DIR/extra-cores-input.sha256"
 VERIFY_DIR="$PROJECT_ROOT/.build/native-verify"
 ABI_CHECK="$PROJECT_ROOT/tests/check_native_abi.py"
@@ -51,7 +59,9 @@ NATIVE_LDFLAGS='-s -w -X github.com/sagernet/sing-box/constant.Version=1.14.4 -e
 EXTRA_CORES_MIHOMO_VERSION='v1.19.34'
 EXTRA_CORES_XRAY_REV='676eaf66f8f0'
 EXTRA_CORES_LIBXRAY_VERSION='v1.261109.0'
-EXTRA_CORES_LDFLAGS="-s -w -checklinkname=0 -X github.com/metacubex/mihomo/constant.Version=$EXTRA_CORES_MIHOMO_VERSION -extldflags=-Wl,-z,max-page-size=16384"
+EXTRA_XRAY_LDFLAGS='-s -w -checklinkname=0 -extldflags=-Wl,-z,max-page-size=16384'
+EXTRA_MIHOMO_LDFLAGS="-s -w -checklinkname=0 -X github.com/metacubex/mihomo/constant.Version=$EXTRA_CORES_MIHOMO_VERSION -extldflags=-Wl,-z,max-page-size=16384"
+XZ_BIN="${XZ_BIN:-$(command -v xz || true)}"
 
 die() { printf 'native build failed: %s\n' "$*" >&2; exit 1; }
 log() { printf '[AnyBox native] %s\n' "$*"; }
@@ -100,6 +110,9 @@ check_toolchain() {
     [ "$("$EXTRA_GO_BIN" env GOVERSION)" = "go$EXTRA_GO_VERSION" ] \
       || die "Go $EXTRA_GO_VERSION required for extra-cores; got $("$EXTRA_GO_BIN" env GOVERSION)"
     [ -f "$EXTRA_CORES_ROOT/go.mod" ] || die "missing extra-cores go.mod"
+    [ -n "$XZ_BIN" ] || die "xz is required to compress extra-core packs"
+    need_exec "$XZ_BIN"
+    [ -n "$PYTHON_BIN" ] || die "python3 is required for extra-core manifest generation/verification"
   fi
   log "fixed Go $GO_VERSION (+ extra Go $EXTRA_GO_VERSION), NDK $NDK_VERSION, gomobile/gobind $GOMOBILE_VERSION checked"
 }
@@ -127,12 +140,14 @@ native_input_hash() {
 extra_cores_input_hash() {
   {
     printf '%s\n' \
-      'extra-cores-input-schema=1' \
+      'extra-cores-input-schema=2-split-packs' \
       "android-api=$ANDROID_API" \
       "abi=$NATIVE_ABI" \
       "ndk=$NDK_VERSION" \
       "go=$EXTRA_GO_VERSION" \
-      "ldflags=$EXTRA_CORES_LDFLAGS"
+      "release-tag=$EXTRA_CORES_RELEASE_TAG" \
+      "xray-ldflags=$EXTRA_XRAY_LDFLAGS" \
+      "mihomo-ldflags=$EXTRA_MIHOMO_LDFLAGS"
     find "$EXTRA_CORES_ROOT" -type f \
       ! -path '*/.build/*' ! -path '*/.git/*' ! -name '._*' ! -name '.DS_Store' -print \
       | LC_ALL=C sort \
@@ -173,67 +188,204 @@ check_legacy_abi() {
   "$PYTHON_BIN" "$ABI_CHECK"
 }
 
-verify_extra_cores() {
+write_extra_cores_manifest() {
+  mkdir -p "$(dirname "$EXTRA_CORES_MANIFEST")"
+  "$PYTHON_BIN" - \
+    "$EXTRA_CORES_MANIFEST" \
+    "$EXTRA_CORES_RELEASE_TAG" \
+    "$EXTRA_CORES_RELEASE_BASE" \
+    "$EXTRA_CORES_XRAY_SO" \
+    "$EXTRA_CORES_XRAY_XZ" \
+    "$EXTRA_CORES_MIHOMO_SO" \
+    "$EXTRA_CORES_MIHOMO_XZ" <<'PY'
+import hashlib, json, os, sys
+
+manifest_path, release_tag, release_base, xray_so, xray_xz, mihomo_so, mihomo_xz = sys.argv[1:8]
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+def pack_entry(so_path: str, xz_path: str, so_name: str, asset_name: str) -> dict:
+    return {
+        "assetName": asset_name,
+        "soName": so_name,
+        "compressedSha256": sha256_file(xz_path),
+        "soSha256": sha256_file(so_path),
+        "compressedBytes": os.path.getsize(xz_path),
+        "soBytes": os.path.getsize(so_path),
+        "releaseTag": release_tag,
+        "url": f"{release_base}/{asset_name}",
+    }
+
+manifest = {
+    "schema": 1,
+    "abi": "arm64-v8a",
+    "releaseTag": release_tag,
+    "cores": {
+        "xray": pack_entry(xray_so, xray_xz, "libextra_xray.so", "locus-core-xray-arm64-v8a.so.xz"),
+        "mihomo": pack_entry(mihomo_so, mihomo_xz, "libextra_mihomo.so", "locus-core-mihomo-arm64-v8a.so.xz"),
+    },
+}
+
+tmp_path = manifest_path + ".tmp"
+with open(tmp_path, "w", encoding="utf-8") as f:
+    json.dump(manifest, f, indent=2)
+    f.write("\n")
+os.replace(tmp_path, manifest_path)
+PY
+}
+
+verify_extra_core_so() {
+  local kind="$1" so_path="$2" jni_class="$3"
   local ndk_host dyn_syms mod_info sym
-  [ -s "$EXTRA_CORES_SO" ] || die "extra-cores library is empty: $EXTRA_CORES_SO"
-  verify_elf_arm64_16k "$EXTRA_CORES_SO"
+  [ -s "$so_path" ] || die "extra-core library is empty: $so_path"
+  verify_elf_arm64_16k "$so_path"
   ndk_host="$(find_ndk_host)"
-  dyn_syms="$("$ndk_host/bin/llvm-readelf" --dyn-syms "$EXTRA_CORES_SO")"
+  dyn_syms="$("$ndk_host/bin/llvm-readelf" --dyn-syms "$so_path")"
   for sym in \
     JNI_OnLoad \
-    Java_com_zane_zanebox_core_ExtraCoreNative_nativeVersion \
-    Java_com_zane_zanebox_core_ExtraCoreNative_nativeValidate \
-    Java_com_zane_zanebox_core_ExtraCoreNative_nativeStart \
-    Java_com_zane_zanebox_core_ExtraCoreNative_nativeStop; do
+    "Java_com_zane_zanebox_core_${jni_class}_nativeVersion" \
+    "Java_com_zane_zanebox_core_${jni_class}_nativeValidate" \
+    "Java_com_zane_zanebox_core_${jni_class}_nativeStart" \
+    "Java_com_zane_zanebox_core_${jni_class}_nativeStop"; do
     printf '%s\n' "$dyn_syms" | grep -Fq "$sym" \
-      || die "missing JNI export $sym in $EXTRA_CORES_SO"
+      || die "missing JNI export $sym in $so_path"
   done
-  mod_info="$("$EXTRA_GO_BIN" version -m "$EXTRA_CORES_SO")"
-  printf '%s\n' "$mod_info" | grep -Fq "github.com/metacubex/mihomo	$EXTRA_CORES_MIHOMO_VERSION" \
-    || die "libextra_cores.so mihomo version mismatch (expected $EXTRA_CORES_MIHOMO_VERSION)"
-  printf '%s\n' "$mod_info" | grep -Fq "github.com/xtls/libxray	$EXTRA_CORES_LIBXRAY_VERSION" \
-    || die "libextra_cores.so libxray version mismatch (expected $EXTRA_CORES_LIBXRAY_VERSION)"
-  printf '%s\n' "$mod_info" | grep -Fq "github.com/xtls/xray-core" \
-    || die "libextra_cores.so missing xray-core module info"
-  printf '%s\n' "$mod_info" | grep -Fq "$EXTRA_CORES_XRAY_REV" \
-    || die "libextra_cores.so xray-core revision mismatch (expected $EXTRA_CORES_XRAY_REV)"
+  mod_info="$("$EXTRA_GO_BIN" version -m "$so_path")"
+  if [ "$kind" = "xray" ]; then
+    printf '%s\n' "$mod_info" | grep -Fq "github.com/xtls/libxray	$EXTRA_CORES_LIBXRAY_VERSION" \
+      || die "$so_path libxray version mismatch (expected $EXTRA_CORES_LIBXRAY_VERSION)"
+    printf '%s\n' "$mod_info" | grep -Fq "github.com/xtls/xray-core" \
+      || die "$so_path missing xray-core module info"
+    printf '%s\n' "$mod_info" | grep -Fq "$EXTRA_CORES_XRAY_REV" \
+      || die "$so_path xray-core revision mismatch (expected $EXTRA_CORES_XRAY_REV)"
+    if printf '%s\n' "$mod_info" | grep -Fq "github.com/metacubex/mihomo"; then
+      die "$so_path must not link mihomo"
+    fi
+  elif [ "$kind" = "mihomo" ]; then
+    printf '%s\n' "$mod_info" | grep -Fq "github.com/metacubex/mihomo	$EXTRA_CORES_MIHOMO_VERSION" \
+      || die "$so_path mihomo version mismatch (expected $EXTRA_CORES_MIHOMO_VERSION)"
+    if printf '%s\n' "$mod_info" | grep -Fq "github.com/xtls/xray-core"; then
+      die "$so_path must not link xray-core"
+    fi
+  else
+    die "unknown extra core kind: $kind"
+  fi
+}
+
+verify_extra_cores() {
+  [ ! -e "$EXTRA_CORES_LEGACY_SO" ] \
+    || die "legacy bundled $EXTRA_CORES_LEGACY_SO must be removed from jniLibs"
+  verify_extra_core_so "xray" "$EXTRA_CORES_XRAY_SO" "ExtraCoreXrayNative"
+  verify_extra_core_so "mihomo" "$EXTRA_CORES_MIHOMO_SO" "ExtraCoreMihomoNative"
+  [ -s "$EXTRA_CORES_XRAY_XZ" ] || die "missing compressed xray pack: $EXTRA_CORES_XRAY_XZ"
+  [ -s "$EXTRA_CORES_MIHOMO_XZ" ] || die "missing compressed mihomo pack: $EXTRA_CORES_MIHOMO_XZ"
+  "$XZ_BIN" -t "$EXTRA_CORES_XRAY_XZ" || die "corrupt xz archive: $EXTRA_CORES_XRAY_XZ"
+  "$XZ_BIN" -t "$EXTRA_CORES_MIHOMO_XZ" || die "corrupt xz archive: $EXTRA_CORES_MIHOMO_XZ"
+  [ -s "$EXTRA_CORES_MANIFEST" ] || die "missing extra-cores manifest: $EXTRA_CORES_MANIFEST"
+
+  "$PYTHON_BIN" - \
+    "$EXTRA_CORES_MANIFEST" \
+    "$EXTRA_CORES_RELEASE_TAG" \
+    "$EXTRA_CORES_RELEASE_BASE" \
+    "$EXTRA_CORES_XRAY_SO" \
+    "$EXTRA_CORES_XRAY_XZ" \
+    "$EXTRA_CORES_MIHOMO_SO" \
+    "$EXTRA_CORES_MIHOMO_XZ" <<'PY'
+import hashlib, json, os, sys
+
+manifest_path, release_tag, release_base, xray_so, xray_xz, mihomo_so, mihomo_xz = sys.argv[1:8]
+
+def sha256_file(path: str) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+with open(manifest_path, "r", encoding="utf-8") as f:
+    data = json.load(f)
+
+assert data.get("schema") == 1, f"unexpected schema: {data.get('schema')}"
+assert data.get("abi") == "arm64-v8a", f"unexpected abi: {data.get('abi')}"
+assert data.get("releaseTag") == release_tag, f"unexpected releaseTag: {data.get('releaseTag')}"
+cores = data.get("cores", {})
+for kind, so_path, xz_path, so_name, asset_name in [
+    ("xray", xray_so, xray_xz, "libextra_xray.so", "locus-core-xray-arm64-v8a.so.xz"),
+    ("mihomo", mihomo_so, mihomo_xz, "libextra_mihomo.so", "locus-core-mihomo-arm64-v8a.so.xz"),
+]:
+    entry = cores.get(kind)
+    assert isinstance(entry, dict), f"missing manifest entry for {kind}"
+    assert entry["assetName"] == asset_name
+    assert entry["soName"] == so_name
+    assert entry["releaseTag"] == release_tag
+    assert entry["url"] == f"{release_base}/{asset_name}"
+    assert entry["compressedBytes"] == os.path.getsize(xz_path)
+    assert entry["soBytes"] == os.path.getsize(so_path)
+    assert entry["compressedSha256"] == sha256_file(xz_path)
+    assert entry["soSha256"] == sha256_file(so_path)
+PY
+}
+
+build_one_extra_core() {
+  local kind="$1" build_tag="$2" ldflags="$3" so_dest="$4" xz_dest="$5"
+  local ndk_host cc_bin so_tmp xz_tmp
+  ndk_host="$(find_ndk_host)"
+  cc_bin="$ndk_host/bin/aarch64-linux-android${ANDROID_API}-clang"
+  so_tmp="$EXTRA_CORES_BUILD_DIR/libextra_${kind}.new.so"
+  xz_tmp="$EXTRA_CORES_PACK_DIR/.$(basename "$xz_dest").tmp"
+  rm -f "$so_tmp" "${so_tmp%.so}.h" "$xz_tmp"
+  log "building extra-core $kind (tag=$build_tag)"
+  (
+    cd "$EXTRA_CORES_ROOT"
+    CGO_ENABLED=1 \
+    GOOS=android \
+    GOARCH=arm64 \
+    CC="$cc_bin" \
+    GOTOOLCHAIN=local \
+    GOFLAGS=-mod=readonly \
+    "$EXTRA_GO_BIN" build \
+      -buildmode=c-shared \
+      -tags="$build_tag" \
+      -trimpath \
+      -buildvcs=false \
+      -ldflags="$ldflags" \
+      -o "$so_tmp" \
+      ./cmd/extra
+  )
+  rm -f "${so_tmp%.so}.h"
+  [ -s "$so_tmp" ] || die "go build did not produce $so_tmp"
+  mv -f "$so_tmp" "$so_dest"
+  "$XZ_BIN" -6 -T0 -c "$so_dest" > "$xz_tmp"
+  [ -s "$xz_tmp" ] || die "xz did not produce $xz_tmp"
+  mv -f "$xz_tmp" "$xz_dest"
 }
 
 build_extra_cores() {
   [ -d "$EXTRA_CORES_ROOT" ] || return 0
-  local input_hash previous_hash so_tmp final_input_hash ndk_host cc_bin
+  local input_hash previous_hash final_input_hash
   input_hash="$(extra_cores_input_hash)"
   previous_hash=""
   [ -f "$EXTRA_CORES_HASH_FILE" ] && previous_hash="$(sed -n '1p' "$EXTRA_CORES_HASH_FILE")"
 
-  if [ "${FORCE_BUILD:-0}" != 1 ] && [ -s "$EXTRA_CORES_SO" ] && [ "$input_hash" = "$previous_hash" ]; then
-    log "extra-cores sources unchanged; reusing $EXTRA_CORES_SO"
+  if [ "${FORCE_BUILD:-0}" != 1 ] \
+    && [ -s "$EXTRA_CORES_XRAY_SO" ] \
+    && [ -s "$EXTRA_CORES_MIHOMO_SO" ] \
+    && [ -s "$EXTRA_CORES_XRAY_XZ" ] \
+    && [ -s "$EXTRA_CORES_MIHOMO_XZ" ] \
+    && [ -s "$EXTRA_CORES_MANIFEST" ] \
+    && [ "$input_hash" = "$previous_hash" ]; then
+    log "extra-cores sources unchanged; reusing split packs in $EXTRA_CORES_PACK_DIR"
   else
-    mkdir -p "$EXTRA_CORES_BUILD_DIR" "$(dirname "$EXTRA_CORES_SO")"
-    ndk_host="$(find_ndk_host)"
-    cc_bin="$ndk_host/bin/aarch64-linux-android${ANDROID_API}-clang"
-    so_tmp="$EXTRA_CORES_BUILD_DIR/libextra_cores.new.so"
-    rm -f "$so_tmp" "${so_tmp%.so}.h"
-    log "building extra-cores (mihomo $EXTRA_CORES_MIHOMO_VERSION + xray-core v26.11.9) (hash $input_hash)"
-    (
-      cd "$EXTRA_CORES_ROOT"
-      CGO_ENABLED=1 \
-      GOOS=android \
-      GOARCH=arm64 \
-      CC="$cc_bin" \
-      GOTOOLCHAIN=local \
-      GOFLAGS=-mod=readonly \
-      "$EXTRA_GO_BIN" build \
-        -buildmode=c-shared \
-        -trimpath \
-        -buildvcs=false \
-        -ldflags="$EXTRA_CORES_LDFLAGS" \
-        -o "$so_tmp" \
-        ./cmd/extra
-    )
-    rm -f "${so_tmp%.so}.h"
-    [ -s "$so_tmp" ] || die "go build did not produce $so_tmp"
-    mv -f "$so_tmp" "$EXTRA_CORES_SO"
+    mkdir -p "$EXTRA_CORES_BUILD_DIR" "$EXTRA_CORES_PACK_DIR"
+    log "building split extra-core packs (xray-core v26.11.9 + mihomo $EXTRA_CORES_MIHOMO_VERSION) (hash $input_hash)"
+    build_one_extra_core "xray" "extra_xray" "$EXTRA_XRAY_LDFLAGS" "$EXTRA_CORES_XRAY_SO" "$EXTRA_CORES_XRAY_XZ"
+    build_one_extra_core "mihomo" "extra_mihomo" "$EXTRA_MIHOMO_LDFLAGS" "$EXTRA_CORES_MIHOMO_SO" "$EXTRA_CORES_MIHOMO_XZ"
+    write_extra_cores_manifest
   fi
 
   verify_extra_cores
@@ -241,7 +393,7 @@ build_extra_cores() {
   [ "$final_input_hash" = "$input_hash" ] \
     || die "extra-cores sources changed during build/check; rerun against one stable snapshot"
   printf '%s\n' "$input_hash" > "$EXTRA_CORES_HASH_FILE"
-  log "extra-cores artifact verified: $EXTRA_CORES_SO"
+  log "extra-core packs verified: $EXTRA_CORES_XRAY_XZ, $EXTRA_CORES_MIHOMO_XZ, manifest=$EXTRA_CORES_MANIFEST"
 }
 
 build_native() {
@@ -295,9 +447,9 @@ case "${1:-}" in
 用法：native/build-native.sh [--check|--force|--extra-only]
 
 --check 只检查固定 Go/NDK/gomobile 工具链，不编译。
-默认按源码哈希增量编译 libcore (sing-box) 与 extra-cores (mihomo + xray-core)，并核验 AAR、ELF 16 KiB 对齐、libcore ABI 及 JNI 导出符号。
---force 忽略源码哈希，强制重新生成 libcore.aar 与 libextra_cores.so。
---extra-only 仅编译并核验 extra-cores (libextra_cores.so)。
+默认按源码哈希增量编译 libcore (sing-box) 与独立按需下载包 (xray-core / mihomo .so.xz + manifest)，并核验 AAR、ELF 16 KiB 对齐、libcore ABI 及 JNI 导出符号。
+--force 忽略源码哈希，强制重新生成 libcore.aar 与双内核 .so.xz 压缩包。
+--extra-only 仅编译并核验独立 extra-core 双内核压缩包与 manifest。
 EOF
     exit 0
     ;;

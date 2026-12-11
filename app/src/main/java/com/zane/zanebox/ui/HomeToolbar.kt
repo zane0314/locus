@@ -250,6 +250,7 @@ import androidx.compose.ui.viewinterop.AndroidView
     onToggle:()->Unit,
     proxyCore:String="sing-box",
     onSelectCore:((String)->Unit)?=null,
+    coreStatuses:Map<String,com.zane.zanebox.core.ExtraCoreStatus> = emptyMap(),
     onSelectRouteMode:((String)->Unit)?=null,
     blockWebRtc:Boolean=false,
     onToggleWebRtc:((Boolean)->Unit)?=null,
@@ -345,8 +346,17 @@ import androidx.compose.ui.viewinterop.AndroidView
                             DropdownMenu(expanded=coreMenuOpen,onDismissRequest={coreMenuOpen=false}) {
                                 cores.forEach { (id,coreLabel) ->
                                     val isActive=proxyCore.equals(id,ignoreCase=true)
+                                    val badge=extraCoreStateBadge(id,coreStatuses)
                                     DropdownMenuItem(
-                                        text={Text(coreLabel,fontFamily=FontFamily.Monospace,fontWeight=if(isActive)FontWeight.SemiBold else FontWeight.Normal)},
+                                        text={
+                                            Row(
+                                                verticalAlignment=Alignment.CenterVertically,
+                                                horizontalArrangement=Arrangement.spacedBy(8.dp),
+                                            ) {
+                                                Text(coreLabel,fontFamily=FontFamily.Monospace,fontWeight=if(isActive)FontWeight.SemiBold else FontWeight.Normal)
+                                                Text(badge,fontSize=11.sp,color=skinSecondaryText)
+                                            }
+                                        },
                                         onClick={coreMenuOpen=false;onSelectCore(id)},
                                         modifier=Modifier.testTag("core_chip_$id"),
                                     )

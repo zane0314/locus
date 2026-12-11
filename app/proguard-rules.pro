@@ -4,4 +4,6 @@
 -keep class com.zane.zanebox.core.StringValues { public *; }
 -keep class com.zane.zanebox.core.RustCore { *; }
 -keep class com.zane.zanebox.core.ExtraCoreNative { *; }
+-keep class com.zane.zanebox.core.ExtraCoreXrayNative { *; }
+-keep class com.zane.zanebox.core.ExtraCoreMihomoNative { *; }
 -keep interface com.zane.zanebox.core.ExtraCoreProtect { *; }

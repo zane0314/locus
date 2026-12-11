@@ -14,7 +14,7 @@ private val liveSettings=setOf(
     "browseGroupId","theme","uiSkin","launcherIcon","appLanguage","showBottomBar","alwaysShowAddress","hideFromRecentApps","confirmProfileDelete",
     "autoStart","showDirectSpeed","showGroupInNotification","acquireWakeLock","networkReset","wakeResetConnections",
     "testTimeout","testConcurrency","autoTestSelectedNode","rulesProvider","rulesGeoipUrl","rulesGeositeUrl","rulesUpdateInterval","rulesUpdateDelay",
-    "allowInsecureOnRequest","appTLSVersion","webdavUrl","webdavUser","webdavPassword","exitProbeUrl")
+    "allowInsecureOnRequest","appTLSVersion","webdavUrl","webdavUser","webdavPassword","exitProbeUrl","extraCoreMirrorUrl")
 private val autoSettings=setOf(
     "proxyCore","routeMode","blockWebRtc","tunStack","mtu","statsEnabled","meteredNetwork","logLevel","bypassLan","bypassLanInCore","concurrentDial","sniff","resolveDestination",
     "ipv6Mode","ipv6","dnsStrategy","dnsRemote","dnsDirect","dnsStrategyRemote","dnsStrategyDirect","dnsStrategyServer","domainStrategy","dnsHosts",

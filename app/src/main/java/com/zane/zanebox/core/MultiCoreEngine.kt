@@ -38,8 +38,9 @@ object MultiCorePlanner {
 /**
  * Coordinates the three proxy cores (`sing-box`, `xray`, `mihomo`):
  * - `sing-box` runs directly in `SingBoxEngine` (including custom `ninja` outbounds under hybrid plans).
- * - `xray` / `mihomo` run in isolated `:extraMain` / `:extraTest` processes via `libextra_cores.so`,
- *   bridged to sing-box's TUN/routing/DNS stack through Rust-planned loopback SOCKS5 + DNS bridges.
+ * - `xray` / `mihomo` run in isolated `:extraMain` / `:extraTest` processes via on-demand
+ *   `libextra_xray.so` / `libextra_mihomo.so`, bridged to sing-box's TUN/routing/DNS stack
+ *   through Rust-planned loopback SOCKS5 + DNS bridges.
  */
 class MultiCoreEngine(
     context: Context,
@@ -47,14 +48,15 @@ class MultiCoreEngine(
     private val protectFd: ((Int) -> Boolean)? = null,
     private val onExtraCoreLost: (() -> Unit)? = null,
 ) {
+    private val appContext = context.applicationContext
     private val singBox = SingBoxEngine(platform)
     private val extraMain = ExtraCoreClient(
-        context.applicationContext,
+        appContext,
         ExtraCoreMainService::class.java,
         protectFd,
         onUnexpectedLost = { if (activeExtraKind != null) onExtraCoreLost?.invoke() },
     )
-    private val extraTest = ExtraCoreClient(context.applicationContext, ExtraCoreTestService::class.java, protectFd)
+    private val extraTest = ExtraCoreClient(appContext, ExtraCoreTestService::class.java, protectFd)
     private val extraTestLock = Any()
 
     @Volatile
@@ -70,6 +72,9 @@ class MultiCoreEngine(
             singBox.start(clean)
             activeExtraKind = null
             return
+        }
+        ExtraCoreNative.verifyCoreReady(appContext, plan.kind)?.let { err ->
+            throw IllegalStateException(err)
         }
         try {
             extraMain.validate(plan.kind, plan.extraCoreConfig)
@@ -120,6 +125,9 @@ class MultiCoreEngine(
             singBox.validate(clean)
             return
         }
+        ExtraCoreNative.verifyCoreReady(appContext, plan.kind)?.let { err ->
+            throw IllegalStateException(err)
+        }
         singBox.validate(plan.singBoxConfig)
         synchronized(extraTestLock) {
             try {
@@ -148,6 +156,9 @@ class MultiCoreEngine(
             return block(resolved)
         }
         if (!active()) throw CancellationException("测速已取消")
+        ExtraCoreNative.verifyCoreReady(appContext, plan.kind)?.let { err ->
+            throw IllegalStateException(err)
+        }
         val singBoxCfg = synchronized(extraTestLock) {
             if (!active()) throw CancellationException("测速已取消")
             extraTest.validate(plan.kind, plan.extraCoreConfig)
@@ -181,6 +192,9 @@ class MultiCoreEngine(
             return singBox.test(clean, url, timeout, prepared, frontDelays, singleAttempt, active)
         }
         if (!active()) throw CancellationException("测速已取消")
+        ExtraCoreNative.verifyCoreReady(appContext, plan.kind)?.let { err ->
+            throw IllegalStateException(err)
+        }
         return synchronized(extraTestLock) {
             if (!active()) throw CancellationException("测速已取消")
             try {
