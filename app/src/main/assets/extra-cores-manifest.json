@@ -1,7 +1,7 @@
 {
   "schema": 1,
   "abi": "arm64-v8a",
-  "releaseTag": "v1.0.21",
+  "releaseTag": "v1.0.22",
   "cores": {
     "xray": {
       "assetName": "locus-core-xray-arm64-v8a.so.xz",
@@ -10,8 +10,8 @@
       "soSha256": "94ef60cceb27602c9afc1f13260afbe639d61b1d92ed3484ac6663c6b4771512",
       "compressedBytes": 8069452,
       "soBytes": 33868424,
-      "releaseTag": "v1.0.21",
-      "url": "https://github.com/zane0314/locus/releases/download/v1.0.21/locus-core-xray-arm64-v8a.so.xz"
+      "releaseTag": "v1.0.22",
+      "url": "https://github.com/zane0314/locus/releases/download/v1.0.22/locus-core-xray-arm64-v8a.so.xz"
     },
     "mihomo": {
       "assetName": "locus-core-mihomo-arm64-v8a.so.xz",
@@ -20,8 +20,8 @@
       "soSha256": "30e7e4e6f8dd301aa4da0609d4d43901ffcc7e2389773d09bdbcc30175968a2f",
       "compressedBytes": 11856368,
       "soBytes": 51225824,
-      "releaseTag": "v1.0.21",
-      "url": "https://github.com/zane0314/locus/releases/download/v1.0.21/locus-core-mihomo-arm64-v8a.so.xz"
+      "releaseTag": "v1.0.22",
+      "url": "https://github.com/zane0314/locus/releases/download/v1.0.22/locus-core-mihomo-arm64-v8a.so.xz"
     }
   }
 }

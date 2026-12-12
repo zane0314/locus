@@ -17,7 +17,7 @@ EXTRA_CORES_MIHOMO_SO="$EXTRA_CORES_BUILD_DIR/libextra_mihomo.so"
 EXTRA_CORES_XRAY_XZ="$EXTRA_CORES_PACK_DIR/locus-core-xray-arm64-v8a.so.xz"
 EXTRA_CORES_MIHOMO_XZ="$EXTRA_CORES_PACK_DIR/locus-core-mihomo-arm64-v8a.so.xz"
 EXTRA_CORES_MANIFEST="$PROJECT_ROOT/app/src/main/assets/extra-cores-manifest.json"
-EXTRA_CORES_RELEASE_TAG="${EXTRA_CORES_RELEASE_TAG:-v1.0.21}"
+EXTRA_CORES_RELEASE_TAG="${EXTRA_CORES_RELEASE_TAG:-v1.0.22}"
 EXTRA_CORES_RELEASE_BASE="https://github.com/zane0314/locus/releases/download/$EXTRA_CORES_RELEASE_TAG"
 EXTRA_CORES_HASH_FILE="$EXTRA_CORES_BUILD_DIR/extra-cores-input.sha256"
 VERIFY_DIR="$PROJECT_ROOT/.build/native-verify"
@@ -192,7 +192,9 @@ acquire_gvisor_lock() {
     sleep 0.2
   done
   GVISOR_LOCK_HELD=1
-  trap 'release_gvisor_lock' EXIT INT TERM
+  trap 'release_gvisor_lock' EXIT
+  trap 'exit 130' INT
+  trap 'exit 143' TERM
 }
 
 release_gvisor_lock() {
