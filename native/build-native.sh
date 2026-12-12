@@ -61,6 +61,7 @@ GVISOR_VERSION='v0.0.0-20260727.0-sing-box-mod.1'
 GVISOR_PATCH="$NATIVE_ROOT/patches/gvisor-$GVISOR_VERSION.patch"
 GVISOR_OVERLAY_DIR="$NATIVE_ROOT/.build/gvisor"
 GVISOR_OVERLAY_STAMP="$NATIVE_ROOT/.build/gvisor.stamp"
+GVISOR_LOCK_DIR="$NATIVE_ROOT/.build/gvisor.lock"
 EXTRA_CORES_MIHOMO_VERSION='v1.19.34'
 EXTRA_CORES_XRAY_REV='676eaf66f8f0'
 EXTRA_CORES_LIBXRAY_VERSION='v1.261109.0'
@@ -181,9 +182,23 @@ native_input_hash() {
     "ldflags=$NATIVE_LDFLAGS"
 }
 
+acquire_gvisor_lock() {
+  mkdir -p "$NATIVE_ROOT/.build"
+  local waited=0
+  while ! mkdir "$GVISOR_LOCK_DIR" 2>/dev/null; do
+    waited=$((waited + 1))
+    [ "$waited" -le 300 ] || die "timed out waiting for gVisor overlay lock: $GVISOR_LOCK_DIR"
+    sleep 0.2
+  done
+}
+
+release_gvisor_lock() {
+  rmdir "$GVISOR_LOCK_DIR" 2>/dev/null || true
+}
+
 prepare_gvisor_overlay() {
   [ -f "$GVISOR_PATCH" ] || die "missing gVisor patch: $GVISOR_PATCH"
-  local desired_stamp current_stamp gomodcache upstream_dir tmp_dir
+  local desired_stamp current_stamp gomodcache upstream_dir tmp_dir backup_dir
   desired_stamp="$(
     "$PYTHON_BIN" - "$GVISOR_VERSION" "$GVISOR_PATCH" <<'PY'
 import hashlib, sys
@@ -210,12 +225,21 @@ PY
 
   mkdir -p "$NATIVE_ROOT/.build"
   tmp_dir="$NATIVE_ROOT/.build/gvisor.tmp.$$"
-  rm -rf "$tmp_dir"
+  backup_dir="$NATIVE_ROOT/.build/gvisor.bak.$$"
+  rm -rf "$tmp_dir" "$backup_dir"
   cp -R "$upstream_dir" "$tmp_dir"
   chmod -R u+w "$tmp_dir"
   patch -d "$tmp_dir" -p1 -s < "$GVISOR_PATCH"
-  rm -rf "$GVISOR_OVERLAY_DIR"
-  mv "$tmp_dir" "$GVISOR_OVERLAY_DIR"
+  if [ -e "$GVISOR_OVERLAY_DIR" ]; then
+    mv "$GVISOR_OVERLAY_DIR" "$backup_dir"
+  fi
+  if mv "$tmp_dir" "$GVISOR_OVERLAY_DIR"; then
+    rm -rf "$backup_dir"
+  else
+    [ -e "$backup_dir" ] && mv "$backup_dir" "$GVISOR_OVERLAY_DIR"
+    rm -rf "$tmp_dir"
+    die "failed to publish gVisor overlay: $GVISOR_OVERLAY_DIR"
+  fi
   printf '%s\n' "$desired_stamp" > "$GVISOR_OVERLAY_STAMP"
   log "prepared patched gVisor overlay ($GVISOR_VERSION) in $GVISOR_OVERLAY_DIR"
 }
@@ -479,6 +503,8 @@ build_native() {
   if [ "${FORCE_BUILD:-0}" != 1 ] && [ -s "$AAR" ] && [ "$input_hash" = "$previous_hash" ]; then
     log "native sources unchanged; reusing $AAR"
   else
+    acquire_gvisor_lock
+    trap 'release_gvisor_lock' RETURN
     prepare_gvisor_overlay
     mkdir -p "$BUILD_DIR/android"
     aar_tmp="$BUILD_DIR/libcore.new.aar"
@@ -498,6 +524,8 @@ build_native() {
     )
     [ -s "$aar_tmp" ] || die "gomobile did not produce $aar_tmp"
     mv -f "$aar_tmp" "$AAR"
+    release_gvisor_lock
+    trap - RETURN
   fi
 
   extract_artifact

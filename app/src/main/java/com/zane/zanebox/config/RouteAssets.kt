@@ -64,7 +64,7 @@ private fun isRustWhitespace(ch: Char): Boolean = when (ch) {
 
 internal fun normalizeSmartTarget(value: String): String {
     val trimmed = value.trim(::isRustWhitespace)
-    return if (trimmed.isEmpty() || trimmed.startsWith("region:")) "proxy" else value
+    return if (trimmed.isEmpty() || value.startsWith("region:")) "proxy" else value
 }
 internal fun smartTarget(data: AppData, key: String): String =
     normalizeSmartTarget(data.setting("smart.$key.target", "proxy"))
