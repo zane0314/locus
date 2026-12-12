@@ -28,7 +28,7 @@ def jar(pattern):
 std=jar('org.jetbrains.kotlin/kotlin-stdlib/2.0.21/*/*.jar')
 compiler=[jar('org.jetbrains.kotlin/kotlin-compiler-embeddable/2.0.21/*/*.jar'),std,jar('org.jetbrains.kotlin/kotlin-script-runtime/2.0.21/*/*.jar'),jar('org.jetbrains.intellij.deps/trove4j/*/*/*.jar'),jar('org.jetbrains/annotations/13.0/*/*.jar'),jar('org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm/1.6.4/*/*.jar')]
 classes=root/'app/build/tmp/kotlin-classes/debug'
-libs=[str(classes),std,jar('org.json/json/20240303/*/*.jar'),jar('org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm/1.9.0/*/*.jar'),jar('com.squareup.okhttp3/okhttp/4.12.0/*/*.jar'),jar('com.squareup.okio/okio-jvm/3.6.0/*/*.jar'),jar('org.yaml/snakeyaml/2.3/*/*.jar')]
+libs=[str(classes),std,jar('org.json/json/20240303/*/*.jar'),jar('org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm/1.9.0/*/*.jar'),jar('com.squareup.okhttp3/okhttp/4.12.0/*/*.jar'),jar('com.squareup.okio/okio-jvm/3.6.0/*/*.jar')]
 java='/opt/homebrew/opt/openjdk@17/bin/java'
 with tempfile.TemporaryDirectory(prefix='links-config-compare-') as tmp:
     tmp=pathlib.Path(tmp);sources=[]

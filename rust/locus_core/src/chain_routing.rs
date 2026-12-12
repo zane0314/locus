@@ -64,7 +64,7 @@ pub fn node_chain_targets(node: &Node) -> ChainTargets {
             landing: "inherit".to_string(),
         };
     }
-    let meta = parse_obj(trimmed);
+    let meta = parse_obj(&node.metadata);
     let chain = meta.get("chain").and_then(Value::as_object);
     let front = chain
         .and_then(|c| c.get("front"))
@@ -485,7 +485,9 @@ impl<'a> ChainIndex<'a> {
         let mut group_targets = HashMap::with_capacity(data.groups.len());
         for g in &data.groups {
             groups_by_id.insert(g.id, g);
-            group_targets.insert(g.id, group_chain_targets(g));
+            group_targets
+                .entry(g.id)
+                .or_insert_with(|| group_chain_targets(g));
         }
         let mut nodes_by_id = HashMap::with_capacity(data.nodes.len());
         let mut nodes_by_group: HashMap<i64, Vec<&'a Node>> = HashMap::with_capacity(data.groups.len());
@@ -555,7 +557,10 @@ impl<'a> ChainIndex<'a> {
                 if trimmed.is_empty() || trimmed == "{}" {
                     continue;
                 }
-                if let Some(tag) = parse_obj(trimmed).get("sourceTag").and_then(Value::as_str) {
+                if let Some(tag) = parse_obj(&n.metadata)
+                    .get("sourceTag")
+                    .and_then(Value::as_str)
+                {
                     map.entry((n.group_id, tag.to_string())).or_insert(n);
                 }
             }

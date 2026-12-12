@@ -54,7 +54,18 @@ internal val builtinSmartRuleFiles = mapOf(
     "ai" to listOf("OpenAI"),
 )
 
-internal fun normalizeSmartTarget(value: String) = if (value.isBlank() || value.startsWith("region:")) "proxy" else value
+private fun isRustWhitespace(ch: Char): Boolean = when (ch) {
+    '\u0009', '\u000A', '\u000B', '\u000C', '\u000D', ' ',
+    '\u0085', '\u00A0', '\u1680',
+    in '\u2000'..'\u200A',
+    '\u2028', '\u2029', '\u202F', '\u205F', '\u3000' -> true
+    else -> false
+}
+
+internal fun normalizeSmartTarget(value: String): String {
+    val trimmed = value.trim(::isRustWhitespace)
+    return if (trimmed.isEmpty() || trimmed.startsWith("region:")) "proxy" else value
+}
 internal fun smartTarget(data: AppData, key: String): String =
     normalizeSmartTarget(data.setting("smart.$key.target", "proxy"))
 

@@ -9,7 +9,7 @@ def jar(pattern):
 with tempfile.TemporaryDirectory(prefix='zanebox-config-test-') as tmp:
     tmp=pathlib.Path(tmp)
     std=jar('org.jetbrains.kotlin/kotlin-stdlib/2.0.21/*/*.jar')
-    libs=[jar('org.json/json/20240303/*/*.jar'),jar('junit/junit/4.13.2/*/*.jar'),jar('com.squareup.okhttp3/mockwebserver/4.12.0/*/*.jar'),jar('com.squareup.okhttp3/okhttp/4.12.0/*/*.jar'),jar('com.squareup.okio/okio-jvm/3.6.0/*/*.jar'),jar('org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm/1.9.0/*/*.jar'),std,jar('org.yaml/snakeyaml/2.3/*/*.jar'),jar('org.hamcrest/hamcrest-core/1.3/*/*.jar')]
+    libs=[jar('org.json/json/20240303/*/*.jar'),jar('junit/junit/4.13.2/*/*.jar'),jar('com.squareup.okhttp3/mockwebserver/4.12.0/*/*.jar'),jar('com.squareup.okhttp3/okhttp/4.12.0/*/*.jar'),jar('com.squareup.okio/okio-jvm/3.6.0/*/*.jar'),jar('org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm/1.9.0/*/*.jar'),std,jar('org.hamcrest/hamcrest-core/1.3/*/*.jar')]
     compiler=[jar('org.jetbrains.kotlin/kotlin-compiler-embeddable/2.0.21/*/*.jar'),std,jar('org.jetbrains.kotlin/kotlin-script-runtime/2.0.21/*/*.jar'),jar('org.jetbrains.intellij.deps/trove4j/*/*/*.jar'),jar('org.jetbrains/annotations/13.0/*/*.jar'),jar('org.jetbrains.kotlinx/kotlinx-coroutines-core-jvm/1.6.4/*/*.jar')]
     java='/Library/Java/JavaVirtualMachines/temurin-17.jdk/Contents/Home/bin/java'
     if not pathlib.Path(java).exists(): java='java'

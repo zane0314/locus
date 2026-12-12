@@ -92,10 +92,12 @@ fn build_synthetic_app_data(node_count: usize) -> AppData {
     };
     data.settings.insert("selectedNodeId".into(), "1".into());
     data.settings.insert("selectedGroupId".into(), "1".into());
-    data.settings.insert(
-        "smartRules".into(),
-        r#"{"google":"merge:1","openai":"group:1","youtube":"node:1"}"#.into(),
-    );
+    data.settings
+        .insert("smart.google.target".into(), "merge:1".into());
+    data.settings
+        .insert("smart.openai.target".into(), "group:1".into());
+    data.settings
+        .insert("smart.youtube.target".into(), "node:1".into());
     data
 }
 

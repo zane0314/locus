@@ -151,7 +151,7 @@ for dirpath, dirnames, filenames in os.walk(root_dir):
         rel = os.path.relpath(full, project_root).replace(os.sep, "/")
         files.append((rel, full))
 
-files.sort(key=lambda item: item[0].encode("utf-8"))
+files.sort(key=lambda item: os.fsencode(item[0]))
 buf = bytearray(65536)
 mv = memoryview(buf)
 for rel, full in files:
@@ -162,7 +162,7 @@ for rel, full in files:
             if not n:
                 break
             h.update(mv[:n])
-    outer.update(f"path={rel}\n{h.hexdigest()}\n".encode("utf-8"))
+    outer.update(b"path=" + os.fsencode(rel) + b"\n" + h.hexdigest().encode("ascii") + b"\n")
 
 print(outer.hexdigest())
 PY

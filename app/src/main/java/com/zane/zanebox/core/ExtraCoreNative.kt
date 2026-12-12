@@ -3,11 +3,8 @@ package com.zane.zanebox.core
 import android.content.Context
 import java.io.File
 import java.nio.file.Files
-import java.nio.file.LinkOption
-import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.PosixFilePermission
 import java.util.Locale
-import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Android 14/15 Safer Dynamic Code Loading facade for on-demand Xray & mihomo shared libraries.
@@ -17,19 +14,6 @@ import java.util.concurrent.ConcurrentHashMap
 object ExtraCoreNative {
     @Volatile
     private var activeLoadedKind: String? = null
-
-    private data class VerifiedFileStamp(
-        val size: Long,
-        val lastModifiedMillis: Long,
-        val fileKey: Any?,
-        val expectedSha256: String,
-    )
-
-    private val verifiedFileCache = ConcurrentHashMap<String, VerifiedFileStamp>()
-
-    internal fun clearVerificationCache() {
-        verifiedFileCache.clear()
-    }
 
     internal fun displayName(kind: String): String = when (kind.lowercase(Locale.ROOT)) {
         MultiCorePlanner.CORE_XRAY -> "Xray"
@@ -48,36 +32,14 @@ object ExtraCoreNative {
         if (!isReadOnly0444(soFile)) {
             return "${displayName(spec.kind)} 内核文件权限不安全（非只读），请重新下载"
         }
-        val attrs = runCatching {
-            Files.readAttributes(path, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
-        }.getOrNull()
-        val size = attrs?.size() ?: soFile.length()
-        if (spec.soBytes > 0L && size != spec.soBytes) {
+        if (spec.soBytes > 0L && soFile.length() != spec.soBytes) {
             return "${displayName(spec.kind)} 内核文件大小校验失败，请重新下载"
         }
-        val cacheKey = runCatching { soFile.canonicalPath }.getOrDefault(soFile.absolutePath)
-        val expectedSha = spec.soSha256.lowercase(Locale.ROOT)
-        val currentStamp = attrs?.let {
-            VerifiedFileStamp(
-                size = size,
-                lastModifiedMillis = it.lastModifiedTime().toMillis(),
-                fileKey = it.fileKey(),
-                expectedSha256 = expectedSha,
-            )
-        }
-        if (currentStamp != null && verifiedFileCache[cacheKey] == currentStamp) {
-            return null
-        }
         val actualSha = runCatching { sha256FileHex(soFile) }.getOrElse {
-            verifiedFileCache.remove(cacheKey)
             return "${displayName(spec.kind)} 内核校验读取失败：${it.message ?: "IO 错误"}"
         }
-        if (!actualSha.equals(expectedSha, ignoreCase = true)) {
-            verifiedFileCache.remove(cacheKey)
+        if (!actualSha.equals(spec.soSha256, ignoreCase = true)) {
             return "${displayName(spec.kind)} 内核 SHA-256 校验失败，请重新下载"
-        }
-        if (currentStamp != null) {
-            verifiedFileCache[cacheKey] = currentStamp
         }
         return null
     }
@@ -108,6 +70,9 @@ object ExtraCoreNative {
     @Synchronized
     private fun ensureLoaded(context: Context, kind: String): Pair<String?, String?> {
         val normalized = kind.lowercase(Locale.ROOT)
+        if (activeLoadedKind == normalized) {
+            return normalized to null
+        }
         val manifest = runCatching { ExtraCoreManifest.load(context) }.getOrElse {
             return null to "内核清单读取失败：${it.message ?: "未知错误"}"
         }

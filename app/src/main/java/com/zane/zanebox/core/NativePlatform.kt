@@ -35,6 +35,7 @@ class NativePlatform(
     private val capabilitiesCache=ConcurrentHashMap<Network,NetworkCapabilities>()
     private val monitors=ConcurrentHashMap<Long,InterfaceUpdateListener>()
     private val tokens=AtomicLong()
+    private val lifecycleLock=Any()
     private var registered=false
     private var networkCallbackThread:android.os.HandlerThread?=null
     private var lastNetwork=""
@@ -65,7 +66,8 @@ class NativePlatform(
         override fun onCapabilitiesChanged(network:Network,capabilities:NetworkCapabilities) { capabilitiesCache[network]=capabilities;selectNetwork() }
     }
     fun currentNetworkSignature():String = lastValidatedSignature
-    fun initialize() {
+    fun initialize() = synchronized(lifecycleLock) {
+        if(registered) return
         go.Seq.setContext(context)
         cm.allNetworks.filter { n -> cm.getNetworkCapabilities(n)?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED) }==true }.forEach { n -> cm.getLinkProperties(n)?.let { available[n]=it } }
         underlying=cm.activeNetwork?.takeIf { available.containsKey(it) }
@@ -73,9 +75,14 @@ class NativePlatform(
         selectNetwork()
         val request=NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
         val cbThread=android.os.HandlerThread("LocusNetworkCallback").apply { start() }
+        try {
+            if(Build.VERSION.SDK_INT>=31)cm.registerBestMatchingNetworkCallback(request,callback,android.os.Handler(cbThread.looper))
+            else cm.requestNetwork(request,callback)
+        } catch(t:Throwable) {
+            cbThread.quitSafely()
+            throw t
+        }
         networkCallbackThread=cbThread
-        if(Build.VERSION.SDK_INT>=31)cm.registerBestMatchingNetworkCallback(request,callback,android.os.Handler(cbThread.looper))
-        else cm.requestNetwork(request,callback)
         registered=true
         androidx.core.content.ContextCompat.registerReceiver(context,packageReceiver,android.content.IntentFilter().apply {
             addAction(android.content.Intent.ACTION_PACKAGE_ADDED);addAction(android.content.Intent.ACTION_PACKAGE_REMOVED);addAction(android.content.Intent.ACTION_PACKAGE_REPLACED);addDataScheme("package")
@@ -157,7 +164,7 @@ class NativePlatform(
         return next.fd.toLong()
     }
     fun closeTun() { tun?.close();tun=null }
-    fun close() { closeTun();monitors.clear();if(registered) { cm.unregisterNetworkCallback(callback);runCatching {context.unregisterReceiver(packageReceiver)};synchronized(uidPackages){uidPackages.evictAll()};registered=false };networkCallbackThread?.quitSafely();networkCallbackThread=null }
+    fun close() = synchronized(lifecycleLock) { closeTun();monitors.clear();if(registered) { cm.unregisterNetworkCallback(callback);runCatching {context.unregisterReceiver(packageReceiver)};synchronized(uidPackages){uidPackages.evictAll()};registered=false };networkCallbackThread?.quitSafely();networkCallbackThread=null }
     override fun startDefaultInterfaceMonitor(listener:InterfaceUpdateListener):Long { val token=tokens.incrementAndGet();monitors[token]=listener
         val name=underlying?.let {available[it]?.interfaceName}.orEmpty()
         val index=if(name.isBlank())-1 else runCatching {JavaNetworkInterface.getByName(name)?.index ?: -1}.getOrDefault(-1)

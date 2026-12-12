@@ -103,10 +103,14 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
         try {
             val current=load(db)
             val rawTransformed=transform(current.merged)
-            val settingsOnly=rawTransformed.nodes===current.merged.nodes &&
+            val structuralUnchanged=rawTransformed.nodes===current.merged.nodes &&
                 rawTransformed.groups===current.merged.groups &&
                 rawTransformed.rules===current.merged.rules &&
                 rawTransformed.merges===current.merged.merges
+            val derivedGroupsPresent=hasDerivedGroups(rawTransformed)
+            val selectionChanged=rawTransformed.selectedNodeId!=current.merged.selectedNodeId ||
+                rawTransformed.selectedGroupId!=current.merged.selectedGroupId
+            val settingsOnly=structuralUnchanged && (!derivedGroupsPresent || !selectionChanged)
             if(settingsOnly) {
                 validateSettingsOnly(rawTransformed)
                 val kv=rawTransformed.settings
@@ -123,7 +127,7 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
                 val transformed=repairSocks(rawTransformed)
                 val largest=(transformed.nodes.map { it.id }+transformed.groups.map { it.id }+transformed.rules.map { it.id }+transformed.merges.map { it.id }).maxOrNull() ?: 0
                 db.execSQL("UPDATE sequence SET value=MAX(value,?) WHERE id=1",arrayOf(largest))
-                val synced=if(transformed.groups.any { it.options.contains("chainSourceGroupId") }) {
+                val synced=if(hasDerivedGroups(transformed)) {
                     transformed.syncDerivedChains(allocateId=this::nextId)
                 } else {
                     transformed
@@ -222,6 +226,11 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
     }
     private companion object {
         val DEFAULT=NodeState()
+        fun hasDerivedGroups(data:AppData):Boolean = data.groups.any { g ->
+            val trimmed=g.options.trim()
+            if(trimmed.isEmpty() || trimmed=="{}") false
+            else runCatching { org.json.JSONObject(g.options).optLong("chainSourceGroupId",0L) > 0L }.getOrDefault(false)
+        }
         fun validateSettingsOnly(data:AppData) {
             val selNode=data.selectedNodeId
             require(selNode==0L || data.nodes.any { it.id==selNode }) { "默认节点不存在" }
