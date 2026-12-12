@@ -62,6 +62,7 @@ GVISOR_PATCH="$NATIVE_ROOT/patches/gvisor-$GVISOR_VERSION.patch"
 GVISOR_OVERLAY_DIR="$NATIVE_ROOT/.build/gvisor"
 GVISOR_OVERLAY_STAMP="$NATIVE_ROOT/.build/gvisor.stamp"
 GVISOR_LOCK_DIR="$NATIVE_ROOT/.build/gvisor.lock"
+GVISOR_LOCK_HELD=0
 EXTRA_CORES_MIHOMO_VERSION='v1.19.34'
 EXTRA_CORES_XRAY_REV='676eaf66f8f0'
 EXTRA_CORES_LIBXRAY_VERSION='v1.261109.0'
@@ -190,10 +191,16 @@ acquire_gvisor_lock() {
     [ "$waited" -le 300 ] || die "timed out waiting for gVisor overlay lock: $GVISOR_LOCK_DIR"
     sleep 0.2
   done
+  GVISOR_LOCK_HELD=1
+  trap 'release_gvisor_lock' EXIT INT TERM
 }
 
 release_gvisor_lock() {
-  rmdir "$GVISOR_LOCK_DIR" 2>/dev/null || true
+  if [ "${GVISOR_LOCK_HELD:-0}" = 1 ]; then
+    GVISOR_LOCK_HELD=0
+    rmdir "$GVISOR_LOCK_DIR" 2>/dev/null || true
+    trap - EXIT INT TERM
+  fi
 }
 
 prepare_gvisor_overlay() {
@@ -504,7 +511,6 @@ build_native() {
     log "native sources unchanged; reusing $AAR"
   else
     acquire_gvisor_lock
-    trap 'release_gvisor_lock' RETURN
     prepare_gvisor_overlay
     mkdir -p "$BUILD_DIR/android"
     aar_tmp="$BUILD_DIR/libcore.new.aar"
@@ -525,7 +531,6 @@ build_native() {
     [ -s "$aar_tmp" ] || die "gomobile did not produce $aar_tmp"
     mv -f "$aar_tmp" "$AAR"
     release_gvisor_lock
-    trap - RETURN
   fi
 
   extract_artifact
