@@ -26,14 +26,21 @@ pub enum Purpose {
     Export,
 }
 
-impl Purpose {
-    pub fn from_str(s: &str) -> Result<Self, String> {
+impl std::str::FromStr for Purpose {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
         match s.to_ascii_uppercase().as_str() {
             "MAIN" => Ok(Self::Main),
             "TEST" => Ok(Self::Test),
             "EXPORT" => Ok(Self::Export),
             other => Err(format!("未知构建用途: {other}")),
         }
+    }
+}
+
+impl Purpose {
+    pub fn parse(s: &str) -> Result<Self, String> {
+        <Self as std::str::FromStr>::from_str(s)
     }
 }
 
@@ -762,6 +769,9 @@ pub fn build_config(
         Ok(())
     };
 
+    type AddOutboundFn<'a> =
+        &'a dyn Fn(Map<String, Value>, &mut Vec<Value>, &mut Vec<Value>) -> Result<(), String>;
+
     #[allow(clippy::too_many_arguments)]
     fn emit_path(
         ids: &[i64],
@@ -777,7 +787,7 @@ pub fn build_config(
         source_node_ids: &mut HashMap<String, i64>,
         out: &mut Vec<Value>,
         endpoints: &mut Vec<Value>,
-        add_outbound: &dyn Fn(Map<String, Value>, &mut Vec<Value>, &mut Vec<Value>) -> Result<(), String>,
+        add_outbound: AddOutboundFn<'_>,
     ) -> Result<String, String> {
         let uniq: HashSet<i64> = ids.iter().copied().collect();
         if ids.is_empty() || uniq.len() != ids.len() {
@@ -1336,6 +1346,7 @@ pub fn build_config(
             "domain_suffix",
             "domain_keyword",
             "domain_regex",
+            "package_name",
             "rule_set",
             "action",
             "outbound",
@@ -1353,7 +1364,13 @@ pub fn build_config(
             }
         }
         let mut m = Map::new();
-        for key in ["domain", "domain_suffix", "domain_keyword", "domain_regex"] {
+        for key in [
+            "domain",
+            "domain_suffix",
+            "domain_keyword",
+            "domain_regex",
+            "package_name",
+        ] {
             if let Some(v) = rule.get(key) {
                 m.insert(key.to_string(), v.clone());
             }
@@ -1972,7 +1989,12 @@ pub fn build_config(
         for rule in dns_rules {
             let is_route = rule.get("action").and_then(Value::as_str) == Some("route");
             let server = rule.get("server").and_then(Value::as_str).unwrap_or("");
-            if is_route && server != "dns-hosts" && !priority_strs.contains(&rule.to_string()) {
+            let is_direct_package = server == "dns-direct" && rule.get("package_name").is_some();
+            if is_route
+                && server != "dns-hosts"
+                && !is_direct_package
+                && !priority_strs.contains(&rule.to_string())
+            {
                 if let Value::Object(mut addr) = rule.clone() {
                     addr.insert("server".into(), Value::String("dns-fake".to_string()));
                     addr.insert("inbound".into(), fake_rule["inbound"].clone());
@@ -2901,5 +2923,52 @@ mod tests {
             })
             .expect("missing webrtc udp port reject");
         assert!(loopback_idx < stun_idx && stun_idx < udp_port_idx);
+    }
+
+    #[test]
+    fn direct_package_name_rule_generates_direct_dns_rule_and_bypasses_fakeip() {
+        let mut data = sample_app_data(&[("fakeDns", "true"), ("enableDnsRouting", "true")]);
+        data.settings
+            .insert("smartCustom.orca.name".into(), "Orca".into());
+        data.settings
+            .insert("smartCustom.orca.packages".into(), "com.example.orca".into());
+        data.settings
+            .insert("smart.orca.target".into(), "direct".into());
+        let installed: HashSet<String> = ["com.example.orca".to_string()].into_iter().collect();
+
+        let cfg: Value = serde_json::from_str(
+            &build_config(&data, Purpose::Main, 0, "sec", Some(&installed)).unwrap(),
+        )
+        .unwrap();
+
+        let route_rules = cfg["route"]["rules"].as_array().unwrap();
+        assert!(route_rules.iter().any(|r| {
+            r.get("package_name") == Some(&json!(["com.example.orca"]))
+                && r.get("outbound").and_then(Value::as_str) == Some("direct")
+        }));
+
+        let dns_rules = cfg["dns"]["rules"].as_array().unwrap();
+        let direct_idx = dns_rules
+            .iter()
+            .position(|r| {
+                r.get("package_name") == Some(&json!(["com.example.orca"]))
+                    && r.get("server").and_then(Value::as_str) == Some("dns-direct")
+            })
+            .expect("missing direct package_name DNS rule");
+        let fake_idx = dns_rules
+            .iter()
+            .position(|r| r.get("server").and_then(Value::as_str) == Some("dns-fake"))
+            .expect("missing dns-fake rule");
+        assert!(
+            direct_idx < fake_idx,
+            "direct package_name DNS rule must precede dns-fake"
+        );
+        assert!(
+            !dns_rules.iter().any(|r| {
+                r.get("package_name") == Some(&json!(["com.example.orca"]))
+                    && r.get("server").and_then(Value::as_str) == Some("dns-fake")
+            }),
+            "direct package_name must not be intercepted by dns-fake"
+        );
     }
 }

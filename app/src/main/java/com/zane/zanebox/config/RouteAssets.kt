@@ -40,6 +40,28 @@ internal suspend fun routeAssetUrl(kind: String, data: AppData, proxy: java.net.
 internal fun geoAssetCode(kind: String, bytes: ByteArray): String =
     RustCore.geoAssetCode(kind, bytes)
 
+/** Streaming file-backed GeoIP/Geosite verification (reads <=128 KiB tail for geoip or <=1 KiB head for geosite). */
+internal fun geoAssetCode(kind: String, file: java.io.File): String {
+    val len = file.length()
+    require(len in 16L..(64L * 1024 * 1024)) { "资源为空或超过 64 MiB" }
+    val slice = java.io.RandomAccessFile(file, "r").use { raf ->
+        when (kind) {
+            "geoip" -> {
+                val readLen = minOf(len, 131_072L).toInt()
+                raf.seek(len - readLen)
+                ByteArray(readLen).also { raf.readFully(it) }
+            }
+            "geosite" -> {
+                val readLen = minOf(len, 1024L).toInt()
+                raf.seek(0L)
+                ByteArray(readLen).also { raf.readFully(it) }
+            }
+            else -> throw IllegalArgumentException("不支持的资源类型：$kind")
+        }
+    }
+    return RustCore.geoAssetCode(kind, slice)
+}
+
 internal val builtinSmartRuleFiles = mapOf(
     "speed" to listOf("Speed"),
     "youtube" to listOf("YouTube"),

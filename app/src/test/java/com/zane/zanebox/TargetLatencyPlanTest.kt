@@ -69,6 +69,21 @@ class TargetLatencyPlanTest {
         assertFalse(plan.stillValid(linked.copy(nodes=linked.nodes.map {if(it.id==1L)it.copy(metadata="""{"chain":{"front":"none","landing":"none"}}""")else it})))
     }
 
+    @Test fun reorderingChainCandidatesInvalidatesFrozenPlan() {
+        val withTwoLanding=base.copy(
+            nodes=base.nodes.map { if(it.id==3L) it.copy(order=0) else it } + node(8,2).copy(order=1),
+            groups=base.groups.map { if(it.id==1L) it.copy(options="""{"chain":{"front":"none","landing":"group:2"}}""") else it },
+        )
+        val plan=TargetPlan.create(withTwoLanding,"node:1","")!!
+        assertTrue(plan.stillValid(withTwoLanding))
+        val reordered=withTwoLanding.copy(
+            nodes=withTwoLanding.nodes.map {
+                when(it.id) { 3L -> it.copy(order=1); 8L -> it.copy(order=0); else -> it }
+            }
+        )
+        assertFalse("pure reorder of chain candidates must invalidate frozen TargetPlan",plan.stillValid(reordered))
+    }
+
     @Test fun winnerIsStrictLowestSuccessAndIgnoresFailedOrEditedNodes() {
         val plan=TargetPlan.create(base,"merge:10","")!!
         assertEquals(2L to 40,plan.winner(base,mapOf(1L to 500,2L to 40)))

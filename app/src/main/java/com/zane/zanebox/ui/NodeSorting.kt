@@ -53,14 +53,35 @@ internal fun nodeTestLabel(node:Node):String = when {
     else -> "未测试"
 }
 /** Lowest successful latency of the target's candidates; null for targets without nodes (off/direct/block). */
-internal fun targetLatencyLabel(data:com.zane.zanebox.data.AppData,target:String,testing:Set<Long> = emptySet()):String? =
-    com.zane.zanebox.core.RustCore.callNullableString(
-        "targetLatencyLabel",
-        JSONObject()
-            .put("data", data.toRustJson())
-            .put("target", target)
-            .put("testing", org.json.JSONArray(testing.toList())),
-    )
+internal fun targetLatencyLabel(data:com.zane.zanebox.data.AppData,target:String,testing:Set<Long> = emptySet()):String? {
+    val choice=com.zane.zanebox.config.normalizeSmartTarget(target)
+    if(choice in setOf("off","direct","block")) return null
+    val enabledGroups=data.groups.filter{it.enabled}.mapTo(HashSet()){it.id}
+    val subGroups=data.groups.filter{it.enabled && it.subscriptionUrl.trim().isNotEmpty()}.mapTo(HashSet()){it.id}
+    val active=data.nodes.filter{it.groupId in enabledGroups && (!it.outbound.contains("\"custom\"") || runCatching{JSONObject(it.outbound).optString("type")!="custom"}.getOrDefault(false))}
+    val members=when {
+        choice=="auto" -> active.filter{it.groupId in subGroups}
+        choice.startsWith("node:") -> {
+            val id=choice.removePrefix("node:").toLongOrNull()
+            if(id==null) emptyList() else active.filter{it.id==id}
+        }
+        choice.startsWith("group:") -> {
+            val id=choice.removePrefix("group:").toLongOrNull()
+            if(id==null) emptyList() else active.filter{it.groupId==id}
+        }
+        choice.startsWith("merge:") -> {
+            val id=choice.removePrefix("merge:").toLongOrNull()
+            val merge=if(id==null) null else data.merges.firstOrNull{it.id==id}
+            if(merge==null) emptyList() else {
+                val nIds=merge.nodeIds.toHashSet();val gIds=merge.groupIds.toHashSet()
+                active.filter{it.id in nIds || it.groupId in gIds}
+            }
+        }
+        choice=="proxy" -> active.firstOrNull{it.id==data.selectedNodeId}?.let{listOf(it)} ?: active.take(1)
+        else -> emptyList()
+    }
+    return summarizeMembers(members,testing,includeLowest=false).latencyLabel
+}
 
 internal fun nodeSortMode(data:AppData,group:Group):NodeSortMode {
     data.settings["sort_group_${group.id}"]?.toBooleanStrictOrNull()?.let { return if(it)NodeSortMode.LATENCY else NodeSortMode.DEFAULT }
@@ -97,7 +118,7 @@ internal fun naturalNodeName(a:String,b:String):Int {
     var i=0;var j=0
     while(i<a.length && j<b.length) {
         val digitA=a[i].isDigit();val digitB=b[j].isDigit()
-        if(digitA!=digitB)return nameCollator.get().compare(a.substring(i),b.substring(j))
+        if(digitA!=digitB)return nameCollator.get()!!.compare(a.substring(i),b.substring(j))
         var endA=i;var endB=j
         while(endA<a.length && a[endA].isDigit()==digitA)endA++
         while(endB<b.length && b[endB].isDigit()==digitB)endB++
@@ -106,7 +127,7 @@ internal fun naturalNodeName(a:String,b:String):Int {
             val cleanA=runA.trimStart('0');val cleanB=runB.trimStart('0')
             val length=cleanA.length.compareTo(cleanB.length)
             if(length!=0)length else cleanA.compareTo(cleanB).takeIf { it!=0 } ?: runA.length.compareTo(runB.length)
-        } else nameCollator.get().compare(runA,runB)
+        } else nameCollator.get()!!.compare(runA,runB)
         if(compared!=0)return compared
         i=endA;j=endB
     }

@@ -794,7 +794,7 @@ pub fn target_plan_create_batch(
 
     let mut outbound_maps: HashMap<i64, Map<String, Value>> = HashMap::with_capacity(data.nodes.len());
     let mut active_ids: HashSet<i64> = HashSet::with_capacity(data.nodes.len());
-    let mut group_member_ids: HashMap<i64, Vec<i64>> = HashMap::new();
+    let mut group_members: HashMap<i64, Vec<(i32, i64)>> = HashMap::new();
     for n in &data.nodes {
         let ob_val = serde_json::from_str::<Value>(&n.outbound).ok();
         let is_not_custom = ob_val
@@ -809,10 +809,12 @@ pub fn target_plan_create_batch(
         } else {
             outbound_maps.insert(n.id, Map::new());
         }
-        group_member_ids.entry(n.group_id).or_default().push(n.id);
+        group_members.entry(n.group_id).or_default().push((n.order, n.id));
     }
-    for ids in group_member_ids.values_mut() {
-        ids.sort_unstable();
+    let mut group_member_ids: HashMap<i64, Vec<i64>> = HashMap::with_capacity(group_members.len());
+    for (gid, mut items) in group_members {
+        items.sort_unstable();
+        group_member_ids.insert(gid, items.into_iter().map(|(_, id)| id).collect());
     }
 
     let mut sources: HashMap<(i64, String), &Node> = HashMap::new();
@@ -1061,13 +1063,14 @@ fn target_link_fingerprint(data: &AppData, members: &[i64]) -> String {
                     t.strip_prefix("group:").and_then(|s| s.parse::<i64>().ok())
                 {
                     used_groups.insert(tid);
-                    let mut cands: Vec<i64> = data
+                    let mut cands_with_order: Vec<(i32, i64)> = data
                         .nodes
                         .iter()
                         .filter(|n| n.group_id == tid)
-                        .map(|n| n.id)
+                        .map(|n| (n.order, n.id))
                         .collect();
-                    cands.sort_unstable();
+                    cands_with_order.sort_unstable();
+                    let cands: Vec<i64> = cands_with_order.into_iter().map(|(_, id)| id).collect();
                     let joined: Vec<String> = cands.iter().map(|i| i.to_string()).collect();
                     lookups.push(format!("chain/{t}={}", joined.join(",")));
                     for c in cands {
@@ -1230,10 +1233,8 @@ fn summarize_members(
     let mut best: Option<&Node> = None;
     let mut any_failed = false;
     for &n in members {
-        if n.status != 1 && n.ping > 0 {
-            if best.is_none_or(|b| n.ping < b.ping) {
-                best = Some(n);
-            }
+        if n.status != 1 && n.ping > 0 && best.is_none_or(|b| n.ping < b.ping) {
+            best = Some(n);
         }
         if n.status == 1 || n.ping == -2 {
             any_failed = true;

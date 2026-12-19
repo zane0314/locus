@@ -36,6 +36,8 @@ class NativePlatform(
     private val monitors=ConcurrentHashMap<Long,InterfaceUpdateListener>()
     private val tokens=AtomicLong()
     private val lifecycleLock=Any()
+    private var networkRegistered=false
+    private var receiverRegistered=false
     private var registered=false
     private var networkCallbackThread:android.os.HandlerThread?=null
     private var lastNetwork=""
@@ -78,18 +80,24 @@ class NativePlatform(
         try {
             if(Build.VERSION.SDK_INT>=31)cm.registerBestMatchingNetworkCallback(request,callback,android.os.Handler(cbThread.looper))
             else cm.requestNetwork(request,callback)
+            networkCallbackThread=cbThread
+            networkRegistered=true
+            androidx.core.content.ContextCompat.registerReceiver(context,packageReceiver,android.content.IntentFilter().apply {
+                addAction(android.content.Intent.ACTION_PACKAGE_ADDED);addAction(android.content.Intent.ACTION_PACKAGE_REMOVED);addAction(android.content.Intent.ACTION_PACKAGE_REPLACED);addDataScheme("package")
+            },androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+            receiverRegistered=true
+            val assets=java.io.File(context.filesDir,"core-assets").also { it.mkdirs() }
+            Libcore.initCore(context.packageName+":bg",context.cacheDir.absolutePath,assets.absolutePath+"/",assets.absolutePath+"/",2048,true,this,this,this)
+            Libcore.setNetworkPlatformInterface(this)
+            registered=true
         } catch(t:Throwable) {
+            if(receiverRegistered) { runCatching { context.unregisterReceiver(packageReceiver) };receiverRegistered=false }
+            if(networkRegistered) { runCatching { cm.unregisterNetworkCallback(callback) };networkRegistered=false }
             cbThread.quitSafely()
+            if(networkCallbackThread===cbThread) networkCallbackThread=null
+            registered=false
             throw t
         }
-        networkCallbackThread=cbThread
-        registered=true
-        androidx.core.content.ContextCompat.registerReceiver(context,packageReceiver,android.content.IntentFilter().apply {
-            addAction(android.content.Intent.ACTION_PACKAGE_ADDED);addAction(android.content.Intent.ACTION_PACKAGE_REMOVED);addAction(android.content.Intent.ACTION_PACKAGE_REPLACED);addDataScheme("package")
-        },androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
-        val assets=java.io.File(context.filesDir,"core-assets").also { it.mkdirs() }
-        Libcore.initCore(context.packageName+":bg",context.cacheDir.absolutePath,assets.absolutePath+"/",assets.absolutePath+"/",2048,true,this,this,this)
-        Libcore.setNetworkPlatformInterface(this)
     }
     @Synchronized private fun selectNetwork() {
         val active=underlying ?: pickBestAvailableNetwork().also { underlying=it }
@@ -164,7 +172,14 @@ class NativePlatform(
         return next.fd.toLong()
     }
     fun closeTun() { tun?.close();tun=null }
-    fun close() = synchronized(lifecycleLock) { closeTun();monitors.clear();if(registered) { cm.unregisterNetworkCallback(callback);runCatching {context.unregisterReceiver(packageReceiver)};synchronized(uidPackages){uidPackages.evictAll()};registered=false };networkCallbackThread?.quitSafely();networkCallbackThread=null }
+    fun close() = synchronized(lifecycleLock) {
+        closeTun();monitors.clear()
+        if(networkRegistered) { runCatching { cm.unregisterNetworkCallback(callback) };networkRegistered=false }
+        if(receiverRegistered) { runCatching { context.unregisterReceiver(packageReceiver) };receiverRegistered=false }
+        synchronized(uidPackages){uidPackages.evictAll()}
+        registered=false
+        networkCallbackThread?.quitSafely();networkCallbackThread=null
+    }
     override fun startDefaultInterfaceMonitor(listener:InterfaceUpdateListener):Long { val token=tokens.incrementAndGet();monitors[token]=listener
         val name=underlying?.let {available[it]?.interfaceName}.orEmpty()
         val index=if(name.isBlank())-1 else runCatching {JavaNetworkInterface.getByName(name)?.index ?: -1}.getOrDefault(-1)

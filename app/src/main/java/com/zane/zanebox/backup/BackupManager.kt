@@ -27,15 +27,25 @@ internal fun backupSelection(data:AppData,scope:BackupScope):AppData {
 }
 /** Does not write to the store. Caller replaces data only after this returns successfully. */
 class BackupManager(@Suppress("UNUSED_PARAMETER") context:Context? = null) {
-    fun export(data:AppData):ByteArray {
+    fun exportTo(data:AppData, target:java.io.OutputStream) {
         val payload=data.validate().toJson().toByteArray(Charsets.UTF_8)
-        require(payload.size<=MAX_BACKUP) { "备份超过64MiB限制" }
         val manifest=JSONObject().put("app","zanebox").put("format",1).put("createdAt",System.currentTimeMillis()).put("dataSha256",digest(payload))
-        val output=ByteArrayOutputStream()
-        ZipOutputStream(output).use { zip ->
-            listOf("manifest.json" to manifest.toString().toByteArray(), "data.json" to payload).forEach { (name,bytes) -> zip.putNextEntry(ZipEntry(name));zip.write(bytes);zip.closeEntry() }
+        val manifestBytes=manifest.toString().toByteArray(Charsets.UTF_8)
+        require(payload.size.toLong()+manifestBytes.size.toLong()<=MAX_BACKUP) { "备份超过64MiB限制" }
+        var written=0L
+        val counting=object:java.io.FilterOutputStream(target) {
+            override fun write(b:Int) { written++;require(written<=MAX_BACKUP) { "备份超过64MiB限制" };out.write(b) }
+            override fun write(b:ByteArray,off:Int,len:Int) { written+=len;require(written<=MAX_BACKUP) { "备份超过64MiB限制" };out.write(b,off,len) }
         }
-        return output.toByteArray().also { require(it.size<=MAX_BACKUP) }
+        ZipOutputStream(counting).use { zip ->
+            zip.putNextEntry(ZipEntry("manifest.json"));zip.write(manifestBytes);zip.closeEntry()
+            zip.putNextEntry(ZipEntry("data.json"));zip.write(payload);zip.closeEntry()
+        }
+    }
+    fun export(data:AppData):ByteArray {
+        val output=ByteArrayOutputStream()
+        exportTo(data,output)
+        return output.toByteArray()
     }
     fun `import`(bytes:ByteArray):AppData {
         require(bytes.size<=MAX_BACKUP && bytes.isNotEmpty()) { "备份为空或超过64MiB限制" }
@@ -58,15 +68,15 @@ class BackupManager(@Suppress("UNUSED_PARAMETER") context:Context? = null) {
             require(manifest.getString(key).matches(Regex("[0-9a-fA-F]{64}")) && digest(content).equals(manifest.getString(key),true)) { "备份校验失败：$name" }
             return content
         }
-        return checkedData(when(manifest.getString("app")) {
-            "zanebox" -> { require(manifest.getInt("format")==1 && entries.keys==setOf("manifest.json","data.json")) { "不支持的备份格式" };val root=backupJson(checked("data.json","dataSha256"));require(root.getInt("format")==1);require(root.keys().asSequence().all { it in setOf("format","nodes","groups","rules","merges","settings") }) { "备份包含未知顶层字段，停止恢复" };listOf("nodes","groups","rules","merges").forEach { root.getJSONArray(it) }
+        return when(manifest.getString("app")) {
+            "zanebox" -> { require(manifest.getInt("format")==1 && entries.keys==setOf("manifest.json","data.json")) { "不支持的备份格式" };val rawData=checked("data.json","dataSha256");val root=backupJson(rawData);require(root.getInt("format")==1);require(root.keys().asSequence().all { it in setOf("format","nodes","groups","rules","merges","settings") }) { "备份包含未知顶层字段，停止恢复" };listOf("nodes","groups","rules","merges").forEach { root.getJSONArray(it) }
                 val schemas=mapOf("nodes" to setOf("id","groupId","name","outbound","shareLink","ping","tx","rx","order","status","metadata"),"groups" to setOf("id","name","subscriptionUrl","enabled","order","updatedAt","userInfo","frontProxy","landingProxy","options"),"rules" to setOf("id","name","domains","packages","ipCidrs","outbound","enabled","order","advanced","prioritize"),"merges" to setOf("id","name","nodeIds","groupIds","mode","selectedId"))
                 schemas.forEach { (array,keys) -> val values=root.getJSONArray(array);repeat(values.length()) { require(values.getJSONObject(it).keys().asSequence().all { key -> key in keys }) { "备份包含未知${array}记录字段，停止恢复" } } }
                 listOf("nodes" to "metadata","groups" to "options","rules" to "advanced").forEach { (array,key) -> val values=root.getJSONArray(array);repeat(values.length()) { val record=values.getJSONObject(it);if(record.has(key)) { val value=record.get(key);require(value is String || value is JSONObject) { "高级字段必须是JSON对象" };if(value is String) record.put(key,backupJson(value)) } } }
-                val settings=root.getJSONObject("settings");settings.optString("globalCustomConfig").takeIf { it.isNotBlank() }?.let { backupJson(it) };AppData.fromJson(root.toString()) }
-            "AnyBox" -> { require(manifest.getInt("format")==2 && entries.keys==setOf("manifest.json","logical.json","preferences.json")) { "不支持的AnyBox备份格式" };LegacyBackup.read(backupJson(checked("logical.json","logicalSha256")),backupJson(checked("preferences.json","preferencesSha256"))) }
+                val settings=root.getJSONObject("settings");settings.optString("globalCustomConfig").takeIf { it.isNotBlank() }?.let { backupJson(it) };checkedData(AppData.fromJsonObject(root)) }
+            "AnyBox" -> { require(manifest.getInt("format")==2 && entries.keys==setOf("manifest.json","logical.json","preferences.json")) { "不支持的AnyBox备份格式" };checkedData(LegacyBackup.read(backupJson(checked("logical.json","logicalSha256")),backupJson(checked("preferences.json","preferencesSha256")))) }
             else -> error("不支持的备份应用")
-        })
+        }
     }
     private fun checkedData(data:AppData):AppData {
         data.validate();require(data.toJson().toByteArray(Charsets.UTF_8).size<=MAX_BACKUP) { "迁移后的完整数据超过64MiB" };return data

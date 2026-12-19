@@ -188,14 +188,26 @@ import org.json.JSONObject
             item{UiCard{UiRow("管理路由资产","本地 GeoIP / Geosite 与规则集",Icons.Outlined.Storage,onClick={open("assets")})}}
         }
         }
-        "merges"->UiPageList("节点汇总组",onDismiss,action={IconButton(onClick={mergeEdit(null)},modifier=Modifier.testTag("add_merge")){Icon(Icons.Outlined.Add,"添加汇总组")}}) {
-            if(data.merges.isEmpty())item{UiRow("暂无汇总组","合并多个分组或指定节点为分流目标")}
-            items(data.merges,key={it.id}){m->
-                val mergeLatency=remember(data,m.id,testing){targetLatencyLabel(data,"merge:${m.id}",testing)}
-                UiCard{UiRow(m.name,uiText("%s 个指定节点 · %s 个分组 · %s",m.nodeIds.size,m.groupIds.size,uiText(if(m.mode=="urltest")"自动测速" else "手动选择")),Icons.Outlined.Hub,onClick={mergeEdit(m)},translateTitle=false,modifier=Modifier.testTag("merge_${m.id}"),trailing={Row(verticalAlignment=Alignment.CenterVertically) {
-                mergeLatency?.let { label->LatencyAction(label,"merge_latency_${m.id}"){vm.service.testTarget("merge:${m.id}")} }
-                UiMenu(listOf("编辑" to {mergeEdit(m)},"删除" to {confirmation=t("删除汇总组 %s？",m.name) to {vm.deleteMerge(m.id)}}))
-            }})}}
+        "merges"->{
+            val mergeLatencies=remember(data.nodes,data.groups,data.merges,testing) {
+                val enabledIds=data.groups.filter{it.enabled}.mapTo(HashSet()){it.id}
+                val active=data.nodes.filter{it.groupId in enabledIds && (!it.outbound.contains("\"custom\"") || runCatching{JSONObject(it.outbound).optString("type")!="custom"}.getOrDefault(false))}
+                data.merges.associate { m ->
+                    val nodeIds=m.nodeIds.toHashSet()
+                    val groupIds=m.groupIds.toHashSet()
+                    val members=active.filter { it.id in nodeIds || it.groupId in groupIds }
+                    m.id to summarizeMembers(members,testing,includeLowest=false).latencyLabel
+                }
+            }
+            UiPageList("节点汇总组",onDismiss,action={IconButton(onClick={mergeEdit(null)},modifier=Modifier.testTag("add_merge")){Icon(Icons.Outlined.Add,"添加汇总组")}}) {
+                if(data.merges.isEmpty())item{UiRow("暂无汇总组","合并多个分组或指定节点为分流目标")}
+                items(data.merges,key={it.id}){m->
+                    val mergeLatency=mergeLatencies[m.id]
+                    UiCard{UiRow(m.name,uiText("%s 个指定节点 · %s 个分组 · %s",m.nodeIds.size,m.groupIds.size,uiText(if(m.mode=="urltest")"自动测速" else "手动选择")),Icons.Outlined.Hub,onClick={mergeEdit(m)},translateTitle=false,modifier=Modifier.testTag("merge_${m.id}"),trailing={Row(verticalAlignment=Alignment.CenterVertically) {
+                    mergeLatency?.let { label->LatencyAction(label,"merge_latency_${m.id}"){vm.service.testTarget("merge:${m.id}")} }
+                    UiMenu(listOf("编辑" to {mergeEdit(m)},"删除" to {confirmation=t("删除汇总组 %s？",m.name) to {vm.deleteMerge(m.id)}}))
+                }})}}
+            }
         }
         "backup"->UiPageList("备份与恢复",onDismiss) {item{BackupRows(data,vm,open,backup,restore)}}
         "webdav-settings"->UiPageList("WebDAV 设置",onDismiss) {

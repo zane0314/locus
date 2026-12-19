@@ -297,8 +297,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             require(groupId<0 || d.groups.any { it.id==groupId }) { "所选分组已删除，请重新选择" }
             require(groupId>=0 || name.trim().isNotEmpty()) { "分组名称不能为空" }
             val target = if(groupId>=0)groupId else store.nextId()
+            val ids = store.nextIds(parsed.size)
+            val baseId = ids.first
             d.copy(groups = if(groupId>=0) d.groups else d.groups + Group(target,name.trim()),
-                nodes = d.nodes + parsed.map { Node(store.nextId(),target,it.name,it.outbound,it.shareLink,metadata=it.metadata) }).withEnabledSelection()
+                nodes = d.nodes + parsed.mapIndexed { idx, it -> Node(baseId + idx,target,it.name,it.outbound,it.shareLink,metadata=it.metadata) }).withEnabledSelection()
         }
         message.value = "已导入 ${parsed.size} 个节点" + (if(report.skipped>0) "，跳过 ${report.skipped} 条无法识别的内容" else "") + "，请点击应用修改"
     }
@@ -479,10 +481,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         val bytes = readImportBytes { getApplication<Application>().contentResolver.openInputStream(uri) }
         restoreNormalized(BackupManager(getApplication()).`import`(bytes)); message.value = "备份已验证，正在应用"
     }}
-    fun backup(uri: Uri,scope:com.zane.zanebox.backup.BackupScope=com.zane.zanebox.backup.BackupScope()) = task { val bytes=BackupManager(getApplication()).export(com.zane.zanebox.backup.backupSelection(store.snapshot(),scope));getApplication<Application>().contentResolver.openOutputStream(uri)!!.use { it.write(bytes) }; message.value="备份已保存" }
+    fun backup(uri: Uri,scope:com.zane.zanebox.backup.BackupScope=com.zane.zanebox.backup.BackupScope()) = task { val selected=com.zane.zanebox.backup.backupSelection(store.snapshot(),scope);getApplication<Application>().contentResolver.openOutputStream(uri)!!.use { BackupManager(getApplication()).exportTo(selected,it) }; message.value="备份已保存" }
     fun shareBackup(scope:com.zane.zanebox.backup.BackupScope)=task {
         val context=getApplication<Application>();val file=java.io.File(context.cacheDir,"exports/zanebox-backup.zip").also { it.parentFile!!.mkdirs() }
-        file.writeBytes(BackupManager(context).export(com.zane.zanebox.backup.backupSelection(store.snapshot(),scope)))
+        val selected=com.zane.zanebox.backup.backupSelection(store.snapshot(),scope)
+        file.outputStream().use { BackupManager(context).exportTo(selected,it) }
         val uri=androidx.core.content.FileProvider.getUriForFile(context,"${context.packageName}.files",file)
         withContext(Dispatchers.Main) { context.startActivity(android.content.Intent.createChooser(android.content.Intent(android.content.Intent.ACTION_SEND).setType("application/zip").putExtra(android.content.Intent.EXTRA_STREAM,uri).addFlags(android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION),"分享备份").addFlags(android.content.Intent.FLAG_ACTIVITY_NEW_TASK)) }
     }

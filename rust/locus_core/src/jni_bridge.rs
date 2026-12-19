@@ -461,7 +461,7 @@ fn dispatch(op: &str, body: &str) -> Result<Value, String> {
         "buildConfig" => {
             let req = parse_req(body)?;
             let data = req_app_data(&req, "data")?;
-            let purpose = Purpose::from_str(req.get("purpose").and_then(Value::as_str).unwrap_or("MAIN"))?;
+            let purpose = Purpose::parse(req.get("purpose").and_then(Value::as_str).unwrap_or("MAIN"))?;
             let test_node_id = req.get("testNodeId").and_then(Value::as_i64).unwrap_or(0);
             let secret = req.get("runtimeSecret").and_then(Value::as_str).unwrap_or("");
             let installed: Option<HashSet<String>> = match req.get("installedPackages") {

@@ -13,6 +13,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.outlined.Send
 import androidx.compose.material.icons.outlined.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -91,8 +92,9 @@ private data class RuleCatalogEntry(val name:String,val url:String,val page:Stri
     val policies=remember(builtIn,custom,data.settings){(builtIn+(if(data.settings.containsKey("smartRules.custom") || data.settings.containsKey("smart.custom.target"))listOf("custom" to "自定义规则")else emptyList())+custom).toMap()}
     val ruleCounts=remember(data.rules){data.rules.count{it.prioritize} to data.rules.count{!it.prioritize}}
     val language=LocalUiLanguage.current
-    val targetLabels=remember(summary.policies,data.nodes,data.groups,data.merges,language) {
-        summary.policies.mapValues{(_,row)->targetName(row.target,data,language)}
+    val targetIndex=remember(data.nodes,data.groups,data.merges){TargetNameIndex(data)}
+    val targetLabels=remember(summary.policies,targetIndex,language) {
+        summary.policies.mapValues{(_,row)->targetIndex.resolve(row.target,language)}
     }
     val listState=rememberLazyListState()
     val dragKeys=remember(policyOrder){policyOrder.map{"smart-policy-$it"}}
@@ -142,7 +144,7 @@ private data class RuleCatalogEntry(val name:String,val url:String,val page:Stri
                 UiCard(Modifier.animateItem(placementSpec=if(drag.dragging==itemKey)null else spring()).then(drag.modifier(itemKey)).testTag("smart_card_$key")) {
                     SmartPolicyRow(
                         title=if(key in customKeys)title else uiText(title),
-                        icon=when(key){"speed"->Icons.Outlined.Speed;"youtube"->Icons.Outlined.PlayCircle;"telegram"->Icons.Outlined.Send;"spotify","tiktok"->Icons.Outlined.MusicNote;"google"->Icons.Outlined.Public;"ai"->Icons.Outlined.AutoAwesome;else->Icons.Outlined.Apps},
+                        icon=when(key){"speed"->Icons.Outlined.Speed;"youtube"->Icons.Outlined.PlayCircle;"telegram"->Icons.AutoMirrored.Outlined.Send;"spotify","tiktok"->Icons.Outlined.MusicNote;"google"->Icons.Outlined.Public;"ai"->Icons.Outlined.AutoAwesome;else->Icons.Outlined.Apps},
                         node=node,
                         targetName=label,
                         latency=row?.latencyLabel,

@@ -219,9 +219,11 @@ pub fn subscription_dns_server(address: &str, tag: &str) -> Result<Value, String
     }
     if matches!(scheme, "https" | "h3") {
         let p = uri.path();
-        let path = if p.is_empty() || (p == "/" && !with_scheme.ends_with('/') && !with_scheme[with_scheme.find("://").unwrap() + 3..].contains('/')) {
-            "/dns-query"
-        } else if p.trim().is_empty() {
+        let path = if p.trim().is_empty()
+            || (p == "/"
+                && !with_scheme.ends_with('/')
+                && !with_scheme[with_scheme.find("://").unwrap() + 3..].contains('/'))
+        {
             "/dns-query"
         } else {
             p
@@ -292,6 +294,7 @@ pub fn apply_subscription_dns_options(
     if resolvers.is_empty() {
         return Ok(());
     }
+    let node_group_by_id: HashMap<i64, i64> = data.nodes.iter().map(|n| (n.id, n.group_id)).collect();
     let mut definitions: HashMap<i64, Value> = HashMap::new();
     let mut used: Vec<i64> = Vec::new();
     let mut used_set: HashSet<i64> = HashSet::new();
@@ -318,8 +321,7 @@ pub fn apply_subscription_dns_options(
                     })
                 });
                 let Some(id) = node_id else { continue };
-                let Some(group_id) = data.nodes.iter().find(|n| n.id == id).map(|n| n.group_id)
-                else {
+                let Some(&group_id) = node_group_by_id.get(&id) else {
                     continue;
                 };
                 if !resolvers.contains_key(&group_id) {
@@ -341,12 +343,12 @@ pub fn apply_subscription_dns_options(
                         })
                     });
                 if has_domain || peer_domain {
-                    if !definitions.contains_key(&group_id) {
+                    if let std::collections::hash_map::Entry::Vacant(e) = definitions.entry(group_id) {
                         let def = subscription_dns_server(
                             &resolvers[&group_id],
                             &format!("subscription-dns-{group_id}"),
                         )?;
-                        definitions.insert(group_id, def);
+                        e.insert(def);
                     }
                     let def_tag = definitions[&group_id]
                         .get("tag")

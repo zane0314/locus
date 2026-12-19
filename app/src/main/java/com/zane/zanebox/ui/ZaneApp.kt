@@ -184,16 +184,8 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
         }
     }
     val sortSettings=remember(data.settings){data.settings.filterKeys{it.startsWith("sort_ping_") || it.startsWith("sort_group_") || it.startsWith("sort_mode_group_") || it.startsWith("legacy.preference.anybox_nodes.sort_group_")}}
-    val autoAllowed=remember(activeNodes){activeNodes.any{runCatching{JSONObject(it.outbound).optString("type")!="custom"}.getOrDefault(false)}}
+    val autoAllowed=remember(activeNodes){activeNodes.any{!it.outbound.contains("\"custom\"") || runCatching{JSONObject(it.outbound).optString("type")!="custom"}.getOrDefault(false)}}
     val showAddress=data.bool("alwaysShowAddress")
-    val nodeMetaById=remember(data.nodes,showAddress) {
-        data.nodes.associate { n ->
-            n.id to runCatching {
-                val node=JSONObject(n.outbound)
-                node.optString("type").uppercase() to (if(showAddress)"${node.optString("server")}:${node.optInt("server_port")}" else "")
-            }.getOrDefault("" to "")
-        }
-    }
     val groupNodes=remember(data.nodes,data.groups,search,sortSettings) {
         val filtered=data.nodes.filter{search.isBlank() || it.name.contains(search,true)}.groupBy{it.groupId}
         val grouped=orderedGroups.associate{it.id to filtered[it.id].orEmpty().sortedWith(nodeComparator(data,it))}
@@ -324,9 +316,22 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                 @Composable fun PageContent(homeGroupId:Long) {
                 val listState=rememberLazyListState()
                 val visibleNodes=groupNodes[homeGroupId].orEmpty()
+                val visibleIds=remember(visibleNodes){visibleNodes.map{it.id}}
                 val nodesById=remember(visibleNodes){visibleNodes.associateBy{it.id}}
-                val drag=rememberDragSort(visibleNodes.map{it.id},listState,canMove={from,to->nodesById[from]?.groupId==nodesById[to]?.groupId}){vm.reorderNodes(it.filterIsInstance<Long>())}
+                val drag=rememberDragSort(visibleIds,listState,canMove={from,to->nodesById[from]?.groupId==nodesById[to]?.groupId}){vm.reorderNodes(it.filterIsInstance<Long>())}
                 val nodes=remember(drag.order,nodesById){drag.order.mapNotNull{nodesById[it]}}
+                val testingNodes by vm.service.testingNodes.collectAsStateWithLifecycle()
+                val latencyMeasurer=androidx.compose.ui.text.rememberTextMeasurer()
+                val latencyDensity=androidx.compose.ui.platform.LocalDensity.current
+                val latencyMono=skinPalette.monoNumbers
+                val latencyMinWidth=remember(latencyMono,latencyDensity) {
+                    val sampleStyle=androidx.compose.ui.text.TextStyle(
+                        fontFamily=androidx.compose.ui.text.font.FontFamily.Monospace,
+                        fontSize=12.sp,
+                        fontFeatureSettings="tnum",
+                    )
+                    with(latencyDensity){latencyMeasurer.measure("9999 ms",sampleStyle).size.width.toDp()}
+                }
                 LazyColumn(Modifier.fillMaxSize().padding(if(page==0)PaddingValues(0.dp)else padding).consumeWindowInsets(if(page==0)PaddingValues(0.dp)else padding).testTag(if(page!=0 || homeGroupId==pagerGroups.value.getOrNull(pager.currentPage))"page_list" else "home_page_$homeGroupId"),state=listState,
                     contentPadding=PaddingValues(start=16.dp,end=16.dp,top=if(page==0)2.dp else 0.dp,bottom=(if(floatingHomeBar)homeBarHeight else 0.dp)+(if(page==0)8.dp else 16.dp)),verticalArrangement=Arrangement.spacedBy(8.dp)) {
                     when(page) {
@@ -357,7 +362,9 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                             items(nodes,key={it.id},contentType={"node"}){n->
                                 val enabled=n.groupId in enabledIds
                                 val isNodeSelected=!data.bool("homeAutoSelect") && data.selectedNodeId==n.id
-                                val parsedNodeMeta=nodeMetaById[n.id] ?: ("" to "")
+                                val parsedNodeMeta=remember(n.outbound,showAddress) {
+                                    extractNodeMetaFast(n.outbound,showAddress)
+                                }
                                 UiCard(Modifier.animateItem(placementSpec=if(drag.dragging==n.id)null else spring()).then(if(selectingNodes)Modifier else drag.modifier(n.id)),selected=linearUi && isNodeSelected) {
                                     Row(Modifier.fillMaxWidth().heightIn(min=60.dp).padding(start=8.dp,end=4.dp),verticalAlignment=Alignment.CenterVertically) {
                                     if(selectingNodes)Checkbox(n.id in selectedNodes,{checked->selectedNodes=if(checked)selectedNodes+n.id else selectedNodes-n.id},modifier=Modifier.testTag("home_node_check_${n.id}"))
@@ -383,7 +390,7 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                                             }
                                         }
                                     }
-                                    HomeNodeLatencyText(node=n,vm=vm,enabled=enabled)
+                                    HomeNodeLatencyText(node=n,isTesting=n.id in testingNodes,vm=vm,enabled=enabled,minColWidth=latencyMinWidth)
                                     IconButton(onClick={info=n},modifier=Modifier.testTag("node_info_${n.id}")){Icon(painterResource(R.drawable.zb_ref_ic_baseline_info_24),"节点详情",Modifier.size(20.dp),tint=skinSecondaryText)}
                                     UiMenu({listOf("链式代理" to {chainNode=n;editorSaveError=""},"编辑" to {nodeForm(n)},"测试延迟" to {vm.service.testNodes(listOf(n.id))},"速度测试" to {speedNode=n.id},"分享" to {share(shareText(listOf(n)))},"二维码" to {qr=shareText(listOf(n))},"复制" to {copy(shareText(listOf(n)))},"节点区域" to {form("节点区域",listOf("hk/us/kr/jp/sg/tw（留空自动）" to data.setting("nodeRegion.${n.id}"))){val key="nodeRegion.${n.id}";val region=it[0].trim().lowercase(java.util.Locale.ROOT);validatePreference(key,region);vm.setting(key,region)}},"多选" to {selectingNodes=true;selectedNodes=selectedNodes+n.id},"删除" to {deleteNodes(setOf(n.id))}).filter{enabled || it.first !in listOf("测试延迟","速度测试")}},"node_menu_${n.id}")
                                 } }
@@ -486,9 +493,13 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
     }
 }
 
-@Composable private fun HomeNodeLatencyText(node:Node,vm:AppViewModel,enabled:Boolean) {
-    val testing by vm.service.testingNodes.collectAsStateWithLifecycle()
-    val isTesting=node.id in testing
+private fun extractNodeMetaFast(outbound:String,showAddress:Boolean):Pair<String,String> =
+    runCatching {
+        val node=JSONObject(outbound)
+        node.optString("type").uppercase(java.util.Locale.ROOT) to (if(showAddress)"${node.optString("server")}:${node.optInt("server_port")}" else "")
+    }.getOrDefault("" to "")
+
+@Composable private fun HomeNodeLatencyText(node:Node,isTesting:Boolean,vm:AppViewModel,enabled:Boolean,minColWidth:androidx.compose.ui.unit.Dp) {
     val color=latencyColor(node.ping,testing=isTesting,failed=node.status==1)
     val label=uiText(if(isTesting)"测试中" else nodeTestLabel(node))
     val style=androidx.compose.ui.text.TextStyle(
@@ -496,9 +507,6 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
         fontSize=12.sp,
         fontFeatureSettings="tnum",
     )
-    val measurer=androidx.compose.ui.text.rememberTextMeasurer()
-    val density=androidx.compose.ui.platform.LocalDensity.current
-    val minColWidth=remember(style,density){with(density){measurer.measure("9999 ms",style).size.width.toDp()}}
     Box(
         Modifier.defaultMinSize(minWidth=minColWidth+12.dp,minHeight=48.dp)
             .testTag("node_latency_${node.id}")

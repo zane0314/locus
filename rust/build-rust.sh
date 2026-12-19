@@ -5,12 +5,26 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PROJECT_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 CRATE_DIR="$SCRIPT_DIR/locus_core"
 
-export RUSTUP_HOME="${RUSTUP_HOME:-/Users/zane/.rustup}"
-export CARGO_HOME="${CARGO_HOME:-/Users/zane/.cargo}"
+export RUSTUP_HOME="${RUSTUP_HOME:-$HOME/.rustup}"
+export CARGO_HOME="${CARGO_HOME:-$HOME/.cargo}"
 export PATH="$CARGO_HOME/bin:/opt/homebrew/bin:$PATH"
 
-ANDROID_HOME="${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}"
-ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/25.0.8775105}"
+if [ -z "${ANDROID_HOME:-}" ] || [ ! -d "${ANDROID_HOME:-}" ]; then
+  if [ -d "$HOME/.android-sdk" ]; then
+    ANDROID_HOME="$HOME/.android-sdk"
+  elif [ -d "$HOME/Library/Android/sdk" ]; then
+    ANDROID_HOME="$HOME/Library/Android/sdk"
+  else
+    ANDROID_HOME="/opt/homebrew/share/android-commandlinetools"
+  fi
+fi
+if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "${ANDROID_NDK_HOME:-}" ]; then
+  if [ -d "$ANDROID_HOME/ndk/25.0.8775105" ]; then
+    ANDROID_NDK_HOME="$ANDROID_HOME/ndk/25.0.8775105"
+  else
+    ANDROID_NDK_HOME="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | LC_ALL=C sort -V | tail -n 1)"
+  fi
+fi
 NDK_HOST="$(find "$ANDROID_NDK_HOME/toolchains/llvm/prebuilt" -mindepth 1 -maxdepth 1 -type d -name 'darwin-*' | LC_ALL=C sort | sed -n '1p')"
 LINKER="$NDK_HOST/bin/aarch64-linux-android23-clang"
 READELF="$NDK_HOST/bin/llvm-readelf"

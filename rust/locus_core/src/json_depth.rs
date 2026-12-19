@@ -365,7 +365,6 @@ impl AndroidJsonTokener {
                 }
                 _ => {
                     self.pos -= 1;
-                    has_trailing_separator = false;
                     arr.push(self.next_value()?);
                     let Some(after) = self.next_clean()? else {
                         return Err("JSON数组未闭合".to_string());

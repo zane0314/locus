@@ -242,7 +242,7 @@ fn outbound_type(node: &Node) -> String {
 }
 
 pub fn raw_chain_ids(
-    data: &AppData,
+    _data: &AppData,
     id: i64,
     active: &mut HashSet<i64>,
     allow_missing: bool,
@@ -283,7 +283,7 @@ pub fn raw_chain_ids(
         }
         let mut acc = Vec::new();
         for &mid in member_ids.iter().rev() {
-            let sub = raw_chain_ids(data, mid, active, allow_missing, nodes_by_id)?;
+            let sub = raw_chain_ids(_data, mid, active, allow_missing, nodes_by_id)?;
             acc.extend(sub);
         }
         acc
@@ -502,7 +502,7 @@ impl<'a> ChainIndex<'a> {
                 None
             } else if !groups_by_id.contains_key(&source_id) {
                 Some("源分组已删除".to_string())
-            } else if nodes_by_group.get(&source_id).map_or(true, Vec::is_empty) {
+            } else if nodes_by_group.get(&source_id).is_none_or(Vec::is_empty) {
                 Some("源分组没有节点".to_string())
             } else {
                 None

@@ -60,17 +60,25 @@ data class AppData(val nodes:List<Node> = emptyList(), val groups:List<Group> = 
         }
         fun fromJson(text:String):AppData {
             require(text.toByteArray(Charsets.UTF_8).size<=64*1024*1024) { "数据超过64MiB" }
-            val root=JSONObject(text);require(root.optInt("format",1)==1) { "不支持的数据版本" }
+            return fromJsonObject(JSONObject(text),validateResult=true)
+        }
+        internal fun fromJsonUnvalidated(text:String):AppData {
+            require(text.toByteArray(Charsets.UTF_8).size<=64*1024*1024) { "数据超过64MiB" }
+            return fromJsonObject(JSONObject(text),validateResult=false)
+        }
+        internal fun fromJsonObject(root:JSONObject,validateResult:Boolean=true):AppData {
+            require(root.optInt("format",1)==1) { "不支持的数据版本" }
             fun <T> records(key:String,read:(JSONObject)->T):List<T> { val a=root.optJSONArray(key) ?: JSONArray();require(a.length()<=100000);return (0 until a.length()).map { read(a.getJSONObject(it)) } }
             fun longs(a:JSONArray?):List<Long> = if(a==null) emptyList() else (0 until a.length()).map { a.getLong(it) }
             val s=root.optJSONObject("settings") ?: JSONObject()
-            return AppData(
+            val data=AppData(
                 records("nodes") { Node(it.getLong("id"),it.getLong("groupId"),it.getString("name"),it.getJSONObject("outbound").toString(),it.optString("shareLink"),it.optInt("ping",-1),it.optLong("tx"),it.optLong("rx"),it.optInt("order"),it.optInt("status"),it.optJSONObject("metadata")?.toString() ?: "{}") },
                 records("groups") { Group(it.getLong("id"),it.getString("name"),it.optString("subscriptionUrl"),it.optBoolean("enabled",true),it.optInt("order"),it.optLong("updatedAt"),it.optString("userInfo"),it.optLong("frontProxy"),it.optLong("landingProxy"),it.optJSONObject("options")?.toString() ?: "{}") },
                 records("rules") { RouteRule(it.getLong("id"),it.getString("name"),it.optString("domains"),it.optString("packages"),it.optString("ipCidrs"),it.optString("outbound","proxy"),it.optBoolean("enabled",true),it.optInt("order"),it.optJSONObject("advanced")?.toString() ?: "{}",it.optBoolean("prioritize")) },
                 records("merges") { MergeGroup(it.getLong("id"),it.getString("name"),longs(it.optJSONArray("nodeIds")),longs(it.optJSONArray("groupIds")),it.optString("mode","selector"),it.optLong("selectedId")) },
                 s.keys().asSequence().associateWith { s.getString(it) }
-            ).validate()
+            )
+            return if(validateResult) data.validate() else data
         }
     }
 }

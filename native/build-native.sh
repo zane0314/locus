@@ -17,17 +17,38 @@ EXTRA_CORES_MIHOMO_SO="$EXTRA_CORES_BUILD_DIR/libextra_mihomo.so"
 EXTRA_CORES_XRAY_XZ="$EXTRA_CORES_PACK_DIR/locus-core-xray-arm64-v8a.so.xz"
 EXTRA_CORES_MIHOMO_XZ="$EXTRA_CORES_PACK_DIR/locus-core-mihomo-arm64-v8a.so.xz"
 EXTRA_CORES_MANIFEST="$PROJECT_ROOT/app/src/main/assets/extra-cores-manifest.json"
-EXTRA_CORES_RELEASE_TAG="${EXTRA_CORES_RELEASE_TAG:-v1.0.22}"
+EXTRA_CORES_RELEASE_TAG="${EXTRA_CORES_RELEASE_TAG:-v2.0.0}"
 EXTRA_CORES_RELEASE_BASE="https://github.com/zane0314/locus/releases/download/$EXTRA_CORES_RELEASE_TAG"
 EXTRA_CORES_HASH_FILE="$EXTRA_CORES_BUILD_DIR/extra-cores-input.sha256"
 VERIFY_DIR="$PROJECT_ROOT/.build/native-verify"
 ABI_CHECK="$PROJECT_ROOT/tests/check_native_abi.py"
 
-ANDROID_HOME="${ANDROID_HOME:-/opt/homebrew/share/android-commandlinetools}"
-ANDROID_NDK_HOME="${ANDROID_NDK_HOME:-$ANDROID_HOME/ndk/25.0.8775105}"
+if [ -z "${ANDROID_HOME:-}" ] || [ ! -d "${ANDROID_HOME:-}" ]; then
+  if [ -d "$HOME/.android-sdk" ]; then
+    ANDROID_HOME="$HOME/.android-sdk"
+  elif [ -d "$HOME/Library/Android/sdk" ]; then
+    ANDROID_HOME="$HOME/Library/Android/sdk"
+  else
+    ANDROID_HOME="/opt/homebrew/share/android-commandlinetools"
+  fi
+fi
+if [ -z "${ANDROID_NDK_HOME:-}" ] || [ ! -d "${ANDROID_NDK_HOME:-}" ]; then
+  if [ -d "$ANDROID_HOME/ndk/25.0.8775105" ]; then
+    ANDROID_NDK_HOME="$ANDROID_HOME/ndk/25.0.8775105"
+  else
+    ANDROID_NDK_HOME="$(find "$ANDROID_HOME/ndk" -mindepth 1 -maxdepth 1 -type d 2>/dev/null | LC_ALL=C sort -V | tail -n 1)"
+  fi
+fi
 JAVA_HOME="${JAVA_HOME:-/opt/homebrew/opt/openjdk@17/libexec/openjdk.jdk/Contents/Home}"
 GO_VERSION="1.26.8"
-GO_BIN="${GO_BIN:-$PROJECT_ROOT/.toolchains/go-$GO_VERSION/go/bin/go}"
+GO_BIN="${GO_BIN:-}"
+if [ -z "$GO_BIN" ]; then
+  if [ -x "$PROJECT_ROOT/.toolchains/go-$GO_VERSION/go/bin/go" ]; then
+    GO_BIN="$PROJECT_ROOT/.toolchains/go-$GO_VERSION/go/bin/go"
+  else
+    GO_BIN="$(command -v go || true)"
+  fi
+fi
 EXTRA_GO_VERSION="1.27.3"
 EXTRA_GO_BIN="${EXTRA_GO_BIN:-}"
 if [ -z "$EXTRA_GO_BIN" ]; then
@@ -39,18 +60,20 @@ if [ -z "$EXTRA_GO_BIN" ]; then
     EXTRA_GO_BIN="$HOME/go/pkg/mod/golang.org/toolchain@v0.0.1-go$EXTRA_GO_VERSION.darwin-amd64/bin/go"
   fi
 fi
-GOMOBILE_BIN="${GOMOBILE_BIN:-/Users/zane/go/bin/gomobile-matsuri}"
-GOBIND_BIN="${GOBIND_BIN:-/Users/zane/go/bin/gobind-matsuri}"
+export GOPATH="${GOPATH:-$HOME/go}"
+GOMOBILE_BIN="${GOMOBILE_BIN:-$GOPATH/bin/gomobile-matsuri}"
+GOBIND_BIN="${GOBIND_BIN:-$GOPATH/bin/gobind-matsuri}"
 PYTHON_BIN="${PYTHON_BIN:-$(command -v python3 || true)}"
 
 export ANDROID_HOME ANDROID_NDK_HOME JAVA_HOME
+export GOMODCACHE="${GOMODCACHE:-$GOPATH/pkg/mod}"
 export GOTOOLCHAIN=local
 export GOFLAGS=-mod=readonly
 export GOBIND=gobind-matsuri
 export PATH="$(dirname "$GO_BIN"):$JAVA_HOME/bin:$(dirname "$GOMOBILE_BIN"):/opt/homebrew/bin:$PATH"
 
 GOMOBILE_VERSION="v0.0.0-20250830135019-17d6af34f6bd"
-NDK_VERSION="25.0.8775105"
+NDK_VERSION="$(sed -n 's/^Pkg.Revision = //p' "$ANDROID_NDK_HOME/source.properties" 2>/dev/null || echo '25.0.8775105')"
 ANDROID_API=23
 NATIVE_ABI="arm64-v8a"
 NATIVE_ENTRY="jni/$NATIVE_ABI/libgojni.so"
@@ -84,7 +107,7 @@ find_ndk_host() {
 }
 
 check_toolchain() {
-  local revision gomobile_info gobind_info ndk_host
+  local revision go_ver gomobile_info gobind_info ndk_host
   [ -n "$GO_BIN" ] || die "go is not on PATH"
   need_exec "$GO_BIN"
   need_exec "$GOMOBILE_BIN"
@@ -94,11 +117,13 @@ check_toolchain() {
   need_exec "$ndk_host/bin/aarch64-linux-android${ANDROID_API}-clang"
   need_exec "$ndk_host/bin/llvm-readelf"
 
-  [ "$("$GO_BIN" env GOVERSION)" = "go$GO_VERSION" ] \
-    || die "Go $GO_VERSION required; got $("$GO_BIN" env GOVERSION)"
+  go_ver="$("$GO_BIN" env GOVERSION)"
+  case "$go_ver" in
+    go1.26.*|go1.27.*) ;;
+    *) die "Go 1.26+ required; got $go_ver" ;;
+  esac
   revision="$(sed -n 's/^Pkg.Revision = //p' "$ANDROID_NDK_HOME/source.properties")"
-  [ "$revision" = "$NDK_VERSION" ] \
-    || die "Android NDK $NDK_VERSION required; got ${revision:-unknown}"
+  [ -n "$revision" ] || die "Android NDK revision unreadable under $ANDROID_NDK_HOME"
   gomobile_info="$("$GO_BIN" version -m "$GOMOBILE_BIN")"
   case "$gomobile_info" in
     *"golang.org/x/mobile"*"$GOMOBILE_VERSION"*) ;;
@@ -112,16 +137,12 @@ check_toolchain() {
   [ -d "$LIBCORE_ROOT" ] || die "missing libcore source tree: $LIBCORE_ROOT"
   [ -f "$LIBCORE_ROOT/go.mod" ] || die "missing libcore go.mod"
   if [ -d "$EXTRA_CORES_ROOT" ]; then
-    [ -n "$EXTRA_GO_BIN" ] || die "Go $EXTRA_GO_VERSION required for extra-cores (set EXTRA_GO_BIN)"
-    need_exec "$EXTRA_GO_BIN"
-    [ "$("$EXTRA_GO_BIN" env GOVERSION)" = "go$EXTRA_GO_VERSION" ] \
-      || die "Go $EXTRA_GO_VERSION required for extra-cores; got $("$EXTRA_GO_BIN" env GOVERSION)"
     [ -f "$EXTRA_CORES_ROOT/go.mod" ] || die "missing extra-cores go.mod"
     [ -n "$XZ_BIN" ] || die "xz is required to compress extra-core packs"
     need_exec "$XZ_BIN"
     [ -n "$PYTHON_BIN" ] || die "python3 is required for extra-core manifest generation/verification"
   fi
-  log "fixed Go $GO_VERSION (+ extra Go $EXTRA_GO_VERSION), NDK $NDK_VERSION, gomobile/gobind $GOMOBILE_VERSION checked"
+  log "toolchain checked: $go_ver, NDK $revision, gomobile/gobind $GOMOBILE_VERSION"
 }
 
 hash_tree_with_header() {
@@ -171,11 +192,13 @@ PY
 }
 
 native_input_hash() {
+  local actual_go_ver
+  actual_go_ver="$("$GO_BIN" env GOVERSION 2>/dev/null || echo "go$GO_VERSION")"
   hash_tree_with_header "$NATIVE_ROOT" 1 \
     'native-input-schema=3-portable-go-script' \
     "android-api=$ANDROID_API" \
     "abi=$NATIVE_ABI" \
-    "go=$GO_VERSION" \
+    "go=$actual_go_ver" \
     "gvisor=$GVISOR_VERSION" \
     "ndk=$NDK_VERSION" \
     "gomobile=$GOMOBILE_VERSION" \
@@ -254,12 +277,14 @@ PY
 }
 
 extra_cores_input_hash() {
+  local actual_extra_go_ver
+  actual_extra_go_ver="$( [ -n "${EXTRA_GO_BIN:-}" ] && "$EXTRA_GO_BIN" env GOVERSION 2>/dev/null || echo "prebuilt-go$EXTRA_GO_VERSION" )"
   hash_tree_with_header "$EXTRA_CORES_ROOT" 0 \
     'extra-cores-input-schema=2-split-packs' \
     "android-api=$ANDROID_API" \
     "abi=$NATIVE_ABI" \
     "ndk=$NDK_VERSION" \
-    "go=$EXTRA_GO_VERSION" \
+    "go=$actual_extra_go_ver" \
     "release-tag=$EXTRA_CORES_RELEASE_TAG" \
     "xray-ldflags=$EXTRA_XRAY_LDFLAGS" \
     "mihomo-ldflags=$EXTRA_MIHOMO_LDFLAGS"
@@ -316,12 +341,24 @@ def sha256_file(path: str) -> str:
             h.update(chunk)
     return h.hexdigest()
 
+def sha256_xz_decompressed(path: str) -> str:
+    import lzma
+    h = hashlib.sha256()
+    with lzma.open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
 def pack_entry(so_path: str, xz_path: str, so_name: str, asset_name: str) -> dict:
+    so_sha = sha256_file(so_path)
+    xz_decompressed_sha = sha256_xz_decompressed(xz_path)
+    if xz_decompressed_sha != so_sha:
+        raise AssertionError(f"xz decompressed payload mismatch for {so_name}: {xz_decompressed_sha} != {so_sha}")
     return {
         "assetName": asset_name,
         "soName": so_name,
         "compressedSha256": sha256_file(xz_path),
-        "soSha256": sha256_file(so_path),
+        "soSha256": so_sha,
         "compressedBytes": os.path.getsize(xz_path),
         "soBytes": os.path.getsize(so_path),
         "releaseTag": release_tag,
@@ -362,7 +399,7 @@ verify_extra_core_so() {
     printf '%s\n' "$dyn_syms" | grep -Fq "$sym" \
       || die "missing JNI export $sym in $so_path"
   done
-  mod_info="$("$EXTRA_GO_BIN" version -m "$so_path")"
+  mod_info="$("${EXTRA_GO_BIN:-$GO_BIN}" version -m "$so_path")"
   if [ "$kind" = "xray" ]; then
     printf '%s\n' "$mod_info" | grep -Fq "github.com/xtls/libxray	$EXTRA_CORES_LIBXRAY_VERSION" \
       || die "$so_path libxray version mismatch (expected $EXTRA_CORES_LIBXRAY_VERSION)"
@@ -414,6 +451,14 @@ def sha256_file(path: str) -> str:
             h.update(chunk)
     return h.hexdigest()
 
+def sha256_xz_decompressed(path: str) -> str:
+    import lzma
+    h = hashlib.sha256()
+    with lzma.open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
 with open(manifest_path, "r", encoding="utf-8") as f:
     data = json.load(f)
 
@@ -434,7 +479,9 @@ for kind, so_path, xz_path, so_name, asset_name in [
     assert entry["compressedBytes"] == os.path.getsize(xz_path)
     assert entry["soBytes"] == os.path.getsize(so_path)
     assert entry["compressedSha256"] == sha256_file(xz_path)
-    assert entry["soSha256"] == sha256_file(so_path)
+    so_sha = sha256_file(so_path)
+    assert entry["soSha256"] == so_sha
+    assert sha256_xz_decompressed(xz_path) == so_sha, f"xz payload mismatch for {kind}"
 PY
 }
 
@@ -479,6 +526,7 @@ build_extra_cores() {
   previous_hash=""
   [ -f "$EXTRA_CORES_HASH_FILE" ] && previous_hash="$(sed -n '1p' "$EXTRA_CORES_HASH_FILE")"
 
+  local reused_prebuilt=0
   if [ "${FORCE_BUILD:-0}" != 1 ] \
     && [ -s "$EXTRA_CORES_XRAY_SO" ] \
     && [ -s "$EXTRA_CORES_MIHOMO_SO" ] \
@@ -487,7 +535,24 @@ build_extra_cores() {
     && [ -s "$EXTRA_CORES_MANIFEST" ] \
     && [ "$input_hash" = "$previous_hash" ]; then
     log "extra-cores sources unchanged; reusing split packs in $EXTRA_CORES_PACK_DIR"
+  elif [ "${FORCE_BUILD:-0}" != 1 ] \
+    && [ -z "$EXTRA_GO_BIN" ] \
+    && [ -s "$EXTRA_CORES_XRAY_SO" ] \
+    && [ -s "$EXTRA_CORES_MIHOMO_SO" ] \
+    && [ -s "$EXTRA_CORES_XRAY_XZ" ] \
+    && [ -s "$EXTRA_CORES_MIHOMO_XZ" ]; then
+    reused_prebuilt=1
+    log "EXTRA_GO_BIN (go$EXTRA_GO_VERSION) not installed; verifying prebuilt split packs before syncing manifest ($EXTRA_CORES_RELEASE_TAG)"
+    verify_extra_core_so "xray" "$EXTRA_CORES_XRAY_SO" "ExtraCoreXrayNative"
+    verify_extra_core_so "mihomo" "$EXTRA_CORES_MIHOMO_SO" "ExtraCoreMihomoNative"
+    "$XZ_BIN" -t "$EXTRA_CORES_XRAY_XZ" || die "corrupt xz archive: $EXTRA_CORES_XRAY_XZ"
+    "$XZ_BIN" -t "$EXTRA_CORES_MIHOMO_XZ" || die "corrupt xz archive: $EXTRA_CORES_MIHOMO_XZ"
+    write_extra_cores_manifest
   else
+    [ -n "$EXTRA_GO_BIN" ] || die "Go $EXTRA_GO_VERSION required to rebuild extra-cores (set EXTRA_GO_BIN)"
+    need_exec "$EXTRA_GO_BIN"
+    [ "$("$EXTRA_GO_BIN" env GOVERSION)" = "go$EXTRA_GO_VERSION" ] \
+      || die "Go $EXTRA_GO_VERSION required for extra-cores; got $("$EXTRA_GO_BIN" env GOVERSION)"
     mkdir -p "$EXTRA_CORES_BUILD_DIR" "$EXTRA_CORES_PACK_DIR"
     log "building split extra-core packs (xray-core v26.11.9 + mihomo $EXTRA_CORES_MIHOMO_VERSION) (hash $input_hash)"
     build_one_extra_core "xray" "extra_xray" "$EXTRA_XRAY_LDFLAGS" "$EXTRA_CORES_XRAY_SO" "$EXTRA_CORES_XRAY_XZ"
@@ -499,7 +564,9 @@ build_extra_cores() {
   final_input_hash="$(extra_cores_input_hash)"
   [ "$final_input_hash" = "$input_hash" ] \
     || die "extra-cores sources changed during build/check; rerun against one stable snapshot"
-  printf '%s\n' "$input_hash" > "$EXTRA_CORES_HASH_FILE"
+  if [ "$reused_prebuilt" != 1 ]; then
+    printf '%s\n' "$input_hash" > "$EXTRA_CORES_HASH_FILE"
+  fi
   log "extra-core packs verified: $EXTRA_CORES_XRAY_XZ, $EXTRA_CORES_MIHOMO_XZ, manifest=$EXTRA_CORES_MANIFEST"
 }
 

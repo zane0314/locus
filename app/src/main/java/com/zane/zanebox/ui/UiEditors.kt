@@ -48,21 +48,69 @@ import org.json.JSONObject
         }
         return
     }
-    val choices=buildList {
-        if(none)add("0" to uiText("无"))
-        if(smart)addAll(listOf("off" to "关闭","proxy" to "代理","direct" to "直连","auto" to "自动选择").map{it.first to uiText(it.second)})
-        else if(!none)addAll(listOf("proxy" to "代理","direct" to "直连","block" to "阻止").map{it.first to uiText(it.second)})
-        data.groups.filter{it.enabled}.forEach{add("group:${it.id}" to uiText("分组 · %s",it.name))}
-        data.merges.forEach{add("merge:${it.id}" to uiText("汇总组 · %s",it.name))}
-        if(!smart)data.nodes.filter{n->data.groups.any{it.id==n.groupId && it.enabled}}.forEach{add("node:${it.id}" to targetName("node:${it.id}",data))}
+    val targetIndex=remember(data.nodes,data.groups,data.merges){TargetNameIndex(data)}
+    val language=LocalUiLanguage.current
+    val choices=remember(none,smart,targetIndex,language) {
+        buildList {
+            if(none)add("0" to translateText("无",language))
+            if(smart)addAll(listOf("off" to "关闭","proxy" to "代理","direct" to "直连","auto" to "自动选择").map{it.first to translateText(it.second,language)})
+            else if(!none)addAll(listOf("proxy" to "代理","direct" to "直连","block" to "阻止").map{it.first to translateText(it.second,language)})
+            data.groups.filter{it.enabled}.forEach{add("group:${it.id}" to translateText("分组 · %s",language,it.name))}
+            data.merges.forEach{add("merge:${it.id}" to translateText("汇总组 · %s",language,it.name))}
+            if(!smart)data.nodes.forEach{ n ->
+                if(n.groupId in targetIndex.enabledGroupIds) add("node:${n.id}" to targetIndex.nodeDisplayName(n))
+            }
+        }
     }
-    val selected=if(smart && value.startsWith("node:"))data.nodes.firstOrNull{it.id==value.substringAfter(':').toLongOrNull()}?.let{"group:${it.groupId}"} ?: value
+    val selected=if(smart && value.startsWith("node:"))targetIndex.nodesById[value.substringAfter(':').toLongOrNull()]?.let{"group:${it.groupId}"} ?: value
         else if(smart)normalizeSmartTarget(value)else value
     ChoiceDialog(title,selected,choices,onDismiss,dismissOnChoose=!smart,translateChoices=false) {
         if(smart && it.startsWith("group:"))openGroupId=it.substringAfter(':').toLong()
         else {onChoose(it);if(smart)onDismiss()}
     }
 }
+internal class TargetNameIndex(data:AppData) {
+    val enabledGroupIds:Set<Long> = data.groups.filter{it.enabled}.mapTo(HashSet(data.groups.size * 2)){it.id}
+    val groupsById:Map<Long,Group> = HashMap<Long,Group>(data.groups.size * 2).apply { data.groups.forEach { put(it.id,it) } }
+    val mergesById:Map<Long,MergeGroup> = HashMap<Long,MergeGroup>(data.merges.size * 2).apply { data.merges.forEach { put(it.id,it) } }
+    val nodesById:Map<Long,Node> = HashMap<Long,Node>(data.nodes.size * 4 / 3 + 1).apply { data.nodes.forEach { put(it.id,it) } }
+    private val enabledGroupsByName:Map<String,Set<Long>>
+    init {
+        val map=HashMap<String,MutableSet<Long>>(data.nodes.size)
+        for(n in data.nodes) {
+            if(n.groupId !in enabledGroupIds) continue
+            map.getOrPut(n.name) { HashSet(2) }.add(n.groupId)
+        }
+        enabledGroupsByName=map
+    }
+    fun nodeDisplayName(node:Node):String {
+        val groups=enabledGroupsByName[node.name]
+        val duplicateAcrossGroups=groups!=null && groups.any { it!=node.groupId }
+        if(duplicateAcrossGroups) {
+            val groupName=groupsById[node.groupId]?.name.orEmpty()
+            if(groupName.isNotBlank()) return "$groupName · ${node.name}"
+        }
+        return node.name
+    }
+    fun resolve(value:String,language:String="zh-CN"):String {
+        val fixed=when(normalizeSmartTarget(value)) {
+            "off"->"关闭";"auto"->"自动选择";"proxy"->"代理";"direct"->"直连";"block"->"阻止";"0"->"无"
+            else->null
+        }
+        if(fixed!=null) return translateText(fixed,language)
+        return when(value.substringBefore(':')) {
+            "node"-> {
+                val node=value.substringAfter(':').toLongOrNull()?.let { nodesById[it] }
+                    ?: return translateText("节点已删除",language)
+                nodeDisplayName(node)
+            }
+            "group"->value.substringAfter(':').toLongOrNull()?.let { groupsById[it]?.name } ?: translateText("分组已删除",language)
+            "merge"->value.substringAfter(':').toLongOrNull()?.let { mergesById[it]?.name } ?: translateText("汇总组已删除",language)
+            else->value
+        }
+    }
+}
+
 @Composable internal fun targetLabel(value:String,data:AppData)=targetName(value,data,LocalUiLanguage.current)
 
 internal fun targetName(value:String,data:AppData,language:String="zh-CN"):String {
