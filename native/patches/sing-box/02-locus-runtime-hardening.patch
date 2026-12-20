@@ -1,0 +1,1506 @@
+diff --git a/adapter/upstream.go b/adapter/upstream.go
+old mode 100644
+new mode 100755
+index 348e0ca..8344bb3
+--- a/adapter/upstream.go
++++ b/adapter/upstream.go
+@@ -112,23 +112,25 @@ type routeHandlerWrapper struct {
+ }
+ 
+ func (r *routeHandlerWrapper) NewConnectionEx(ctx context.Context, conn net.Conn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
++	metadata := r.metadata
+ 	if source.IsValid() {
+-		r.metadata.Source = source
++		metadata.Source = source
+ 	}
+ 	if destination.IsValid() {
+-		r.metadata.Destination = destination
++		metadata.Destination = destination
+ 	}
+-	r.router.RouteConnectionEx(ctx, conn, r.metadata, onClose)
++	r.router.RouteConnectionEx(ctx, conn, metadata, onClose)
+ }
+ 
+ func (r *routeHandlerWrapper) NewPacketConnectionEx(ctx context.Context, conn N.PacketConn, source M.Socksaddr, destination M.Socksaddr, onClose N.CloseHandlerFunc) {
++	metadata := r.metadata
+ 	if source.IsValid() {
+-		r.metadata.Source = source
++		metadata.Source = source
+ 	}
+ 	if destination.IsValid() {
+-		r.metadata.Destination = destination
++		metadata.Destination = destination
+ 	}
+-	r.router.RoutePacketConnectionEx(ctx, conn, r.metadata, onClose)
++	r.router.RoutePacketConnectionEx(ctx, conn, metadata, onClose)
+ }
+ 
+ func NewRouteContextHandler(
+diff --git a/common/dialer/tfo.go b/common/dialer/tfo.go
+old mode 100644
+new mode 100755
+index c72c394..2e6378d
+--- a/common/dialer/tfo.go
++++ b/common/dialer/tfo.go
+@@ -101,17 +101,19 @@ func (c *slowOpenConn) Write(b []byte) (n int, err error) {
+ 			c.err = err
+ 		default:
+ 			c.conn.Store(conn.(*net.TCPConn))
++			n = len(b)
+ 		}
+ 	}
+-	n = len(b)
+ 	close(c.create)
+-	return
++	return n, err
+ }
+ 
+ func (c *slowOpenConn) Close() error {
+ 	c.closeOnce.Do(func() {
+ 		close(c.done)
+ 		c.cancel()
++		c.access.Lock()
++		defer c.access.Unlock()
+ 		conn := c.conn.Load()
+ 		if conn != nil {
+ 			conn.Close()
+@@ -185,7 +187,7 @@ func (c *slowOpenConn) WriteTo(w io.Writer) (n int64, err error) {
+ 				return 0, c.err
+ 			}
+ 		case <-c.done:
+-			return 0, c.err
++			return 0, os.ErrClosed
+ 		}
+ 	}
+ 	return bufio.Copy(w, c.conn.Load())
+diff --git a/common/geosite/reader.go b/common/geosite/reader.go
+old mode 100644
+new mode 100755
+index 0d9ca8f..c2daf17
+--- a/common/geosite/reader.go
++++ b/common/geosite/reader.go
+@@ -129,6 +129,15 @@ func (r *Reader) Read(code string) ([]Item, error) {
+ 	return itemList, nil
+ }
+ 
++func (r *Reader) Close() error {
++	r.access.Lock()
++	defer r.access.Unlock()
++	if closer, ok := r.reader.(io.Closer); ok {
++		return closer.Close()
++	}
++	return nil
++}
++
+ func (r *Reader) Upstream() any {
+ 	return r.reader
+ }
+diff --git a/common/process/socket_diag_linux.go b/common/process/socket_diag_linux.go
+old mode 100644
+new mode 100755
+index b4769b8..4e1af02
+--- a/common/process/socket_diag_linux.go
++++ b/common/process/socket_diag_linux.go
+@@ -9,7 +9,6 @@ import (
+ 	"os"
+ 	"sync"
+ 	"syscall"
+-	"time"
+ 
+ 	E "github.com/sagernet/sing/common/exceptions"
+ 	N "github.com/sagernet/sing/common/network"
+@@ -20,7 +19,6 @@ const (
+ 	sizeOfSocketDiagRequest     = syscall.SizeofNlMsghdr + sizeOfSocketDiagRequestData
+ 	socketDiagResponseMinSize   = 72
+ 	socketDiagByFamily          = 20
+-	socketDiagTimeout           = 100 * time.Millisecond
+ )
+ 
+ type socketDiagConn struct {
+@@ -185,12 +183,12 @@ func packSocketDiagRequest(family, protocol byte, source netip.AddrPort, destina
+ func querySocketDiag(fd int, request []byte) (inode, uid uint32, err error) {
+ 	_, err = syscall.Write(fd, request)
+ 	if err != nil {
+-		return 0, 0, E.Cause(err, "write netlink request")
++		return 0, 0, E.Cause(socketDiagIOError(err), "write netlink request")
+ 	}
+ 	buffer := make([]byte, 64<<10)
+ 	n, err := syscall.Read(fd, buffer)
+ 	if err != nil {
+-		return 0, 0, E.Cause(err, "read netlink response")
++		return 0, 0, E.Cause(socketDiagIOError(err), "read netlink response")
+ 	}
+ 	messages, err := syscall.ParseNetlinkMessage(buffer[:n])
+ 	if err != nil {
+diff --git a/common/process/socket_diag_timeout.go b/common/process/socket_diag_timeout.go
+new file mode 100755
+index 0000000..4866320
+--- /dev/null
++++ b/common/process/socket_diag_timeout.go
+@@ -0,0 +1,19 @@
++package process
++
++import (
++	"errors"
++	"os"
++	"syscall"
++	"time"
++)
++
++// Engineering budget for the optional netlink fallback, not a measured device optimum.
++const socketDiagTimeout = 50 * time.Millisecond
++
++// SO_*TIMEO returns EAGAIN/EWOULDBLOCK on these blocking sockets, not ENOENT.
++func socketDiagIOError(err error) error {
++	if errors.Is(err, syscall.EAGAIN) || errors.Is(err, syscall.ETIMEDOUT) {
++		return errors.Join(os.ErrDeadlineExceeded, err)
++	}
++	return err
++}
+diff --git a/common/sniff/quic.go b/common/sniff/quic.go
+old mode 100644
+new mode 100755
+index 819ae49..bb13935
+--- a/common/sniff/quic.go
++++ b/common/sniff/quic.go
+@@ -86,7 +86,7 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
+ 	}
+ 
+ 	hdrLen := int(reader.Size()) - reader.Len()
+-	if packetLen > uint64(len(packet)-hdrLen) {
++	if packetLen > uint64(len(packet)-hdrLen) || packetLen < 20 {
+ 		return os.ErrInvalid
+ 	}
+ 
+@@ -248,9 +248,12 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
+ 			if err != nil {
+ 				return err
+ 			}
+-			if length > uint64(decryptedReader.Len()) {
++			if length > uint64(decryptedReader.Len()) || offset > 65535 || length > 65535-offset {
+ 				return os.ErrInvalid
+ 			}
++			if length == 0 {
++				continue
++			}
+ 			index := len(decrypted) - decryptedReader.Len()
+ 			fragments = append(fragments, qCryptoFragment{offset, length, decrypted[index : index+int(length)]})
+ 			_, err = decryptedReader.Seek(int64(length), io.SeekCurrent)
+@@ -271,6 +274,9 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
+ 			if err != nil {
+ 				return err
+ 			}
++			if length > uint64(decryptedReader.Len()) {
++				return os.ErrInvalid
++			}
+ 			_, err = decryptedReader.Seek(int64(length), io.SeekCurrent) // Reason Phrase
+ 			if err != nil {
+ 				return err
+@@ -280,9 +286,24 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
+ 		}
+ 	}
+ 	if metadata.SniffContext != nil {
+-		fragments = append(fragments, metadata.SniffContext.([]qCryptoFragment)...)
++		previous, ok := metadata.SniffContext.([]qCryptoFragment)
++		if !ok {
++			return os.ErrInvalid
++		}
++		fragments = append(fragments, previous...)
+ 		metadata.SniffContext = nil
+ 	}
++	// A TLS record is at most 65535 bytes. Bound retained duplicate fragments too.
++	if len(fragments) > 4096 {
++		return os.ErrInvalid
++	}
++	var retained uint64
++	for _, fragment := range fragments {
++		retained += fragment.length
++		if retained > 65535 {
++			return os.ErrInvalid
++		}
++	}
+ 	slices.SortFunc(fragments, func(a, b qCryptoFragment) int {
+ 		return cmp.Compare(a.offset, b.offset)
+ 	})
+@@ -318,7 +339,7 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
+ 	if domain := M.ParseSocksaddrHostPort(fingerprint.ServerName, 0).Fqdn; domain != "" && (domain != metadata.ECHPublicName || !slices.Contains(fingerprint.Extensions, extensionEncryptedClientHello)) {
+ 		metadata.Domain = domain
+ 	}
+-	for metadata.Client == "" {
++	for metadata.Client == "" && len(frameTypeList) > 0 {
+ 		if len(frameTypeList) == 1 {
+ 			metadata.Client = C.ClientFirefox
+ 			break
+diff --git a/common/srs/binary.go b/common/srs/binary.go
+old mode 100644
+new mode 100755
+index 5bd02b2..d467209
+--- a/common/srs/binary.go
++++ b/common/srs/binary.go
+@@ -72,11 +72,16 @@ func Read(reader io.Reader, recover bool) (ruleSetCompat option.PlainRuleSetComp
+ 	if err != nil {
+ 		return
+ 	}
+-	bReader := bufio.NewReader(compressReader)
+-	length, err := binary.ReadUvarint(bReader)
++	defer compressReader.Close()
++	budget := &io.LimitedReader{R: compressReader, N: (64 << 20) + 1}
++	bReader := &srsBudgetReader{Reader: bufio.NewReader(budget)}
++	length, err := readSRSCount(bReader)
+ 	if err != nil {
+ 		return
+ 	}
++	if length > 65536 {
++		return ruleSetCompat, E.New("too many rules")
++	}
+ 	ruleSetCompat.Version = version
+ 	for i := range length {
+ 		var rule option.HeadlessRule
+@@ -87,6 +92,10 @@ func Read(reader io.Reader, recover bool) (ruleSetCompat option.PlainRuleSetComp
+ 		}
+ 		ruleSetCompat.Options.Rules = append(ruleSetCompat.Options.Rules, rule)
+ 	}
++	_, err = io.Copy(io.Discard, bReader)
++	if budget.N == 0 {
++		err = E.New("expanded rule-set exceeds 64 MiB")
++	}
+ 	return
+ }
+ 
+@@ -121,9 +130,41 @@ func Write(writer io.Writer, ruleSet option.PlainRuleSet, generateVersion uint8)
+ 	return compressWriter.Close()
+ }
+ 
++const maxSRSItems = 1 << 20
++
++type srsBudgetReader struct {
++	*bufio.Reader
++	items uint64
++	rules int
++}
++
++func readSRSCount(reader varbin.Reader) (uint64, error) {
++	count, err := binary.ReadUvarint(reader)
++	if err != nil {
++		return 0, err
++	}
++	if budget, ok := reader.(*srsBudgetReader); ok {
++		if count > maxSRSItems-budget.items {
++			return 0, E.New("total rule-set element limit exceeded")
++		}
++		budget.items += count
++	}
++	if count > maxSRSItems {
++		return 0, E.New("rule-set element limit exceeded")
++	}
++	return count, nil
++}
++
+ const maxLogicalRuleDepth = 100
+ 
+ func readRule(reader varbin.Reader, recover bool, depth int) (rule option.HeadlessRule, err error) {
++	if budget, ok := reader.(*srsBudgetReader); ok {
++		budget.rules++
++		if budget.rules > 65536 {
++			err = E.New("total rule count exceeded")
++			return
++		}
++	}
+ 	if depth > maxLogicalRuleDepth {
+ 		err = E.New("logical rule nested too deep")
+ 		return
+@@ -248,7 +289,7 @@ func readDefaultRule(reader varbin.Reader, recover bool) (rule option.DefaultHea
+ 		case ruleItemNetworkInterfaceAddress:
+ 			rule.NetworkInterfaceAddress = new(badjson.TypedMap[option.InterfaceType, badoption.Listable[*badoption.Prefixable]])
+ 			var size uint64
+-			size, err = binary.ReadUvarint(reader)
++			size, err = readSRSCount(reader)
+ 			if err != nil {
+ 				return
+ 			}
+@@ -260,7 +301,7 @@ func readDefaultRule(reader varbin.Reader, recover bool) (rule option.DefaultHea
+ 				}
+ 				var value []*badoption.Prefixable
+ 				var prefixCount uint64
+-				prefixCount, err = binary.ReadUvarint(reader)
++				prefixCount, err = readSRSCount(reader)
+ 				if err != nil {
+ 					return
+ 				}
+@@ -277,7 +318,7 @@ func readDefaultRule(reader varbin.Reader, recover bool) (rule option.DefaultHea
+ 		case ruleItemDefaultInterfaceAddress:
+ 			var value []*badoption.Prefixable
+ 			var prefixCount uint64
+-			prefixCount, err = binary.ReadUvarint(reader)
++			prefixCount, err = readSRSCount(reader)
+ 			if err != nil {
+ 				return
+ 			}
+@@ -525,7 +566,7 @@ func writeDefaultRule(writer varbin.Writer, rule option.DefaultHeadlessRule, gen
+ }
+ 
+ func readRuleItemString(reader varbin.Reader) ([]string, error) {
+-	length, err := binary.ReadUvarint(reader)
++	length, err := readSRSCount(reader)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -628,7 +669,7 @@ func readLogicalRule(reader varbin.Reader, recovery bool, depth int) (logicalRul
+ 		err = E.New("unknown logical mode: ", mode)
+ 		return
+ 	}
+-	length, err := binary.ReadUvarint(reader)
++	length, err := readSRSCount(reader)
+ 	if err != nil {
+ 		return
+ 	}
+diff --git a/common/srs/ip_cidr.go b/common/srs/ip_cidr.go
+old mode 100644
+new mode 100755
+index cba22f8..d3ece0c
+--- a/common/srs/ip_cidr.go
++++ b/common/srs/ip_cidr.go
+@@ -27,7 +27,11 @@ func readPrefix(reader varbin.Reader) (netip.Prefix, error) {
+ 	if err != nil {
+ 		return netip.Prefix{}, err
+ 	}
+-	return netip.PrefixFrom(M.AddrFromIP(addrBytes[:addrLen]), int(prefixBits)), nil
++	prefix := netip.PrefixFrom(M.AddrFromIP(addrBytes[:addrLen]), int(prefixBits))
++	if !prefix.IsValid() {
++		return netip.Prefix{}, os.ErrInvalid
++	}
++	return prefix, nil
+ }
+ 
+ func writePrefix(writer varbin.Writer, prefix netip.Prefix) error {
+diff --git a/common/srs/ip_set.go b/common/srs/ip_set.go
+old mode 100644
+new mode 100755
+index 01def6b..76fa6dc
+--- a/common/srs/ip_set.go
++++ b/common/srs/ip_set.go
+@@ -5,7 +5,6 @@ import (
+ 	"io"
+ 	"net/netip"
+ 	"os"
+-	"unsafe"
+ 
+ 	M "github.com/sagernet/sing/common/metadata"
+ 	"github.com/sagernet/sing/common/varbin"
+@@ -36,7 +35,10 @@ func readIPSet(reader varbin.Reader) (*netipx.IPSet, error) {
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	mySet := &myIPSet{}
++	if length > maxSRSItems {
++		return nil, os.ErrInvalid
++	}
++	var builder netipx.IPSetBuilder
+ 	for range length {
+ 		var from, to netip.Addr
+ 		from, err = readIPSetAddr(reader)
+@@ -47,9 +49,12 @@ func readIPSet(reader varbin.Reader) (*netipx.IPSet, error) {
+ 		if err != nil {
+ 			return nil, err
+ 		}
+-		mySet.rr = append(mySet.rr, myIPRange{from: from, to: to})
++		if from.BitLen() != to.BitLen() || from.Compare(to) > 0 {
++			return nil, os.ErrInvalid
++		}
++		builder.AddRange(netipx.IPRangeFrom(from, to))
+ 	}
+-	return (*netipx.IPSet)(unsafe.Pointer(mySet)), nil
++	return builder.IPSet()
+ }
+ 
+ func readIPSetAddr(reader varbin.Reader) (netip.Addr, error) {
+@@ -73,13 +78,13 @@ func writeIPSet(writer varbin.Writer, set *netipx.IPSet) error {
+ 	if err != nil {
+ 		return err
+ 	}
+-	mySet := (*myIPSet)(unsafe.Pointer(set))
+-	err = binary.Write(writer, binary.BigEndian, uint64(len(mySet.rr)))
++	ranges := set.Ranges()
++	err = binary.Write(writer, binary.BigEndian, uint64(len(ranges)))
+ 	if err != nil {
+ 		return err
+ 	}
+-	for _, rr := range mySet.rr {
+-		fromBytes := rr.from.AsSlice()
++	for _, rr := range ranges {
++		fromBytes := rr.From().AsSlice()
+ 		_, err = varbin.WriteUvarint(writer, uint64(len(fromBytes)))
+ 		if err != nil {
+ 			return err
+@@ -88,7 +93,7 @@ func writeIPSet(writer varbin.Writer, set *netipx.IPSet) error {
+ 		if err != nil {
+ 			return err
+ 		}
+-		toBytes := rr.to.AsSlice()
++		toBytes := rr.To().AsSlice()
+ 		_, err = varbin.WriteUvarint(writer, uint64(len(toBytes)))
+ 		if err != nil {
+ 			return err
+diff --git a/common/tlsfragment/index.go b/common/tlsfragment/index.go
+old mode 100644
+new mode 100755
+index 411587f..d7010b5
+--- a/common/tlsfragment/index.go
++++ b/common/tlsfragment/index.go
+@@ -2,6 +2,7 @@ package tf
+ 
+ import (
+ 	"encoding/binary"
++	"strings"
+ )
+ 
+ const (
+@@ -99,7 +100,7 @@ func indexTLSServerNameFromExtensions(exs []byte) *MyServerName {
+ 	}
+ 	exsLen := uint16(exs[0])<<8 | uint16(exs[1])
+ 	exs = exs[extensionsHeaderLen:]
+-	if len(exs) < int(exsLen) {
++	if len(exs) != int(exsLen) {
+ 		return nil
+ 	}
+ 	for currentIndex := extensionsHeaderLen; len(exs) > 0; {
+@@ -123,7 +124,14 @@ func indexTLSServerNameFromExtensions(exs []byte) *MyServerName {
+ 				return nil
+ 			}
+ 			sniLen := uint16(sex[3])<<8 | uint16(sex[4])
++			if int(binary.BigEndian.Uint16(sex)) != len(sex)-2 || int(sniLen) != len(sex)-sniExtensionHeaderLen || sniLen == 0 {
++				return nil
++			}
+ 			sex = sex[sniExtensionHeaderLen:]
++			name := string(sex)
++			if strings.HasPrefix(name, ".") || strings.HasSuffix(name, ".") || strings.Contains(name, "..") {
++				return nil
++			}
+ 
+ 			return &MyServerName{
+ 				Index:      currentIndex + extensionHeaderLen + sniExtensionHeaderLen,
+diff --git a/dns/transport/https.go b/dns/transport/https.go
+old mode 100644
+new mode 100755
+index b50cfc9..df2248e
+--- a/dns/transport/https.go
++++ b/dns/transport/https.go
+@@ -247,21 +247,18 @@ func (t *HTTPSTransport) exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
+ 		return nil, E.New("unexpected status: ", response.Status)
+ 	}
+ 	var responseMessage mDNS.Msg
+-	if response.ContentLength > 0 {
+-		responseBuffer := buf.NewSize(int(response.ContentLength))
+-		defer responseBuffer.Release()
+-		_, err = responseBuffer.ReadFullFrom(response.Body, int(response.ContentLength))
+-		if err != nil {
+-			return nil, err
+-		}
+-		err = responseMessage.Unpack(responseBuffer.Bytes())
+-	} else {
+-		rawMessage, err = io.ReadAll(response.Body)
+-		if err != nil {
+-			return nil, err
+-		}
+-		err = responseMessage.Unpack(rawMessage)
++	if response.ContentLength > 65535 {
++		return nil, E.New("DNS response exceeds 65535 bytes")
++	}
++	rawMessage, err = io.ReadAll(io.LimitReader(response.Body, 65536))
++	if err != nil {
++		return nil, err
+ 	}
++	if len(rawMessage) > 65535 {
++		return nil, E.New("DNS response exceeds 65535 bytes")
++	}
++	err = responseMessage.Unpack(rawMessage)
++
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/dns/transport/quic/http3.go b/dns/transport/quic/http3.go
+old mode 100644
+new mode 100755
+index 228eafe..e4b4492
+--- a/dns/transport/quic/http3.go
++++ b/dns/transport/quic/http3.go
+@@ -195,21 +195,18 @@ func (t *HTTP3Transport) Exchange(ctx context.Context, message *mDNS.Msg) (*mDNS
+ 		return nil, E.New("unexpected status: ", response.Status)
+ 	}
+ 	var responseMessage mDNS.Msg
+-	if response.ContentLength > 0 {
+-		responseBuffer := buf.NewSize(int(response.ContentLength))
+-		defer responseBuffer.Release()
+-		_, err = responseBuffer.ReadFullFrom(response.Body, int(response.ContentLength))
+-		if err != nil {
+-			return nil, err
+-		}
+-		err = responseMessage.Unpack(responseBuffer.Bytes())
+-	} else {
+-		rawMessage, err = io.ReadAll(response.Body)
+-		if err != nil {
+-			return nil, err
+-		}
+-		err = responseMessage.Unpack(rawMessage)
++	if response.ContentLength > 65535 {
++		return nil, E.New("DNS response exceeds 65535 bytes")
++	}
++	rawMessage, err = io.ReadAll(io.LimitReader(response.Body, 65536))
++	if err != nil {
++		return nil, err
+ 	}
++	if len(rawMessage) > 65535 {
++		return nil, E.New("DNS response exceeds 65535 bytes")
++	}
++	err = responseMessage.Unpack(rawMessage)
++
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/dns/transport/udp.go b/dns/transport/udp.go
+old mode 100644
+new mode 100755
+index 7f5b13e..a6401c3
+--- a/dns/transport/udp.go
++++ b/dns/transport/udp.go
+@@ -73,8 +73,10 @@ func NewUDPRaw(logger logger.ContextLogger, adapter dns.TransportAdapter, dialer
+ 			}
+ 			return conn, nil
+ 		},
+-		write:    t.writeQuery,
+-		readNext: t.readResponse,
++		write:          t.writeQuery,
++		readNext:       t.readResponse,
++		retryReadError: true,
++		probeReuse:     true,
+ 	})
+ 	return t
+ }
+diff --git a/experimental/clashapi/cache.go b/experimental/clashapi/cache.go
+old mode 100644
+new mode 100755
+index 2132d02..5158b11
+--- a/experimental/clashapi/cache.go
++++ b/experimental/clashapi/cache.go
+@@ -20,16 +20,19 @@ func cacheRouter(ctx context.Context) http.Handler {
+ 
+ func flushFakeip(ctx context.Context) func(w http.ResponseWriter, r *http.Request) {
+ 	return func(w http.ResponseWriter, r *http.Request) {
+-		for _, transport := range service.FromContext[adapter.DNSTransportManager](ctx).Transports() {
+-			fakeIPTransport, isFakeIP := transport.(adapter.FakeIPTransport)
+-			if !isFakeIP {
+-				continue
+-			}
+-			err := fakeIPTransport.Store().Reset()
+-			if err != nil {
+-				render.Status(r, http.StatusInternalServerError)
+-				render.JSON(w, r, newError(err.Error()))
+-				return
++		manager := service.FromContext[adapter.DNSTransportManager](ctx)
++		if manager != nil {
++			for _, transport := range manager.Transports() {
++				fakeIPTransport, isFakeIP := transport.(adapter.FakeIPTransport)
++				if !isFakeIP {
++					continue
++				}
++				err := fakeIPTransport.Store().Reset()
++				if err != nil {
++					render.Status(r, http.StatusInternalServerError)
++					render.JSON(w, r, newError(err.Error()))
++					return
++				}
+ 			}
+ 		}
+ 		render.NoContent(w, r)
+diff --git a/experimental/clashapi/connections.go b/experimental/clashapi/connections.go
+old mode 100644
+new mode 100755
+index 2cf0a71..402facb
+--- a/experimental/clashapi/connections.go
++++ b/experimental/clashapi/connections.go
+@@ -104,6 +104,28 @@ func (c connectionObject) MarshalJSON() ([]byte, error) {
+ 	})
+ }
+ 
++const (
++	connectionIntervalDefault = time.Second
++	connectionIntervalMin     = 100 * time.Millisecond
++	connectionIntervalMax     = time.Minute
++)
++
++func parseConnectionInterval(raw string) (time.Duration, bool) {
++	if raw == "" {
++		return connectionIntervalDefault, true
++	}
++	intervalMillis, err := strconv.ParseInt(raw, 10, 64)
++	if err != nil {
++		return 0, false
++	}
++	minMillis := int64(connectionIntervalMin / time.Millisecond)
++	maxMillis := int64(connectionIntervalMax / time.Millisecond)
++	if intervalMillis < minMillis || intervalMillis > maxMillis {
++		return 0, false
++	}
++	return time.Duration(intervalMillis) * time.Millisecond, true
++}
++
+ func getConnections(ctx context.Context, trafficManager *trafficcontrol.Manager) func(w http.ResponseWriter, r *http.Request) {
+ 	return func(w http.ResponseWriter, r *http.Request) {
+ 		if r.Header.Get("Upgrade") != "websocket" {
+@@ -111,25 +133,19 @@ func getConnections(ctx context.Context, trafficManager *trafficcontrol.Manager)
+ 			return
+ 		}
+ 
++		interval, ok := parseConnectionInterval(r.URL.Query().Get("interval"))
++		if !ok {
++			render.Status(r, http.StatusBadRequest)
++			render.JSON(w, r, ErrBadRequest)
++			return
++		}
++
+ 		conn, _, _, err := ws.UpgradeHTTP(r, w)
+ 		if err != nil {
+ 			return
+ 		}
+ 		defer conn.Close()
+ 
+-		intervalStr := r.URL.Query().Get("interval")
+-		interval := 1000
+-		if intervalStr != "" {
+-			t, err := strconv.Atoi(intervalStr)
+-			if err != nil {
+-				render.Status(r, http.StatusBadRequest)
+-				render.JSON(w, r, ErrBadRequest)
+-				return
+-			}
+-
+-			interval = t
+-		}
+-
+ 		buf := &bytes.Buffer{}
+ 		sendSnapshot := func() error {
+ 			buf.Reset()
+@@ -144,7 +160,7 @@ func getConnections(ctx context.Context, trafficManager *trafficcontrol.Manager)
+ 			return
+ 		}
+ 
+-		tick := time.NewTicker(time.Millisecond * time.Duration(interval))
++		tick := time.NewTicker(interval)
+ 		defer tick.Stop()
+ 		for {
+ 			select {
+diff --git a/experimental/clashapi/server_resources.go b/experimental/clashapi/server_resources.go
+old mode 100644
+new mode 100755
+index 4eee509..8ffab8d
+--- a/experimental/clashapi/server_resources.go
++++ b/experimental/clashapi/server_resources.go
+@@ -7,12 +7,13 @@ import (
+ 	"io"
+ 	"net"
+ 	"net/http"
++	"os"
+ 	"path/filepath"
+ 	"strings"
++	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+ 	C "github.com/sagernet/sing-box/constant"
+-	"github.com/sagernet/sing/common"
+ 	E "github.com/sagernet/sing/common/exceptions"
+ 	M "github.com/sagernet/sing/common/metadata"
+ 	"github.com/sagernet/sing/common/ntp"
+@@ -35,7 +36,29 @@ func (s *Server) checkAndDownloadExternalUI() {
+ 	}
+ }
+ 
++const (
++	externalUIMaxDownload = 32 << 20
++	externalUIMaxExpanded = 128 << 20
++	externalUIMaxEntries  = 10000
++)
++
++// ponytail: infrequent UI updates share one slot; use per-directory slots only
++// if independent panel updates need to run concurrently.
++var externalUIUpdate = make(chan struct{}, 1)
++
+ func (s *Server) downloadExternalUI() error {
++	ctx, cancel := context.WithTimeout(s.ctx, time.Minute)
++	defer cancel()
++	select {
++	case externalUIUpdate <- struct{}{}:
++		defer func() { <-externalUIUpdate }()
++	case <-ctx.Done():
++		return ctx.Err()
++	}
++	if err := ctx.Err(); err != nil {
++		return err
++	}
++
+ 	var downloadURL string
+ 	if s.externalUIDownloadURL != "" {
+ 		downloadURL = s.externalUIDownloadURL
+@@ -56,8 +79,9 @@ func (s *Server) downloadExternalUI() error {
+ 	s.logger.Info("downloading external ui using outbound/", detour.Type(), "[", detour.Tag(), "]")
+ 	httpClient := &http.Client{
+ 		Transport: &http.Transport{
+-			ForceAttemptHTTP2:   true,
+-			TLSHandshakeTimeout: C.TCPTimeout,
++			ForceAttemptHTTP2:     true,
++			TLSHandshakeTimeout:   C.TCPTimeout,
++			ResponseHeaderTimeout: 15 * time.Second,
+ 			DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
+ 				return detour.DialContext(ctx, network, M.ParseSocksaddr(addr))
+ 			},
+@@ -68,7 +92,11 @@ func (s *Server) downloadExternalUI() error {
+ 		},
+ 	}
+ 	defer httpClient.CloseIdleConnections()
+-	response, err := httpClient.Get(downloadURL)
++	request, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
++	if err != nil {
++		return err
++	}
++	response, err := httpClient.Do(request)
+ 	if err != nil {
+ 		return err
+ 	}
+@@ -76,77 +104,155 @@ func (s *Server) downloadExternalUI() error {
+ 	if response.StatusCode != http.StatusOK {
+ 		return E.New("download external ui failed: ", response.Status)
+ 	}
+-	err = s.downloadZIP(response.Body, s.externalUI)
+-	if err != nil {
+-		removeAllInDirectory(s.ctx, s.externalUI)
++	if response.ContentLength > externalUIMaxDownload {
++		return E.New("external UI download exceeds size limit")
+ 	}
+-	return err
++	return s.downloadZIP(ctx, response.Body, s.externalUI)
+ }
+ 
+-func (s *Server) downloadZIP(body io.Reader, output string) error {
+-	tempFile, err := filemanager.CreateTemp(s.ctx, "external-ui.zip")
++func (s *Server) downloadZIP(ctx context.Context, body io.Reader, output string) error {
++	output = filepath.Clean(filemanager.BasePath(ctx, output))
++	if output == "." || output == string(filepath.Separator) {
++		return E.New("invalid external UI directory")
++	}
++	if err := filemanager.MkdirAll(ctx, filepath.Dir(output), 0o755); err != nil {
++		return err
++	}
++	stage, err := os.MkdirTemp(filepath.Dir(output), ".anybox-ui-")
+ 	if err != nil {
+ 		return err
+ 	}
+-	defer filemanager.Remove(s.ctx, tempFile.Name())
+-	_, err = io.Copy(tempFile, body)
+-	tempFile.Close()
++	keepStage := false
++	defer func() {
++		if !keepStage {
++			_ = os.RemoveAll(stage)
++		}
++	}()
++	if err = filemanager.Chown(ctx, stage); err != nil {
++		return err
++	}
++	tempFile, err := os.Create(filepath.Join(stage, "download.zip"))
+ 	if err != nil {
+ 		return err
+ 	}
++	n, copyErr := io.Copy(tempFile, io.LimitReader(body, externalUIMaxDownload+1))
++	closeErr := tempFile.Close()
++	if copyErr != nil {
++		return copyErr
++	}
++	if closeErr != nil {
++		return closeErr
++	}
++	if n > externalUIMaxDownload {
++		return E.New("external UI download exceeds size limit")
++	}
++	if err = ctx.Err(); err != nil {
++		return err
++	}
+ 	reader, err := zip.OpenReader(tempFile.Name())
+ 	if err != nil {
+ 		return err
+ 	}
+ 	defer reader.Close()
++	if len(reader.File) == 0 || len(reader.File) > externalUIMaxEntries {
++		return E.New("invalid external UI entry count")
++	}
++	var expanded uint64
++	for _, file := range reader.File {
++		name := strings.TrimSuffix(file.Name, "/")
++		if !filepath.IsLocal(name) || strings.Contains(name, "\\") || filepath.ToSlash(filepath.Clean(name)) != name {
++			return E.New("invalid external UI archive path")
++		}
++		if !file.Mode().IsRegular() && !file.FileInfo().IsDir() {
++			return E.New("unsupported external UI entry type")
++		}
++		if file.UncompressedSize64 > externalUIMaxExpanded-expanded {
++			return E.New("external UI expanded size exceeds limit")
++		}
++		expanded += file.UncompressedSize64
++	}
+ 	trimDir := zipIsInSingleDirectory(reader.File)
++	extracted := filepath.Join(stage, "new")
++	if err = filemanager.Mkdir(ctx, extracted, 0o755); err != nil {
++		return err
++	}
+ 	for _, file := range reader.File {
++		if err = ctx.Err(); err != nil {
++			return err
++		}
+ 		if file.FileInfo().IsDir() {
+ 			continue
+ 		}
+-		pathElements := strings.Split(file.Name, "/")
++		name := file.Name
+ 		if trimDir {
+-			pathElements = pathElements[1:]
++			_, name, _ = strings.Cut(name, "/")
+ 		}
+-		relativePath := filepath.Join(pathElements...)
++		relativePath := filepath.FromSlash(name)
+ 		if !filepath.IsLocal(relativePath) {
+ 			return E.New("invalid external UI archive entry: ", file.Name)
+ 		}
+-		savePath := filepath.Join(output, relativePath)
+-		err = filemanager.MkdirAll(s.ctx, filepath.Dir(savePath), 0o755)
+-		if err != nil {
++		target := filepath.Join(extracted, relativePath)
++		if err = filemanager.MkdirAll(ctx, filepath.Dir(target), 0o755); err != nil {
+ 			return err
+ 		}
+-		err = downloadZIPEntry(s.ctx, file, savePath)
+-		if err != nil {
++		if err = downloadZIPEntry(ctx, file, target); err != nil {
++			return err
++		}
++	}
++	index, err := os.Stat(filepath.Join(extracted, "index.html"))
++	if err != nil || !index.Mode().IsRegular() {
++		return E.New("external UI index.html missing")
++	}
++	if err = ctx.Err(); err != nil {
++		return err
++	}
++	previous := filepath.Join(stage, "old")
++	hasPrevious := false
++	if info, statErr := os.Lstat(output); statErr == nil {
++		if !info.IsDir() {
++			return E.New("external UI target is not a directory")
++		}
++		if err = filemanager.Rename(ctx, output, previous); err != nil {
+ 			return err
+ 		}
++		hasPrevious = true
++	} else if !os.IsNotExist(statErr) {
++		return statErr
++	}
++	if err = filemanager.Rename(ctx, extracted, output); err != nil {
++		if hasPrevious {
++			if restoreErr := filemanager.Rename(ctx, previous, output); restoreErr != nil {
++				keepStage = true
++				return E.Cause(E.Errors(err, restoreErr), "external UI rollback failed; previous panel retained at ", previous)
++			}
++		}
++		return err
+ 	}
+ 	return nil
+ }
+ 
+ func downloadZIPEntry(ctx context.Context, zipFile *zip.File, savePath string) error {
+-	saveFile, err := filemanager.Create(ctx, savePath)
+-	if err != nil {
+-		return err
+-	}
+-	defer saveFile.Close()
+ 	reader, err := zipFile.Open()
+ 	if err != nil {
+ 		return err
+ 	}
+ 	defer reader.Close()
+-	return common.Error(io.Copy(saveFile, reader))
+-}
+-
+-func removeAllInDirectory(ctx context.Context, directory string) {
+-	dirEntries, err := filemanager.ReadDir(ctx, directory)
++	saveFile, err := filemanager.OpenFile(ctx, savePath, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o644)
+ 	if err != nil {
+-		return
++		return err
+ 	}
+-	for _, dirEntry := range dirEntries {
+-		filemanager.RemoveAll(ctx, filepath.Join(directory, dirEntry.Name()))
++	n, copyErr := io.Copy(saveFile, io.LimitReader(reader, int64(zipFile.UncompressedSize64)+1))
++	closeErr := saveFile.Close()
++	if copyErr != nil {
++		return copyErr
+ 	}
++	if closeErr != nil {
++		return closeErr
++	}
++	if uint64(n) != zipFile.UncompressedSize64 {
++		return E.New("external UI entry size mismatch")
++	}
++	return nil
+ }
+ 
+ func zipIsInSingleDirectory(files []*zip.File) bool {
+@@ -155,13 +261,13 @@ func zipIsInSingleDirectory(files []*zip.File) bool {
+ 		if file.FileInfo().IsDir() {
+ 			continue
+ 		}
+-		pathElements := strings.Split(file.Name, "/")
+-		if len(pathElements) < 2 {
++		directory, _, found := strings.Cut(file.Name, "/")
++		if !found {
+ 			return false
+ 		}
+ 		if singleDirectory == "" {
+-			singleDirectory = pathElements[0]
+-		} else if singleDirectory != pathElements[0] {
++			singleDirectory = directory
++		} else if singleDirectory != directory {
+ 			return false
+ 		}
+ 	}
+diff --git a/protocol/hysteria/quic.go b/protocol/hysteria/quic.go
+old mode 100644
+new mode 100755
+index 5d6e039..a814850
+--- a/protocol/hysteria/quic.go
++++ b/protocol/hysteria/quic.go
+@@ -17,13 +17,14 @@ func buildBaseQUICOptions(options option.QUICOptions) qtls.QUICOptions {
+ 	}
+ }
+ 
++// Legacy recv_window_conn means a proxied stream, not the QUIC connection.
+ func buildInboundQUICOptions(options option.HysteriaInboundOptions) qtls.QUICOptions {
+ 	quicOptions := buildBaseQUICOptions(options.QUICOptions)
+-	if quicOptions.ConnectionReceiveWindow == 0 {
+-		quicOptions.ConnectionReceiveWindow = options.ReceiveWindowConn //nolint:staticcheck
+-	}
+ 	if quicOptions.StreamReceiveWindow == 0 {
+-		quicOptions.StreamReceiveWindow = options.ReceiveWindowClient //nolint:staticcheck
++		quicOptions.StreamReceiveWindow = options.ReceiveWindowConn //nolint:staticcheck
++	}
++	if quicOptions.ConnectionReceiveWindow == 0 {
++		quicOptions.ConnectionReceiveWindow = options.ReceiveWindowClient //nolint:staticcheck
+ 	}
+ 	if quicOptions.MaxConcurrentStreams == 0 {
+ 		quicOptions.MaxConcurrentStreams = options.MaxConnClient //nolint:staticcheck
+@@ -36,11 +37,11 @@ func buildInboundQUICOptions(options option.HysteriaInboundOptions) qtls.QUICOpt
+ 
+ func buildOutboundQUICOptions(options option.HysteriaOutboundOptions) qtls.QUICOptions {
+ 	quicOptions := buildBaseQUICOptions(options.QUICOptions)
+-	if quicOptions.ConnectionReceiveWindow == 0 {
+-		quicOptions.ConnectionReceiveWindow = options.ReceiveWindowConn //nolint:staticcheck
+-	}
+ 	if quicOptions.StreamReceiveWindow == 0 {
+-		quicOptions.StreamReceiveWindow = options.ReceiveWindow //nolint:staticcheck
++		quicOptions.StreamReceiveWindow = options.ReceiveWindowConn //nolint:staticcheck
++	}
++	if quicOptions.ConnectionReceiveWindow == 0 {
++		quicOptions.ConnectionReceiveWindow = options.ReceiveWindow //nolint:staticcheck
+ 	}
+ 	if !quicOptions.DisablePathMTUDiscovery {
+ 		quicOptions.DisablePathMTUDiscovery = options.DisableMTUDiscovery //nolint:staticcheck
+diff --git a/protocol/shadowsocks/outbound.go b/protocol/shadowsocks/outbound.go
+old mode 100644
+new mode 100755
+index 08f16c1..4d84f06
+--- a/protocol/shadowsocks/outbound.go
++++ b/protocol/shadowsocks/outbound.go
+@@ -138,6 +138,7 @@ func (h *Outbound) InterfaceUpdated(ctx context.Context) {
+ 	if h.multiplexDialer != nil {
+ 		h.multiplexDialer.Reset()
+ 	}
++	common.Close(h.plugin)
+ }
+ 
+ func (h *Outbound) SetKeepIdleConnections(keep bool) {
+@@ -159,6 +160,11 @@ func (h *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	if h.multiplexDialer != nil {
+ 		scope.Add(h.multiplexDialer.Close)
+ 	}
++	if h.plugin != nil {
++		scope.Add(func() error {
++			return common.Close(h.plugin)
++		})
++	}
+ 	return nil
+ }
+ 
+diff --git a/protocol/ssh/outbound.go b/protocol/ssh/outbound.go
+old mode 100644
+new mode 100755
+index f91615c..8748fb7
+--- a/protocol/ssh/outbound.go
++++ b/protocol/ssh/outbound.go
+@@ -54,6 +54,7 @@ type Outbound struct {
+ 	clientAccess      sync.Mutex
+ 	clientConn        net.Conn
+ 	client            *ssh.Client
++	closed            bool
+ 	streams           int
+ 	closeIdle         bool
+ }
+@@ -135,6 +136,9 @@ func randomVersion() string {
+ func (s *Outbound) connect(ctx context.Context) (client *ssh.Client, err error) {
+ 	s.clientAccess.Lock()
+ 	defer s.clientAccess.Unlock()
++	if s.closed {
++		return nil, net.ErrClosed
++	}
+ 
+ 	if s.client != nil {
+ 		s.streams++
+@@ -197,7 +201,7 @@ func (s *Outbound) connect(ctx context.Context) (client *ssh.Client, err error)
+ 	s.client = client
+ 	s.streams = 1
+ 
+-	go func() {
++	go func(client *ssh.Client, conn net.Conn) {
+ 		client.Wait()
+ 		conn.Close()
+ 		s.clientAccess.Lock()
+@@ -206,13 +210,28 @@ func (s *Outbound) connect(ctx context.Context) (client *ssh.Client, err error)
+ 			s.clientConn = nil
+ 		}
+ 		s.clientAccess.Unlock()
+-	}()
++	}(client, conn)
+ 
+ 	return client, nil
+ }
+ 
+ func (s *Outbound) InterfaceUpdated(ctx context.Context) {
+-	common.Close(s.clientConn)
++	s.clientAccess.Lock()
++	conn := s.clientConn
++	s.client = nil
++	s.clientConn = nil
++	s.clientAccess.Unlock()
++	common.Close(conn)
++}
++
++func (s *Outbound) Close() error {
++	s.clientAccess.Lock()
++	s.closed = true
++	conn := s.clientConn
++	s.client = nil
++	s.clientConn = nil
++	s.clientAccess.Unlock()
++	return common.Close(conn)
+ }
+ 
+ func (s *Outbound) MultiplexEnabled() bool {
+@@ -263,9 +282,7 @@ func (s *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 	if stage != adapter.StartStateInitialize {
+ 		return nil
+ 	}
+-	scope.Add(func() error {
+-		return common.Close(s.clientConn)
+-	})
++	scope.Add(s.Close)
+ 	return nil
+ }
+ 
+diff --git a/protocol/tor/outbound.go b/protocol/tor/outbound.go
+old mode 100644
+new mode 100755
+index 798fd19..d26e249
+--- a/protocol/tor/outbound.go
++++ b/protocol/tor/outbound.go
+@@ -171,8 +171,6 @@ func (t *Outbound) configure(controlConn *control.Conn, events chan<- control.Ev
+ 	proxyUsername := t.proxy.Username()
+ 	proxyPassword := t.proxy.Password()
+ 	t.logger.Trace("created upstream proxy at ", proxyPort)
+-	t.logger.Trace("upstream proxy username ", proxyUsername)
+-	t.logger.Trace("upstream proxy password ", proxyPassword)
+ 	confOptions := []*control.KeyVal{
+ 		control.NewKeyVal("Socks5Proxy", proxyPort),
+ 		control.NewKeyVal("Socks5ProxyUsername", proxyUsername),
+diff --git a/protocol/vless/outbound.go b/protocol/vless/outbound.go
+old mode 100644
+new mode 100755
+index b3cbaf0..8df8207
+--- a/protocol/vless/outbound.go
++++ b/protocol/vless/outbound.go
+@@ -214,6 +214,7 @@ func (h *vlessDialer) DialContext(ctx context.Context, network string, destinati
+ 			return h.client.DialEarlyXUDPPacketConn(conn, destination)
+ 		} else if h.packetAddr {
+ 			if destination.IsDomain() {
++				conn.Close()
+ 				return nil, E.New("packetaddr: domain destination is not supported")
+ 			}
+ 			packetConn, err := h.client.DialEarlyPacketConn(conn, M.Socksaddr{Fqdn: packetaddr.SeqPacketMagicAddress})
+@@ -251,6 +252,7 @@ func (h *vlessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr)
+ 		return h.client.DialEarlyXUDPPacketConn(conn, destination)
+ 	} else if h.packetAddr {
+ 		if destination.IsDomain() {
++			conn.Close()
+ 			return nil, E.New("packetaddr: domain destination is not supported")
+ 		}
+ 		conn, err := h.client.DialEarlyPacketConn(conn, M.Socksaddr{Fqdn: packetaddr.SeqPacketMagicAddress})
+diff --git a/protocol/vmess/outbound.go b/protocol/vmess/outbound.go
+old mode 100644
+new mode 100755
+index f104867..923acca
+--- a/protocol/vmess/outbound.go
++++ b/protocol/vmess/outbound.go
+@@ -244,6 +244,7 @@ func (h *vmessDialer) ListenPacket(ctx context.Context, destination M.Socksaddr)
+ 	}
+ 	if h.packetAddr {
+ 		if destination.IsDomain() {
++			conn.Close()
+ 			return nil, E.New("packetaddr: domain destination is not supported")
+ 		}
+ 		return packetaddr.NewConn(h.client.DialEarlyPacketConn(conn, M.Socksaddr{Fqdn: packetaddr.SeqPacketMagicAddress}), destination), nil
+diff --git a/route/rule/rule_action.go b/route/rule/rule_action.go
+old mode 100644
+new mode 100755
+index 39fe55a..ff132cf
+--- a/route/rule/rule_action.go
++++ b/route/rule/rule_action.go
+@@ -442,6 +442,10 @@ func (r *RuleActionReject) Error(ctx context.Context) error {
+ 	r.dropCounter = common.Filter(r.dropCounter, func(t time.Time) bool {
+ 		return timeNow.Sub(t) <= 30*time.Second
+ 	})
++	if len(r.dropCounter) == 51 {
++		copy(r.dropCounter, r.dropCounter[1:])
++		r.dropCounter = r.dropCounter[:50]
++	}
+ 	r.dropCounter = append(r.dropCounter, timeNow)
+ 	if len(r.dropCounter) > 50 {
+ 		if ctx != nil {
+diff --git a/transport/simple-obfs/http.go b/transport/simple-obfs/http.go
+old mode 100644
+new mode 100755
+index df38768..e92307e
+--- a/transport/simple-obfs/http.go
++++ b/transport/simple-obfs/http.go
+@@ -1,15 +1,13 @@
+ package obfs
+ 
+ import (
++	"bufio"
+ 	"bytes"
+ 	"encoding/base64"
+ 	"fmt"
+-	"io"
+ 	"math/rand"
+ 	"net"
+ 	"net/http"
+-
+-	B "github.com/sagernet/sing/common/buf"
+ )
+ 
+ // HTTPObfs is shadowsocks http simple-obfs implementation
+@@ -17,47 +15,38 @@ type HTTPObfs struct {
+ 	net.Conn
+ 	host          string
+ 	port          string
+-	buf           []byte
+-	offset        int
++	reader        *bufio.Reader
+ 	firstRequest  bool
+ 	firstResponse bool
+ }
+ 
+ func (ho *HTTPObfs) Read(b []byte) (int, error) {
+-	if ho.buf != nil {
+-		n := copy(b, ho.buf[ho.offset:])
+-		ho.offset += n
+-		if ho.offset == len(ho.buf) {
+-			B.Put(ho.buf)
+-			ho.buf = nil
+-		}
+-		return n, nil
++	if len(b) == 0 {
++		return 0, nil
++	}
++	if ho.reader == nil {
++		ho.reader = bufio.NewReader(ho.Conn)
+ 	}
+-
+ 	if ho.firstResponse {
+-		buf := B.Get(B.BufferSize)
+-		n, err := ho.Conn.Read(buf)
+-		if err != nil {
+-			B.Put(buf)
+-			return 0, err
+-		}
+-		idx := bytes.Index(buf[:n], []byte("\r\n\r\n"))
+-		if idx == -1 {
+-			B.Put(buf)
+-			return 0, io.EOF
++		var marker uint32
++		for count := 0; ; count++ {
++			if count >= 16384 {
++				ho.Conn.Close()
++				return 0, fmt.Errorf("obfs response headers too large")
++			}
++			value, err := ho.reader.ReadByte()
++			if err != nil {
++				ho.Conn.Close()
++				return 0, err
++			}
++			marker = marker<<8 | uint32(value)
++			if marker == 0x0d0a0d0a {
++				break
++			}
+ 		}
+ 		ho.firstResponse = false
+-		length := n - (idx + 4)
+-		n = copy(b, buf[idx+4:n])
+-		if length > n {
+-			ho.buf = buf[:idx+4+length]
+-			ho.offset = idx + 4 + n
+-		} else {
+-			B.Put(buf)
+-		}
+-		return n, nil
+ 	}
+-	return ho.Conn.Read(b)
++	return ho.reader.Read(b)
+ }
+ 
+ func (ho *HTTPObfs) Write(b []byte) (int, error) {
+diff --git a/transport/simple-obfs/tls.go b/transport/simple-obfs/tls.go
+old mode 100644
+new mode 100755
+index 9656481..9f6f751
+--- a/transport/simple-obfs/tls.go
++++ b/transport/simple-obfs/tls.go
+@@ -40,7 +40,7 @@ func (to *TLSObfs) read(b []byte, discardN int) (int, error) {
+ 	sizeBuf := make([]byte, 2)
+ 	_, err = io.ReadFull(to.Conn, sizeBuf)
+ 	if err != nil {
+-		return 0, nil
++		return 0, err
+ 	}
+ 
+ 	length := int(binary.BigEndian.Uint16(sizeBuf))
+diff --git a/transport/sip003/v2ray.go b/transport/sip003/v2ray.go
+old mode 100644
+new mode 100755
+index f35e265..e118c38
+--- a/transport/sip003/v2ray.go
++++ b/transport/sip003/v2ray.go
+@@ -92,7 +92,7 @@ func newV2RayPlugin(ctx context.Context, pluginOpts Args, router adapter.Router,
+ 		return nil, E.New("v2ray-plugin: unknown mode: " + mode)
+ 	}
+ 
+-	transport, err := v2ray.NewClientTransport(context.Background(), dialer, serverAddr, transportOptions, tlsClient)
++	transport, err := v2ray.NewClientTransport(ctx, dialer, serverAddr, transportOptions, tlsClient)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+diff --git a/transport/trojan/service.go b/transport/trojan/service.go
+old mode 100644
+new mode 100755
+index 7f1803b..63f9537
+--- a/transport/trojan/service.go
++++ b/transport/trojan/service.go
+@@ -3,6 +3,7 @@ package trojan
+ import (
+ 	"context"
+ 	"encoding/binary"
++	"io"
+ 	"net"
+ 
+ 	"github.com/sagernet/sing/common/auth"
+@@ -61,11 +62,12 @@ func (s *Service[K]) UpdateUsers(userList []K, passwordList []string) error {
+ 
+ func (s *Service[K]) NewConnection(ctx context.Context, conn net.Conn, source M.Socksaddr, onClose N.CloseHandlerFunc) error {
+ 	var key [KeyLength]byte
+-	n, err := conn.Read(key[:])
++	n, err := io.ReadFull(conn, key[:])
+ 	if err != nil {
++		if n > 0 {
++			return s.fallback(ctx, conn, source, key[:n], err, onClose)
++		}
+ 		return err
+-	} else if n != KeyLength {
+-		return s.fallback(ctx, conn, source, key[:n], E.New("bad request size"), onClose)
+ 	}
+ 
+ 	if user, loaded := s.keys[key]; loaded {
+diff --git a/transport/v2raygrpclite/conn.go b/transport/v2raygrpclite/conn.go
+index 06302b3..b647906 100644
+--- a/transport/v2raygrpclite/conn.go
++++ b/transport/v2raygrpclite/conn.go
+@@ -4,6 +4,7 @@ import (
+ 	std_bufio "bufio"
+ 	"context"
+ 	"encoding/binary"
++	"fmt"
+ 	"io"
+ 	"net"
+ 	"net/http"
+@@ -108,5 +109,8 @@ func (c *GunConn) read(b []byte) (n int, err error) {
+ 	}
+ 
++	if c.readRemaining > 16<<20 {
++		return 0, fmt.Errorf("gRPC frame exceeds 16 MiB")
++	}
+ 	n, err = c.reader.Read(b)
+ 	c.readRemaining -= uint64(n)
+ 	return
+diff --git a/transport/v2raygrpclite/server.go b/transport/v2raygrpclite/server.go
+old mode 100644
+new mode 100755
+index 6dd04ce..c3ab050
+--- a/transport/v2raygrpclite/server.go
++++ b/transport/v2raygrpclite/server.go
+@@ -47,8 +47,13 @@ func NewServer(ctx context.Context, logger logger.ContextLogger, options option.
+ 			IdleTimeout: time.Duration(options.IdleTimeout),
+ 		},
+ 	}
++	if server.h2Server.IdleTimeout <= 0 {
++		server.h2Server.IdleTimeout = 2 * time.Minute
++	}
+ 	server.httpServer = &http.Server{
+-		Handler: server,
++		ReadHeaderTimeout: 10 * time.Second,
++		IdleTimeout:       2 * time.Minute,
++		Handler:           server,
+ 		BaseContext: func(net.Listener) context.Context {
+ 			return ctx
+ 		},
+diff --git a/transport/v2raywebsocket/client.go b/transport/v2raywebsocket/client.go
+old mode 100644
+new mode 100755
+index c5f4f94..d280c06
+--- a/transport/v2raywebsocket/client.go
++++ b/transport/v2raywebsocket/client.go
+@@ -87,6 +87,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
+ }
+ 
+ func (c *Client) upgrade(ctx context.Context, conn net.Conn, requestURL *url.URL, headers http.Header) (*WebsocketConn, error) {
++	headers = headers.Clone()
+ 	var protocols []string
+ 	protocolHeader := headers.Get("Sec-WebSocket-Protocol")
+ 	if protocolHeader != "" {
+diff --git a/transport/wireguard/client_bind.go b/transport/wireguard/client_bind.go
+old mode 100644
+new mode 100755
+index fa9d382..b124d3a
+--- a/transport/wireguard/client_bind.go
++++ b/transport/wireguard/client_bind.go
+@@ -27,6 +27,7 @@ type ClientBind struct {
+ 	dialer              N.Dialer
+ 	reservedAccess      sync.RWMutex
+ 	reservedForEndpoint map[netip.AddrPort][3]uint8
++	bindAccess          sync.Mutex
+ 	connAccess          sync.Mutex
+ 	conn                atomic.Pointer[wireConn]
+ 	done                chan struct{}
+@@ -47,6 +48,14 @@ func NewClientBind(ctx context.Context, logger logger.Logger, dialer N.Dialer, d
+ }
+ 
+ func (c *ClientBind) connect() (*wireConn, error) {
++	c.bindAccess.Lock()
++	bindCtx, done := c.bindCtx, c.done
++	c.bindAccess.Unlock()
++	select {
++	case <-done:
++		return nil, net.ErrClosed
++	default:
++	}
+ 	serverConn := c.conn.Load()
+ 	if serverConn != nil {
+ 		select {
+@@ -58,10 +67,13 @@ func (c *ClientBind) connect() (*wireConn, error) {
+ 	c.connAccess.Lock()
+ 	defer c.connAccess.Unlock()
+ 	select {
+-	case <-c.done:
++	case <-done:
+ 		return nil, net.ErrClosed
+ 	default:
+ 	}
++	if bindCtx == nil {
++		return nil, net.ErrClosed
++	}
+ 	serverConn = c.conn.Load()
+ 	if serverConn != nil {
+ 		select {
+@@ -70,7 +82,7 @@ func (c *ClientBind) connect() (*wireConn, error) {
+ 			return serverConn, nil
+ 		}
+ 	}
+-	udpConn, err := c.dialer.ListenPacket(c.bindCtx, c.destination)
++	udpConn, err := c.dialer.ListenPacket(bindCtx, c.destination)
+ 	if err != nil {
+ 		return nil, err
+ 	}
+@@ -83,6 +95,11 @@ func (c *ClientBind) connect() (*wireConn, error) {
+ }
+ 
+ func (c *ClientBind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err error) {
++	c.bindAccess.Lock()
++	defer c.bindAccess.Unlock()
++	if c.bindDone != nil {
++		c.bindDone()
++	}
+ 	select {
+ 	case <-c.done:
+ 		c.done = make(chan struct{})
+@@ -96,7 +113,7 @@ func (c *ClientBind) receive(packets [][]byte, sizes []int, eps []conn.Endpoint)
+ 	udpConn, err := c.connect()
+ 	if err != nil {
+ 		select {
+-		case <-c.done:
++		case <-c.doneChannel():
+ 			return
+ 		default:
+ 		}
+@@ -112,7 +129,7 @@ func (c *ClientBind) receive(packets [][]byte, sizes []int, eps []conn.Endpoint)
+ 	if err != nil {
+ 		udpConn.Close()
+ 		select {
+-		case <-c.done:
++		case <-c.doneChannel():
+ 		default:
+ 			c.logger.Error(E.Cause(err, "read packet"))
+ 			err = nil
+@@ -129,7 +146,14 @@ func (c *ClientBind) receive(packets [][]byte, sizes []int, eps []conn.Endpoint)
+ 	return
+ }
+ 
++func (c *ClientBind) doneChannel() <-chan struct{} {
++	c.bindAccess.Lock()
++	defer c.bindAccess.Unlock()
++	return c.done
++}
++
+ func (c *ClientBind) Close() error {
++	c.bindAccess.Lock()
+ 	select {
+ 	case <-c.done:
+ 	default:
+@@ -137,11 +161,14 @@ func (c *ClientBind) Close() error {
+ 	}
+ 	if c.bindDone != nil {
+ 		c.bindDone()
++		c.bindDone = nil
+ 	}
++	c.bindCtx = nil
++	c.bindAccess.Unlock()
+ 	c.connAccess.Lock()
+-	defer c.connAccess.Unlock()
+-	common.Close(common.PtrOrNil(c.conn.Load()))
+-	return nil
++	connection := c.conn.Swap(nil)
++	c.connAccess.Unlock()
++	return common.Close(common.PtrOrNil(connection))
+ }
+ 
+ func (c *ClientBind) SetMark(mark uint32) error {

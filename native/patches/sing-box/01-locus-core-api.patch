@@ -1,0 +1,1228 @@
+diff --git a/adapter/network.go b/adapter/network.go
+old mode 100644
+new mode 100755
+index 2ef2c5d..e28bd4c
+--- a/adapter/network.go
++++ b/adapter/network.go
+@@ -39,6 +39,7 @@ type NetworkManager interface {
+ }
+ 
+ type NetworkOptions struct {
++	TCPConcurrent        *bool
+ 	BindInterface        string
+ 	RoutingMark          uint32
+ 	DomainResolver       string
+diff --git a/box.go b/box.go
+old mode 100644
+new mode 100755
+index 91cfa7d..18ec926
+--- a/box.go
++++ b/box.go
+@@ -143,6 +143,9 @@ func New(options Options) (*Box, error) {
+ 
+ 	ctx = pause.WithDefaultManager(ctx)
+ 	experimentalOptions := common.PtrValueOrDefault(options.Experimental)
++	if experimentalOptions.UnifiedDelay != nil {
++		ctx = urltest.WithUnifiedDelay(ctx, *experimentalOptions.UnifiedDelay)
++	}
+ 	debugOptions := common.PtrValueOrDefault(experimentalOptions.Debug)
+ 	err := checkDebugOptions(debugOptions)
+ 	if err != nil {
+diff --git a/common/dialer/default.go b/common/dialer/default.go
+old mode 100644
+new mode 100755
+index cadc34f..ffe1855
+--- a/common/dialer/default.go
++++ b/common/dialer/default.go
+@@ -33,6 +33,7 @@ var (
+ )
+ 
+ type DefaultDialer struct {
++	tcpConcurrent          *bool
+ 	dialer4                tfo.Dialer
+ 	dialer6                tfo.Dialer
+ 	udpDialer4             net.Dialer
+@@ -242,6 +243,12 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
+ 	tcpDialer4 := tfo.Dialer{Dialer: dialer4, DisableTFO: !options.TCPFastOpen}
+ 	tcpDialer6 := tfo.Dialer{Dialer: dialer6, DisableTFO: !options.TCPFastOpen}
+ 	defaultDialer := &DefaultDialer{
++		tcpConcurrent: func() *bool {
++			if networkManager != nil {
++				return networkManager.DefaultOptions().TCPConcurrent
++			}
++			return nil
++		}(),
+ 		dialer4:                tcpDialer4,
+ 		dialer6:                tcpDialer6,
+ 		udpDialer4:             udpDialer4,
+@@ -268,6 +275,8 @@ func NewDefault(ctx context.Context, options option.DialerOptions) (*DefaultDial
+ 	return defaultDialer, nil
+ }
+ 
++func (d *DefaultDialer) TCPConcurrent() *bool { return d.tcpConcurrent }
++
+ func setMarkWrapper(networkManager adapter.NetworkManager, mark uint32, isDefault bool) control.Func {
+ 	if networkManager == nil {
+ 		return control.RoutingMark(mark)
+diff --git a/common/dialer/resolve.go b/common/dialer/resolve.go
+old mode 100644
+new mode 100755
+index 0dd36af..b6aa3cb
+--- a/common/dialer/resolve.go
++++ b/common/dialer/resolve.go
+@@ -34,6 +34,7 @@ type resolveDialer struct {
+ 	router        adapter.DNSRouter
+ 	dialer        N.Dialer
+ 	parallel      bool
++	tcpConcurrent *bool
+ 	server        string
+ 	initOnce      sync.Once
+ 	initErr       error
+@@ -42,6 +43,10 @@ type resolveDialer struct {
+ }
+ 
+ func NewResolveDialer(ctx context.Context, dialer N.Dialer, parallel bool, server string, queryOptions adapter.DNSQueryOptions, fallbackDelay time.Duration) ResolveDialer {
++	var tcpConcurrent *bool
++	if manager := service.FromContext[adapter.NetworkManager](ctx); manager != nil {
++		tcpConcurrent = manager.DefaultOptions().TCPConcurrent
++	}
+ 	if parallelDialer, isParallel := dialer.(ParallelNetworkDialer); isParallel {
+ 		return &resolveParallelNetworkDialer{
+ 			resolveDialer{
+@@ -49,6 +54,7 @@ func NewResolveDialer(ctx context.Context, dialer N.Dialer, parallel bool, serve
+ 				router:        service.FromContext[adapter.DNSRouter](ctx),
+ 				dialer:        dialer,
+ 				parallel:      parallel,
++				tcpConcurrent: tcpConcurrent,
+ 				server:        server,
+ 				queryOptions:  queryOptions,
+ 				fallbackDelay: fallbackDelay,
+@@ -61,6 +67,7 @@ func NewResolveDialer(ctx context.Context, dialer N.Dialer, parallel bool, serve
+ 		router:        service.FromContext[adapter.DNSRouter](ctx),
+ 		dialer:        dialer,
+ 		parallel:      parallel,
++		tcpConcurrent: tcpConcurrent,
+ 		server:        server,
+ 		queryOptions:  queryOptions,
+ 		fallbackDelay: fallbackDelay,
+@@ -72,6 +79,8 @@ type resolveParallelNetworkDialer struct {
+ 	dialer ParallelNetworkDialer
+ }
+ 
++func (d *resolveDialer) TCPConcurrent() *bool { return d.tcpConcurrent }
++
+ func (d *resolveDialer) initialize() error {
+ 	d.initOnce.Do(d.initServer)
+ 	return d.initErr
+@@ -102,6 +111,12 @@ func (d *resolveDialer) DialContext(ctx context.Context, network string, destina
+ 	if err != nil {
+ 		return nil, err
+ 	}
++	if N.NetworkName(network) == N.NetworkTCP && d.tcpConcurrent != nil {
++		if *d.tcpConcurrent {
++			return dialConcurrentTCP(ctx, d.dialer, network, destination, addresses)
++		}
++		return N.DialSerial(ctx, d.dialer, network, destination, addresses)
++	}
+ 	if d.parallel {
+ 		return N.DialParallel(ctx, d.dialer, network, destination, addresses, addresses[0].Is6(), d.fallbackDelay)
+ 	} else {
+@@ -171,6 +186,23 @@ func (d *resolveParallelNetworkDialer) DialParallelNetwork(ctx context.Context,
+ 	if fallbackDelay == 0 {
+ 		fallbackDelay = d.fallbackDelay
+ 	}
++	if N.NetworkName(network) == N.NetworkTCP && d.tcpConcurrent != nil && len(destinationAddresses) > 1 {
++		if *d.tcpConcurrent {
++			wrapper := parallelNetworkTCPDialer{ParallelNetworkDialer: d.dialer, strategy: func(ctx context.Context, network string, address M.Socksaddr) (net.Conn, error) {
++				return d.dialer.DialParallelNetwork(ctx, network, destination, []netip.Addr{address.Addr}, strategy, fallbackDelay)
++			}}
++			return dialConcurrentTCP(ctx, wrapper, network, destination, destinationAddresses)
++		}
++		var errors []error
++		for _, address := range destinationAddresses {
++			conn, err := d.dialer.DialParallelNetwork(ctx, network, destination, []netip.Addr{address}, strategy, fallbackDelay)
++			if err == nil {
++				return conn, nil
++			}
++			errors = append(errors, err)
++		}
++		return nil, E.Errors(errors...)
++	}
+ 	if d.parallel || len(destinationAddresses) <= 1 {
+ 		return d.dialer.DialParallelNetwork(ctx, network, destination, destinationAddresses, strategy, fallbackDelay)
+ 	}
+diff --git a/common/dialer/tcp_concurrent.go b/common/dialer/tcp_concurrent.go
+new file mode 100755
+index 0000000..9182b0c
+--- /dev/null
++++ b/common/dialer/tcp_concurrent.go
+@@ -0,0 +1,65 @@
++package dialer
++
++import (
++	"context"
++	"errors"
++	"net"
++	"net/netip"
++
++	M "github.com/sagernet/sing/common/metadata"
++	N "github.com/sagernet/sing/common/network"
++)
++
++// Race resolved TCP addresses on the existing dialer, preserving its socket
++// protection, interface binding and detour. Late successful losers are closed.
++func dialConcurrentTCP(ctx context.Context, dialer N.Dialer, network string, destination M.Socksaddr, addresses []netip.Addr) (net.Conn, error) {
++	ctx, cancel := context.WithCancel(ctx)
++	defer cancel()
++	type result struct {
++		conn net.Conn
++		err  error
++	}
++	results := make(chan result)
++	returned := make(chan struct{})
++	defer close(returned)
++	for _, address := range addresses {
++		go func(address netip.Addr) {
++			conn, err := dialer.DialContext(ctx, network, M.SocksaddrFrom(address, destination.Port))
++			select {
++			case results <- result{conn, err}:
++			case <-returned:
++				if conn != nil {
++					_ = conn.Close()
++				}
++			}
++		}(address)
++	}
++	var errs []error
++	for range addresses {
++		select {
++		case res := <-results:
++			if res.err == nil {
++				return res.conn, nil
++			}
++			if res.conn != nil {
++				_ = res.conn.Close()
++			}
++			errs = append(errs, res.err)
++		case <-ctx.Done():
++			return nil, ctx.Err()
++		}
++	}
++	if len(errs) == 0 {
++		return nil, net.ErrClosed
++	}
++	return nil, errors.Join(errs...)
++}
++
++type parallelNetworkTCPDialer struct {
++	ParallelNetworkDialer
++	strategy func(context.Context, string, M.Socksaddr) (net.Conn, error)
++}
++
++func (d parallelNetworkTCPDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
++	return d.strategy(ctx, network, destination)
++}
+diff --git a/common/urltest/unified.go b/common/urltest/unified.go
+new file mode 100755
+index 0000000..7d2e329
+--- /dev/null
++++ b/common/urltest/unified.go
+@@ -0,0 +1,160 @@
++package urltest
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"io"
++	"net/http"
++	"net/http/httptrace"
++	"slices"
++	"sync/atomic"
++	"time"
++)
++
++type unifiedDelayKey struct{}
++
++// ErrUnifiedConnectionNotReused is returned when unified delay mode is enabled
++// but the second probe did not reuse the warmed connection.
++var ErrUnifiedConnectionNotReused = errors.New("unified delay: connection not reused")
++
++// DelayMeasurement captures both warm-up and reused-connection probe timing for diagnostics.
++type DelayMeasurement struct {
++	LatencyMs   int32
++	FirstMs     int32
++	SecondMs    int32
++	Samples     []int32
++	Reused      bool
++	FirstClosed bool
++	Unified     bool
++}
++
++const unifiedTargetSamples = 3
++
++// Policy belongs to a box/request context, never a process-wide switch: test
++// instances and the running VPN may have different settings during a reload.
++func WithUnifiedDelay(ctx context.Context, enabled bool) context.Context {
++	return context.WithValue(ctx, unifiedDelayKey{}, enabled)
++}
++
++func UnifiedDelayPolicy(ctx context.Context) (bool, bool) {
++	value, ok := ctx.Value(unifiedDelayKey{}).(bool)
++	return value, ok
++}
++
++// MeasureDelay uses the same deadline for warm-up and measurement. When unified
++// is enabled, the second probe must succeed on a reused connection; timeout,
++// failure, or redial returns an error instead of silently falling back to cold
++// handshake latency.
++func MeasureDelay(ctx context.Context, client *http.Client, request *http.Request, unified bool) (int32, error) {
++	result, err := MeasureDelayDetail(ctx, client, request, unified)
++	return result.LatencyMs, err
++}
++
++func MeasureDelayDetail(ctx context.Context, client *http.Client, request *http.Request, unified bool) (DelayMeasurement, error) {
++	result := DelayMeasurement{Unified: unified}
++	request = request.Clone(ctx)
++	started := time.Now()
++	resp, err := client.Do(request)
++	if err != nil {
++		return result, err
++	}
++	_, copyErr := io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
++	_ = resp.Body.Close()
++	if copyErr != nil {
++		return result, copyErr
++	}
++	if resp.StatusCode >= 500 {
++		return result, fmt.Errorf("HTTP error %d", resp.StatusCode)
++	}
++	first := time.Since(started)
++	result.FirstMs = clampPositiveMs(first)
++	result.FirstClosed = resp.Close
++	measured := first
++	if unified && !resp.Close {
++		if err := ctx.Err(); err != nil {
++			return result, err
++		}
++		samples := make([]int32, 0, unifiedTargetSamples)
++		for sampleIndex := 0; sampleIndex < unifiedTargetSamples; sampleIndex++ {
++			if sampleIndex > 0 {
++				if deadline, ok := ctx.Deadline(); ok {
++					remaining := time.Until(deadline)
++					budgetNeeded := time.Duration(samples[0])*time.Millisecond*2 + 40*time.Millisecond
++					if remaining <= budgetNeeded {
++						break
++					}
++				}
++				if ctx.Err() != nil {
++					break
++				}
++			}
++			var reused atomic.Bool
++			trace := &httptrace.ClientTrace{GotConn: func(info httptrace.GotConnInfo) { reused.Store(info.Reused) }}
++			probeReq := request.Clone(httptrace.WithClientTrace(ctx, trace))
++			started = time.Now()
++			resp, err = client.Do(probeReq)
++			if err != nil {
++				if sampleIndex == 0 {
++					return result, err
++				}
++				break
++			}
++			_, copyErr = io.Copy(io.Discard, io.LimitReader(resp.Body, 65536))
++			_ = resp.Body.Close()
++			if copyErr != nil {
++				if sampleIndex == 0 {
++					return result, copyErr
++				}
++				break
++			}
++			if resp.StatusCode >= 500 {
++				if sampleIndex == 0 {
++					return result, fmt.Errorf("HTTP error %d", resp.StatusCode)
++				}
++				break
++			}
++			sampleDuration := time.Since(started)
++			sampleReused := reused.Load()
++			if sampleIndex == 0 {
++				result.SecondMs = clampPositiveMs(sampleDuration)
++				result.Reused = sampleReused
++				if !sampleReused {
++					return result, ErrUnifiedConnectionNotReused
++				}
++			} else if !sampleReused {
++				break
++			}
++			samples = append(samples, clampPositiveMs(sampleDuration))
++			if resp.Close {
++				break
++			}
++		}
++		result.Samples = samples
++		result.LatencyMs = medianInt32(samples)
++		return result, nil
++	}
++	result.LatencyMs = clampPositiveMs(measured)
++	return result, nil
++}
++
++func medianInt32(values []int32) int32 {
++	if len(values) == 0 {
++		return 0
++	}
++	sorted := slices.Clone(values)
++	slices.Sort(sorted)
++	mid := len(sorted) / 2
++	if len(sorted)%2 == 1 {
++		return sorted[mid]
++	}
++	return (sorted[mid-1] + sorted[mid]) / 2
++}
++
++func clampPositiveMs(d time.Duration) int32 {
++	ms := int32(d.Milliseconds())
++	if ms <= 0 {
++		return 1
++	}
++	return ms
++}
+diff --git a/common/urltest/urltest.go b/common/urltest/urltest.go
+old mode 100644
+new mode 100755
+index 73cf13c..2d8e165
+--- a/common/urltest/urltest.go
++++ b/common/urltest/urltest.go
+@@ -91,6 +91,38 @@ func (s *HistoryStorage) Close() error {
+ }
+ 
+ func URLTest(ctx context.Context, link string, detour N.Dialer) (uint16, error) {
++	if unified, configured := UnifiedDelayPolicy(ctx); configured {
++		ctx, cancel := context.WithTimeout(ctx, 4*time.Second)
++		defer cancel()
++		if link == "" {
++			link = "https://www.gstatic.com/generate_204"
++		}
++		transport := &http.Transport{
++			DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
++				return detour.DialContext(ctx, network, M.ParseSocksaddr(address))
++			},
++			TLSClientConfig: &tls.Config{
++				Time:       ntp.TimeFuncFromContext(ctx),
++				RootCAs:    adapter.RootPoolFromContext(ctx),
++				NextProtos: []string{"h2", "http/1.1"},
++			},
++			ForceAttemptHTTP2: true,
++			DisableKeepAlives: false,
++			MaxIdleConns:      5,
++			IdleConnTimeout:   10 * time.Second,
++		}
++		defer transport.CloseIdleConnections()
++		client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
++		request, err := http.NewRequestWithContext(ctx, http.MethodHead, link, nil)
++		if err != nil {
++			return 0, err
++		}
++		delay, err := MeasureDelay(ctx, client, request, unified)
++		if delay > 65535 {
++			delay = 65535
++		}
++		return uint16(delay), err
++	}
+ 	multiplexOutbound, isMultiplexOutbound := common.Cast[adapter.OutboundWithMultiplex](detour)
+ 	if isMultiplexOutbound && multiplexOutbound.MultiplexEnabled() {
+ 		warmContext := adapter.ContextWithKeepSession(ctx)
+diff --git a/dns/transport/fakeip/store.go b/dns/transport/fakeip/store.go
+old mode 100644
+new mode 100755
+index 01f2f15..81f02cb
+--- a/dns/transport/fakeip/store.go
++++ b/dns/transport/fakeip/store.go
+@@ -50,6 +50,7 @@ func NewStore(ctx context.Context, logger logger.Logger, inet4Range netip.Prefix
+ }
+ 
+ func newAddressPool(addressRange netip.Prefix) addressPool {
++	addressRange = addressRange.Masked()
+ 	pool := addressPool{
+ 		addressRange: addressRange,
+ 	}
+@@ -96,6 +97,12 @@ func (p *addressPool) resetReservation() {
+ }
+ 
+ func (s *Store) Start() error {
++	if s.inet4.addressRange.IsValid() && (!s.inet4.addressRange.Addr().Is4() || s.inet4.addressRange.Bits() > 30) {
++		return E.New("invalid or insufficient IPv4 FakeIP range")
++	}
++	if s.inet6.addressRange.IsValid() && (!s.inet6.addressRange.Addr().Is6() || s.inet6.addressRange.Addr().Is4In6() || s.inet6.addressRange.Bits() > 126) {
++		return E.New("invalid or insufficient IPv6 FakeIP range")
++	}
+ 	var storage adapter.FakeIPStorage
+ 	cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
+ 	if cacheFile != nil && cacheFile.StoreFakeIP() {
+@@ -115,7 +122,16 @@ func (s *Store) Start() error {
+ 		if s.inet6.addressRange.IsValid() {
+ 			s.inet6.current = s.inet6.addressRange.Addr().Next()
+ 		}
+-		_ = storage.FakeIPReset()
++		if err := storage.FakeIPReset(); err != nil {
++			return E.Cause(err, "reset FakeIP cache")
++		}
++	}
++	// Persist ranges before issuing the first address, including after a reset.
++	if err := storage.FakeIPSaveMetadata(&adapter.FakeIPMetadata{
++		Inet4Range: s.inet4.addressRange, Inet6Range: s.inet6.addressRange,
++		Inet4Current: s.inet4.current, Inet6Current: s.inet6.current,
++	}); err != nil {
++		return E.Cause(err, "save FakeIP metadata")
+ 	}
+ 	s.inet4.reservedEnd = s.inet4.current
+ 	s.inet6.reservedEnd = s.inet6.current
+@@ -144,15 +160,16 @@ func (s *Store) Close() error {
+ }
+ 
+ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
+-	if address, loaded := s.storage.FakeIPLoadDomain(domain, isIPv6); loaded {
+-		return address, nil
+-	}
+-
+ 	s.addressAccess.Lock()
+ 	defer s.addressAccess.Unlock()
+-
+-	// Double-check after acquiring lock
+-	if address, loaded := s.storage.FakeIPLoadDomain(domain, isIPv6); loaded {
++	if s.storage == nil {
++		return netip.Addr{}, E.New("FakeIP store is not started")
++	}
++	prefix := s.inet4.addressRange
++	if isIPv6 {
++		prefix = s.inet6.addressRange
++	}
++	if address, loaded := s.storage.FakeIPLoadDomain(domain, isIPv6); loaded && prefix.Contains(address) {
+ 		return address, nil
+ 	}
+ 
+@@ -193,7 +210,7 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
+ 	pool.current = pool.next(pool.current)
+ 	err := s.storage.FakeIPStore(pool.current, domain)
+ 	if err != nil {
+-		s.logger.Warn("save FakeIP cache: ", err)
++		return netip.Addr{}, E.Cause(err, "save FakeIP cache")
+ 	}
+ 	return pool.current, nil
+ }
+@@ -205,7 +222,24 @@ func (s *Store) Lookup(address netip.Addr) (string, bool) {
+ func (s *Store) Reset() error {
+ 	s.addressAccess.Lock()
+ 	defer s.addressAccess.Unlock()
++	if s.storage == nil {
++		return E.New("FakeIP store is not started")
++	}
+ 	s.inet4.resetReservation()
+ 	s.inet6.resetReservation()
+-	return s.storage.FakeIPReset()
++	if err := s.storage.FakeIPReset(); err != nil {
++		return err
++	}
++	if s.inet4.addressRange.IsValid() {
++		s.inet4.current = s.inet4.addressRange.Addr().Next()
++	}
++	if s.inet6.addressRange.IsValid() {
++		s.inet6.current = s.inet6.addressRange.Addr().Next()
++	}
++	s.inet4.reservedEnd = s.inet4.current
++	s.inet6.reservedEnd = s.inet6.current
++	return s.storage.FakeIPSaveMetadata(&adapter.FakeIPMetadata{
++		Inet4Range: s.inet4.addressRange, Inet6Range: s.inet6.addressRange,
++		Inet4Current: s.inet4.current, Inet6Current: s.inet6.current,
++	})
+ }
+diff --git a/experimental/cachefile/fakeip.go b/experimental/cachefile/fakeip.go
+old mode 100644
+new mode 100755
+index bbc722e..82d591c
+--- a/experimental/cachefile/fakeip.go
++++ b/experimental/cachefile/fakeip.go
+@@ -121,6 +121,26 @@ func (c *CacheFile) FakeIPStore(address netip.Addr, domain string) error {
+ 		if err != nil {
+ 			return err
+ 		}
++		// Commit the allocation cursor with its mapping. Android may kill the
++		// process before Close or the former delayed metadata timer runs.
++		if raw := bucket.Get(keyMetadata); len(raw) != 0 {
++			var metadata adapter.FakeIPMetadata
++			if err := metadata.UnmarshalBinary(raw); err != nil {
++				return err
++			}
++			if address.Is4() {
++				metadata.Inet4Current = address
++			} else {
++				metadata.Inet6Current = address
++			}
++			encoded, err := metadata.MarshalBinary()
++			if err != nil {
++				return err
++			}
++			if err := bucket.Put(keyMetadata, encoded); err != nil {
++				return err
++			}
++		}
+ 		oldDomain := bucket.Get(address.AsSlice())
+ 		err = bucket.Put(address.AsSlice(), []byte(domain))
+ 		if err != nil {
+diff --git a/experimental/clashapi/proxies.go b/experimental/clashapi/proxies.go
+old mode 100644
+new mode 100755
+index fd8a6e2..cc1ae25
+--- a/experimental/clashapi/proxies.go
++++ b/experimental/clashapi/proxies.go
+@@ -5,7 +5,6 @@ import (
+ 	"net/http"
+ 	"sort"
+ 	"strconv"
+-	"strings"
+ 	"time"
+ 
+ 	"github.com/sagernet/sing-box/adapter"
+@@ -216,9 +215,6 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request)
+ 	return func(w http.ResponseWriter, r *http.Request) {
+ 		query := r.URL.Query()
+ 		url := query.Get("url")
+-		if strings.HasPrefix(url, "http://") {
+-			url = ""
+-		}
+ 		timeout, err := strconv.ParseInt(query.Get("timeout"), 10, 16)
+ 		if err != nil {
+ 			render.Status(r, http.StatusBadRequest)
+@@ -229,6 +225,9 @@ func getProxyDelay(server *Server) func(w http.ResponseWriter, r *http.Request)
+ 		proxy := r.Context().Value(CtxKeyProxy).(adapter.Outbound)
+ 		ctx, cancel := context.WithTimeout(context.Background(), time.Millisecond*time.Duration(timeout))
+ 		defer cancel()
++		if unified, configured := urltest.UnifiedDelayPolicy(server.ctx); configured {
++			ctx = urltest.WithUnifiedDelay(ctx, unified)
++		}
+ 
+ 		delay, err := urltest.URLTest(ctx, url, proxy)
+ 		defer func() {
+diff --git a/option/experimental.go b/option/experimental.go
+old mode 100644
+new mode 100755
+index 5cf6f51..5bedbe8
+--- a/option/experimental.go
++++ b/option/experimental.go
+@@ -3,10 +3,11 @@ package option
+ import "github.com/sagernet/sing/common/json/badoption"
+ 
+ type ExperimentalOptions struct {
+-	CacheFile *CacheFileOptions `json:"cache_file,omitempty"`
+-	ClashAPI  *ClashAPIOptions  `json:"clash_api,omitempty"`
+-	V2RayAPI  *V2RayAPIOptions  `json:"v2ray_api,omitempty"`
+-	Debug     *DebugOptions     `json:"debug,omitempty"`
++	UnifiedDelay *bool             `json:"unified_delay,omitempty"`
++	CacheFile    *CacheFileOptions `json:"cache_file,omitempty"`
++	ClashAPI     *ClashAPIOptions  `json:"clash_api,omitempty"`
++	V2RayAPI     *V2RayAPIOptions  `json:"v2ray_api,omitempty"`
++	Debug        *DebugOptions     `json:"debug,omitempty"`
+ }
+ 
+ type CacheFileOptions struct {
+diff --git a/option/group.go b/option/group.go
+old mode 100644
+new mode 100755
+index bc0c07e..a0a6961
+--- a/option/group.go
++++ b/option/group.go
+@@ -3,12 +3,14 @@ package option
+ import "github.com/sagernet/sing/common/json/badoption"
+ 
+ type SelectorOutboundOptions struct {
++	RestoreCache              *bool    `json:"restore_cache,omitempty"`
+ 	Outbounds                 []string `json:"outbounds" reference:"outbound"`
+ 	Default                   string   `json:"default,omitempty" reference:"outbound"`
+ 	InterruptExistConnections bool     `json:"interrupt_exist_connections,omitempty"`
+ }
+ 
+ type URLTestOutboundOptions struct {
++	ManagedTest               bool               `json:"managed_test,omitempty"`
+ 	Outbounds                 []string           `json:"outbounds" reference:"outbound"`
+ 	URL                       string             `json:"url,omitempty"`
+ 	Interval                  badoption.Duration `json:"interval,omitempty"`
+diff --git a/option/route.go b/option/route.go
+old mode 100644
+new mode 100755
+index 39f3cfb..9d84038
+--- a/option/route.go
++++ b/option/route.go
+@@ -21,6 +21,7 @@ type RouteOptions struct {
+ 	DefaultFallbackNetworkType badoption.Listable[InterfaceType] `json:"default_fallback_network_type,omitempty"`
+ 	DefaultFallbackDelay       badoption.Duration                `json:"default_fallback_delay,omitempty"`
+ 	DefaultHTTPClient          string                            `json:"default_http_client,omitempty"`
++	TCPConcurrent              *bool                             `json:"tcp_concurrent,omitempty"`
+ }
+ 
+ type GeoIPOptions struct {
+diff --git a/protocol/group/boottime_linux.go b/protocol/group/boottime_linux.go
+new file mode 100755
+index 0000000..aca05b6
+--- /dev/null
++++ b/protocol/group/boottime_linux.go
+@@ -0,0 +1,19 @@
++//go:build linux
++
++package group
++
++import (
++	"time"
++
++	"golang.org/x/sys/unix"
++)
++
++var fallbackOrigin = time.Now()
++
++func elapsedBootTime() time.Duration {
++	var ts unix.Timespec
++	if err := unix.ClockGettime(unix.CLOCK_BOOTTIME, &ts); err == nil {
++		return time.Duration(ts.Sec)*time.Second + time.Duration(ts.Nsec)*time.Nanosecond
++	}
++	return time.Since(fallbackOrigin)
++}
+diff --git a/protocol/group/boottime_other.go b/protocol/group/boottime_other.go
+new file mode 100755
+index 0000000..a071069
+--- /dev/null
++++ b/protocol/group/boottime_other.go
+@@ -0,0 +1,11 @@
++//go:build !linux
++
++package group
++
++import "time"
++
++var fallbackOrigin = time.Now()
++
++func elapsedBootTime() time.Duration {
++	return time.Since(fallbackOrigin)
++}
+diff --git a/protocol/group/selector.go b/protocol/group/selector.go
+old mode 100644
+new mode 100755
+index 6bfd106..0e35b98
+--- a/protocol/group/selector.go
++++ b/protocol/group/selector.go
+@@ -36,6 +36,7 @@ type Selector struct {
+ 	logger                       logger.ContextLogger
+ 	tags                         []string
+ 	defaultTag                   string
++	restoreCache                 bool
+ 	outbounds                    map[string]adapter.Outbound
+ 	selected                     common.TypedValue[adapter.Outbound]
+ 	history                      *urltest.HistoryStorage
+@@ -51,6 +52,7 @@ func NewSelector(ctx context.Context, router adapter.Router, logger log.ContextL
+ 		logger:                       logger,
+ 		tags:                         options.Outbounds,
+ 		defaultTag:                   options.Default,
++		restoreCache:                 options.RestoreCache == nil || *options.RestoreCache,
+ 		outbounds:                    make(map[string]adapter.Outbound),
+ 		history:                      service.PtrFromContext[urltest.HistoryStorage](ctx),
+ 		interruptGroup:               interrupt.NewGroup(),
+@@ -90,7 +92,7 @@ func (s *Selector) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 		s.outbounds[tag] = detour
+ 	}
+ 
+-	if s.Tag() != "" {
++	if s.restoreCache && s.Tag() != "" {
+ 		cacheFile := service.FromContext[adapter.CacheFile](s.ctx)
+ 		if cacheFile != nil {
+ 			selected := cacheFile.LoadSelected(s.Tag())
+diff --git a/protocol/group/urltest.go b/protocol/group/urltest.go
+old mode 100644
+new mode 100755
+index f4063a0..6afe964
+--- a/protocol/group/urltest.go
++++ b/protocol/group/urltest.go
+@@ -2,6 +2,7 @@ package group
+ 
+ import (
+ 	"context"
++	"fmt"
+ 	"io"
+ 	"maps"
+ 	"net"
+@@ -49,6 +50,7 @@ type URLTest struct {
+ 	group                        *URLTestGroup
+ 	checkAccess                  sync.Mutex
+ 	interruptExternalConnections bool
++	managedTest                  bool
+ }
+ 
+ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options option.URLTestOutboundOptions) (adapter.Outbound, error) {
+@@ -63,6 +65,7 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
+ 		tolerance:                    options.Tolerance,
+ 		idleTimeout:                  time.Duration(options.IdleTimeout),
+ 		interruptExternalConnections: options.InterruptExistConnections,
++		managedTest:                  options.ManagedTest,
+ 	}
+ 	if len(outbound.tags) == 0 {
+ 		return nil, E.New("missing tags")
+@@ -93,6 +96,7 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+ 		if err != nil {
+ 			return err
+ 		}
++		group.managedTest = s.managedTest
+ 		s.group = group
+ 	case adapter.StartStateStarted:
+ 		s.group.PostStart()
+@@ -118,6 +122,15 @@ func (s *URLTest) Selected(network string) adapter.Outbound {
+ 	return outbound
+ }
+ 
++func (s *URLTest) Now() string {
++	if s.group.selectedOutboundTCP.Load() != nil {
++		return s.group.selectedOutboundTCP.Load().Tag()
++	} else if s.group.selectedOutboundUDP.Load() != nil {
++		return s.group.selectedOutboundUDP.Load().Tag()
++	}
++	return ""
++}
++
+ func (s *URLTest) AttachConnection(closer io.Closer) func() {
+ 	s.group.Touch()
+ 	return s.group.interruptGroup.Add(closer, true)
+@@ -156,7 +169,7 @@ func (s *URLTest) PerformUpdateCheck() {
+ 
+ func (s *URLTest) InterfaceUpdated(ctx context.Context) {
+ 	group := s.group
+-	if group == nil {
++	if group == nil || group.managedTest {
+ 		return
+ 	}
+ 	if group.pause.IsDevicePaused() || group.pause.IsNetworkPaused() {
+@@ -246,6 +259,14 @@ type URLTestGroup struct {
+ 	started                      atomic.Bool
+ 	closed                       atomic.Bool
+ 	lastActive                   common.TypedValue[time.Time]
++	lastActiveNs                 atomic.Int64
++	lastRoundAt                  atomic.Int64
++	roundSeq                     atomic.Uint64
++	roundStartMs                 atomic.Int64
++	roundDurationMs              atomic.Int64
++	roundSuccess                 atomic.Int32
++	roundTotal                   atomic.Int32
++	managedTest                  bool
+ }
+ 
+ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManager, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, tolerance uint16, idleTimeout time.Duration, interruptExternalConnections bool) (*URLTestGroup, error) {
+@@ -283,6 +304,10 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
+ }
+ 
+ func (g *URLTestGroup) PostStart() {
++	g.lastActiveNs.Store(int64(elapsedBootTime()))
++	if g.managedTest {
++		return
++	}
+ 	g.access.Lock()
+ 	defer g.access.Unlock()
+ 	g.started.Store(true)
+@@ -291,7 +316,8 @@ func (g *URLTestGroup) PostStart() {
+ }
+ 
+ func (g *URLTestGroup) Touch() {
+-	if !g.started.Load() {
++	g.lastActiveNs.Store(int64(elapsedBootTime()))
++	if g.managedTest || !g.started.Load() {
+ 		return
+ 	}
+ 	g.access.Lock()
+@@ -326,6 +352,15 @@ func (g *URLTestGroup) Close() error {
+ }
+ 
+ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
++	if g.managedTest {
++		var selected adapter.Outbound
++		if network == N.NetworkTCP {
++			selected = g.selectedOutboundTCP.Load()
++		} else if network == N.NetworkUDP {
++			selected = g.selectedOutboundUDP.Load()
++		}
++		return selected, selected != nil
++	}
+ 	var minDelay uint16
+ 	var minOutbound adapter.Outbound
+ 	var selectedOutbound adapter.Outbound
+@@ -401,14 +436,119 @@ func (g *URLTestGroup) URLTest(ctx context.Context) (map[string]uint16, error) {
+ }
+ 
+ func (g *URLTestGroup) urlTest(ctx context.Context, force bool) (map[string]uint16, error) {
++	result, _, err := g.urlTestRound(ctx, force)
++	return result, err
++}
++
++func countLeafOutbounds(outboundManager adapter.OutboundManager, outbounds []adapter.Outbound, seen map[string]bool) int {
++	total := 0
++	for _, detour := range outbounds {
++		if detour == nil {
++			continue
++		}
++		tag := detour.Tag()
++		if seen[tag] {
++			continue
++		}
++		seen[tag] = true
++		switch nested := detour.(type) {
++		case *URLTest:
++			if nested.group != nil {
++				total += countLeafOutbounds(outboundManager, nested.group.outbounds, seen)
++			}
++		case adapter.OutboundGroup:
++			members := common.FilterNotNil(common.Map(nested.All(), func(it string) adapter.Outbound {
++				member, _ := outboundManager.Outbound(it)
++				return member
++			}))
++			total += countLeafOutbounds(outboundManager, members, seen)
++		default:
++			total++
++		}
++	}
++	return total
++}
++
++func (g *URLTestGroup) urlTestRound(ctx context.Context, force bool) (map[string]uint16, bool, error) {
++	if g.managedTest {
++		return make(map[string]uint16), false, nil
++	}
++	if unified, configured := urltest.UnifiedDelayPolicy(g.ctx); configured {
++		ctx = urltest.WithUnifiedDelay(ctx, unified)
++	}
+ 	if g.checking.Swap(true) {
+-		return make(map[string]uint16), nil
++		return make(map[string]uint16), false, nil
+ 	}
+ 	defer g.checking.Store(false)
++	startBoot := elapsedBootTime()
+ 	result := urlTestOutbounds(ctx, g.outbound, g.history, g.logger, g.outbounds, g.link, g.interval, force)
+ 	g.performUpdateCheck()
+ 	g.history.NotifyUpdated()
+-	return result, nil
++	endBoot := elapsedBootTime()
++	durationMs := (endBoot - startBoot).Milliseconds()
++	if durationMs < 0 {
++		durationMs = 0
++	}
++	total := countLeafOutbounds(g.outbound, g.outbounds, make(map[string]bool))
++	success := 0
++	for _, delay := range result {
++		if delay > 0 {
++			success++
++		}
++	}
++	if success > total {
++		total = success
++	}
++	g.access.Lock()
++	g.lastRoundAt.Store(int64(endBoot))
++	g.roundStartMs.Store(startBoot.Milliseconds())
++	g.roundDurationMs.Store(durationMs)
++	g.roundSuccess.Store(int32(success))
++	g.roundTotal.Store(int32(total))
++	g.roundSeq.Add(1)
++	g.access.Unlock()
++	return result, true, nil
++}
++
++func (g *URLTestGroup) idleFor() time.Duration {
++	last := g.lastActiveNs.Load()
++	if last <= 0 {
++		return 0
++	}
++	idle := elapsedBootTime() - time.Duration(last)
++	if idle < 0 {
++		return 0
++	}
++	return idle
++}
++
++func (g *URLTestGroup) dueIn() time.Duration {
++	if g.checking.Load() {
++		return g.interval
++	}
++	last := g.lastRoundAt.Load()
++	if last <= 0 {
++		return 0
++	}
++	elapsed := elapsedBootTime() - time.Duration(last)
++	if elapsed >= g.interval {
++		return 0
++	}
++	return g.interval - elapsed
++}
++
++func (g *URLTestGroup) urlTestIfDue(ctx context.Context, idleLimit time.Duration) bool {
++	if g.managedTest {
++		return false
++	}
++	if idleLimit > 0 && g.idleFor() > idleLimit {
++		return false
++	}
++	if g.dueIn() > 0 {
++		return false
++	}
++	_, ran, err := g.urlTestRound(ctx, true)
++	return ran && err == nil
+ }
+ 
+ type urlTestResult struct {
+@@ -437,7 +577,7 @@ func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
+ }
+ 
+ func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
+-	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](10))
++	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](6))
+ 	testBatch := &urlTestBatch{
+ 		ctx:      ctx,
+ 		outbound: outboundManager,
+@@ -450,7 +590,13 @@ func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
+ 	}
+ 	testBatch.test(outbounds, link, interval, force)
+ 	b.Wait()
+-	history.UpdateURLTestHistory(testBatch.stored, testBatch.deleted)
++	// Only evict failed node history when at least one outbound succeeded in this round,
++	// avoiding wiping all cached delays on a transient full-network blip.
++	var deleted []string
++	if len(testBatch.result) > 0 {
++		deleted = testBatch.deleted
++	}
++	history.UpdateURLTestHistory(testBatch.stored, deleted)
+ 	for _, outboundGroup := range testBatch.groups {
+ 		groupHistory := history.LoadURLTestHistory(RealTag(outboundGroup, N.NetworkTCP))
+ 		if groupHistory != nil {
+@@ -491,18 +637,24 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval
+ 			}
+ 			b.checked[tag] = true
+ 			b.batch.Go(tag, func() (any, error) {
+-				testCtx, cancel := context.WithTimeout(b.ctx, C.TCPTimeout)
+-				defer cancel()
+-				testChan := make(chan urlTestResult, 1)
+-				go func() {
+-					delay, testErr := urltest.URLTest(testCtx, link, detour)
+-					testChan <- urlTestResult{delay, testErr}
+-				}()
+-				var testResult urlTestResult
+-				select {
+-				case testResult = <-testChan:
+-				case <-testCtx.Done():
+-					testResult.err = testCtx.Err()
++				runProbe := func() urlTestResult {
++					testCtx, cancel := context.WithTimeout(b.ctx, C.TCPTimeout)
++					defer cancel()
++					testChan := make(chan urlTestResult, 1)
++					go func() {
++						delay, testErr := urltest.URLTest(testCtx, link, detour)
++						testChan <- urlTestResult{delay, testErr}
++					}()
++					select {
++					case res := <-testChan:
++						return res
++					case <-testCtx.Done():
++						return urlTestResult{err: testCtx.Err()}
++					}
++				}
++				testResult := runProbe()
++				if testResult.err != nil && b.ctx.Err() == nil {
++					testResult = runProbe()
+ 				}
+ 				if testResult.err != nil {
+ 					if b.ctx.Err() != nil {
+@@ -529,6 +681,9 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval
+ }
+ 
+ func (g *URLTestGroup) performUpdateCheck() bool {
++	if g.managedTest {
++		return false
++	}
+ 	g.updateAccess.Lock()
+ 	defer g.updateAccess.Unlock()
+ 	var (
+@@ -536,7 +691,7 @@ func (g *URLTestGroup) performUpdateCheck() bool {
+ 		selected bool
+ 	)
+ 	selectedOutboundTCP := g.selectedOutboundTCP.Load()
+-	if outbound, _ := g.Select(N.NetworkTCP); outbound != nil && outbound != selectedOutboundTCP {
++	if outbound, exists := g.Select(N.NetworkTCP); outbound != nil && (selectedOutboundTCP == nil || (exists && outbound != selectedOutboundTCP)) {
+ 		if selectedOutboundTCP != nil {
+ 			updated = true
+ 		}
+@@ -544,7 +699,7 @@ func (g *URLTestGroup) performUpdateCheck() bool {
+ 		selected = true
+ 	}
+ 	selectedOutboundUDP := g.selectedOutboundUDP.Load()
+-	if outbound, _ := g.Select(N.NetworkUDP); outbound != nil && outbound != selectedOutboundUDP {
++	if outbound, exists := g.Select(N.NetworkUDP); outbound != nil && (selectedOutboundUDP == nil || (exists && outbound != selectedOutboundUDP)) {
+ 		if selectedOutboundUDP != nil {
+ 			updated = true
+ 		}
+@@ -556,3 +711,151 @@ func (g *URLTestGroup) performUpdateCheck() bool {
+ 	}
+ 	return selected
+ }
++
++// ApplyTestResults stores this round's delays for the given member tags (0 means
++// failed) and makes the strictly fastest successful member the active choice,
++// with no tolerance. TCP and UDP are chosen separately among members that
++// support that network, so an UDP-less member never becomes the UDP choice.
++// Members not named in results are ignored, and a network without any
++// successful result keeps its current choice. It returns the TCP choice, or
++// the UDP choice when TCP is unchanged and has no success, or "" if nothing
++// succeeded.
++func (g *URLTestGroup) ApplyTestResults(results map[string]uint16) string {
++	return g.applyTestResults(results, 0)
++}
++
++func (g *URLTestGroup) ApplyAutoTestResults(results map[string]uint16) string {
++	return g.applyTestResults(results, g.tolerance)
++}
++
++func (g *URLTestGroup) applyTestResults(results map[string]uint16, tolerance uint16) string {
++	g.updateAccess.Lock()
++	defer g.updateAccess.Unlock()
++	now := time.Now()
++	for _, detour := range g.outbounds {
++		tag := RealTag(detour, N.NetworkTCP)
++		if tag == "" {
++			tag = detour.Tag()
++		}
++		delay, tested := results[detour.Tag()]
++		if !tested {
++			continue
++		}
++		if delay == 0 {
++			g.history.DeleteURLTestHistory(tag)
++		} else {
++			g.history.StoreURLTestHistory(tag, &adapter.URLTestHistory{Time: now, Delay: delay})
++		}
++	}
++	g.lastRoundAt.Store(int64(elapsedBootTime()))
++	var chosen string
++	var updated bool
++	pick := func(network string, selected *common.TypedValue[adapter.Outbound]) {
++		var best adapter.Outbound
++		var bestDelay uint16
++		for _, detour := range g.outbounds {
++			if !common.Contains(detour.Network(), network) {
++				continue
++			}
++			delay := results[detour.Tag()]
++			if delay == 0 || (bestDelay != 0 && delay >= bestDelay) {
++				continue
++			}
++			best, bestDelay = detour, delay
++		}
++		if best == nil {
++			return
++		}
++		previous := selected.Load()
++		if tolerance > 0 && previous != nil && common.Contains(previous.Network(), network) {
++			if prevDelay := results[previous.Tag()]; prevDelay > 0 && uint32(prevDelay) <= uint32(bestDelay)+uint32(tolerance) {
++				if chosen == "" || network == N.NetworkTCP {
++					chosen = previous.Tag()
++				}
++				return
++			}
++		}
++		if previous != nil && previous != best {
++			updated = true
++		}
++		selected.Store(best)
++		if chosen == "" || network == N.NetworkTCP {
++			chosen = best.Tag()
++		}
++	}
++	pick(N.NetworkTCP, &g.selectedOutboundTCP)
++	pick(N.NetworkUDP, &g.selectedOutboundUDP)
++	if updated {
++		g.interruptGroup.Interrupt(g.interruptExternalConnections)
++	}
++	return chosen
++}
++
++// ApplyTestResults is called by libcore for a live group; see URLTestGroup.ApplyTestResults.
++func (s *URLTest) ApplyTestResults(results map[string]uint16) string {
++	if s.group == nil {
++		return ""
++	}
++	return s.group.ApplyTestResults(results)
++}
++
++func (s *URLTest) ApplyAutoTestResults(results map[string]uint16) string {
++	if s.group == nil {
++		return ""
++	}
++	return s.group.ApplyAutoTestResults(results)
++}
++
++func (s *URLTest) TouchForTraffic() {
++	if s.group != nil {
++		s.group.Touch()
++	}
++}
++
++func (s *URLTest) URLTestDueIn() time.Duration {
++	if s.group == nil {
++		return -1
++	}
++	return s.group.dueIn()
++}
++
++func (s *URLTest) URLTestIdleFor() time.Duration {
++	if s.group == nil {
++		return -1
++	}
++	return s.group.idleFor()
++}
++
++func (s *URLTest) URLTestInFlight() bool {
++	return s.group != nil && s.group.checking.Load()
++}
++
++func (s *URLTest) URLTestIfDue(ctx context.Context, idleLimit time.Duration) bool {
++	if s.group == nil {
++		return false
++	}
++	if ctx == nil {
++		ctx = s.ctx
++	}
++	return s.group.urlTestIfDue(ctx, idleLimit)
++}
++
++func (s *URLTest) URLTestRoundInfo() string {
++	if s.group == nil {
++		return ""
++	}
++	s.group.access.Lock()
++	defer s.group.access.Unlock()
++	seq := s.group.roundSeq.Load()
++	if seq == 0 {
++		return ""
++	}
++	return fmt.Sprintf(
++		"%d,%d,%d,%d,%d",
++		seq,
++		s.group.roundStartMs.Load(),
++		s.group.roundDurationMs.Load(),
++		s.group.roundSuccess.Load(),
++		s.group.roundTotal.Load(),
++	)
++}
+diff --git a/route/network.go b/route/network.go
+old mode 100644
+new mode 100755
+index 8a34756..0fd8fd7
+--- a/route/network.go
++++ b/route/network.go
+@@ -86,6 +86,7 @@ func NewNetworkManager(ctx context.Context, logger logger.ContextLogger, options
+ 		interfaceFinder:     control.NewDefaultInterfaceFinder(),
+ 		autoDetectInterface: options.AutoDetectInterface,
+ 		defaultOptions: adapter.NetworkOptions{
++			TCPConcurrent:  options.TCPConcurrent,
+ 			BindInterface:  options.DefaultInterface,
+ 			RoutingMark:    uint32(options.DefaultMark),
+ 			DomainResolver: defaultDomainResolver.Server,
