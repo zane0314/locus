@@ -40,6 +40,7 @@ jobs:
     outputs:
       should_build: ${{ steps.check.outputs.should_build }}
       upstream_version: ${{ steps.check.outputs.upstream_version }}
+      upstream_commit: ${{ steps.check.outputs.upstream_commit }}
       singbox_version: ${{ steps.check.outputs.singbox_version }}
       manifest_seq: ${{ steps.check.outputs.manifest_seq }}
       latest_release_tag: ${{ steps.latest.outputs.tag }}
@@ -64,29 +65,30 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          FORCE_FLAG=""
+          ARGS=(
+            scripts/core-release/build_and_sign_cores.py
+            --check-upstream
+            --existing-manifest-url "https://github.com/${{ github.repository }}/releases/latest/download/cores-manifest.json"
+          )
           if [ "${{ inputs.force }}" = "true" ]; then
-            FORCE_FLAG="--force"
+            ARGS+=(--force)
           fi
-          UPSTREAM_FLAG=""
           if [ -n "${{ inputs.upstream_version }}" ]; then
-            UPSTREAM_FLAG="--upstream-version ${{ inputs.upstream_version }}"
+            ARGS+=(--upstream-version "${{ inputs.upstream_version }}")
           fi
-          SINGBOX_FLAG=""
           if [ -n "${{ inputs.singbox_version }}" ]; then
-            SINGBOX_FLAG="--singbox-version ${{ inputs.singbox_version }}"
+            ARGS+=(--singbox-version "${{ inputs.singbox_version }}")
           fi
-          JSON_OUT="$(python3 scripts/core-release/build_and_sign_cores.py \
-            --check-upstream \
-            --existing-manifest-url "https://github.com/${{ github.repository }}/releases/latest/download/cores-manifest.json" \
-            $FORCE_FLAG $UPSTREAM_FLAG $SINGBOX_FLAG)"
+          JSON_OUT="$(python3 "${ARGS[@]}")"
           echo "$JSON_OUT"
           SHOULD_BUILD="$(printf '%s' "$JSON_OUT" | python3 -c 'import sys,json; print(str(json.load(sys.stdin)["shouldBuild"]).lower())')"
           UPSTREAM_VER="$(printf '%s' "$JSON_OUT" | python3 -c 'import sys,json; print(json.load(sys.stdin)["upstreamVersion"])')"
+          UPSTREAM_COMMIT="$(printf '%s' "$JSON_OUT" | python3 -c 'import sys,json; print(json.load(sys.stdin)["upstreamCommit"])')"
           SINGBOX_VER="$(printf '%s' "$JSON_OUT" | python3 -c 'import sys,json; print(json.load(sys.stdin)["singboxVersion"])')"
           MANIFEST_SEQ="$(printf '%s' "$JSON_OUT" | python3 -c 'import sys,json; print(json.load(sys.stdin)["manifestSeq"])')"
           echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
           echo "upstream_version=$UPSTREAM_VER" >> "$GITHUB_OUTPUT"
+          echo "upstream_commit=$UPSTREAM_COMMIT" >> "$GITHUB_OUTPUT"
           echo "singbox_version=$SINGBOX_VER" >> "$GITHUB_OUTPUT"
           echo "manifest_seq=$MANIFEST_SEQ" >> "$GITHUB_OUTPUT"
 
@@ -97,10 +99,11 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Validate stable upstream release tag (fail-closed)
+      - name: Validate stable upstream release tag & pipeline unit tests (fail-closed)
         run: |
           python3 scripts/core-release/build_and_sign_cores.py \
             --check-tag "${{ needs.check-upstream.outputs.upstream_version }}"
+          python3 -m unittest discover -s scripts/core-release -p 'test_*.py' -v
 
       - name: Setup Go
         uses: actions/setup-go@v5
@@ -127,7 +130,7 @@ jobs:
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           echo "Using NDK: $NDK_DIR"
 
-      - name: Build, verify 16 KiB ELF + JNI ABI, run go test -race, and sign manifest v2
+      - name: Build isolated upstream sing-box, verify 16 KiB ELF + JNI + Xray binary, run go test -race, and sign manifest v2
         env:
           LOCUS_CORE_SIGNING_KEY_PEM: ${{ secrets.LOCUS_CORE_SIGNING_KEY_PEM }}
         run: |
@@ -141,6 +144,7 @@ jobs:
             --out-dir .build/core-release-out \
             --singbox-version "${{ needs.check-upstream.outputs.singbox_version }}" \
             --upstream-version "${{ needs.check-upstream.outputs.upstream_version }}" \
+            --expected-upstream-commit "${{ needs.check-upstream.outputs.upstream_commit }}" \
             --manifest-seq "${{ needs.check-upstream.outputs.manifest_seq }}" \
             --existing-manifest-url "https://github.com/${{ github.repository }}/releases/latest/download/cores-manifest.json" \
             --primary-base-url "${{ vars.LOCUS_CORES_R2_BASE_URL }}" \
@@ -166,9 +170,13 @@ jobs:
           curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/cores-manifest.json" -o /tmp/live-manifest.json
           curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/cores-manifest.json.sig" -o /tmp/live-manifest.json.sig
           python3 - <<'PY'
-          import json
+          import json, re
           m = json.load(open("/tmp/live-manifest.json", encoding="utf-8"))
           assert m["schema"] == 2, f"unexpected schema: {m.get('schema')}"
-          assert "sing-box" in m["cores"], "missing sing-box entry"
-          print("Published manifest verified: schema=2, seq=", m["manifestSeq"], "cores=", list(m["cores"].keys()))
+          assert m["abi"] == "arm64-v8a", f"unexpected abi: {m.get('abi')}"
+          for kind in ("sing-box", "xray", "mihomo"):
+              assert kind in m["cores"], f"missing {kind} entry"
+          xray_up = m["cores"]["xray"]["upstreamVersion"]
+          assert re.match(r"^\d+\.\d+\.\d+$", xray_up), f"invalid xray upstreamVersion: {xray_up}"
+          print("Published manifest verified: schema=2, seq=", m["manifestSeq"], "xray.upstreamVersion=", xray_up, "cores=", list(m["cores"].keys()))
           PY
