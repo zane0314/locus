@@ -7,7 +7,7 @@ use crate::chain_routing::{
 };
 use crate::config_builder::{
     build_config, merge_json, normalize_advanced, normalize_transport_host, target_warnings,
-    validate_config, warnings, Purpose,
+    validate_config, warnings, Purpose, TestBatchContext,
 };
 use crate::json_depth::require_json_depth;
 use crate::models::{AppData, Group, Node};
@@ -40,6 +40,13 @@ use jni::JNIEnv;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex};
+
+const MAX_ACTIVE_TEST_BATCHES: usize = 32;
+static NEXT_TEST_BATCH_ID: AtomicU64 = AtomicU64::new(1);
+static TEST_BATCHES: LazyLock<Mutex<HashMap<u64, Arc<TestBatchContext>>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
 
 fn read_jstring(env: &mut JNIEnv, s: JString) -> Result<String, String> {
     env.get_string(&s)
@@ -458,6 +465,50 @@ fn dispatch(op: &str, body: &str) -> Result<Value, String> {
         }
 
         // ConfigBuilder
+        "createTestBatch" => {
+            let req = parse_req(body)?;
+            let data = req_app_data(&req, "data")?;
+            let ctx = Arc::new(TestBatchContext::new(data)?);
+            let id = NEXT_TEST_BATCH_ID.fetch_add(1, Ordering::Relaxed);
+            let mut map = TEST_BATCHES
+                .lock()
+                .map_err(|_| "测速批次锁异常".to_string())?;
+            if map.len() >= MAX_ACTIVE_TEST_BATCHES {
+                return Err("STATE:活跃测速批次已达上限，请等待当前测速完成".to_string());
+            }
+            map.insert(id, ctx);
+            Ok(json!(id))
+        }
+        "buildTestConfig" => {
+            let req = parse_req(body)?;
+            let batch_id = req
+                .get("batchId")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "缺少 batchId".to_string())?;
+            let test_node_id = req
+                .get("testNodeId")
+                .and_then(Value::as_i64)
+                .ok_or_else(|| "缺少 testNodeId".to_string())?;
+            let ctx = {
+                let map = TEST_BATCHES
+                    .lock()
+                    .map_err(|_| "测速批次锁异常".to_string())?;
+                map.get(&batch_id)
+                    .cloned()
+                    .ok_or_else(|| "STATE:测速批次已释放".to_string())?
+            };
+            let cfg = ctx.build_for_node(test_node_id)?;
+            Ok(Value::String(cfg))
+        }
+        "releaseTestBatch" => {
+            let req = parse_req(body)?;
+            if let Some(batch_id) = req.get("batchId").and_then(Value::as_u64) {
+                if let Ok(mut map) = TEST_BATCHES.lock() {
+                    map.remove(&batch_id);
+                }
+            }
+            Ok(Value::Bool(true))
+        }
         "buildConfig" => {
             let req = parse_req(body)?;
             let data = req_app_data(&req, "data")?;

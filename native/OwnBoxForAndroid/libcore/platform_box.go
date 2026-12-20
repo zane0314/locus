@@ -64,6 +64,10 @@ func (w *boxPlatformInterfaceWrapper) UsePlatformAutoDetectInterfaceControl() bo
 	return true
 }
 
+func (w *boxPlatformInterfaceWrapper) UnderAppStore() bool {
+	return false
+}
+
 func (w *boxPlatformInterfaceWrapper) AutoDetectInterfaceControl(fd int) error {
 	started := time.Now()
 	w.urlTestTrace("protect", "begin fd=%d processBg=%v", fd, isBgProcess)

@@ -44,10 +44,10 @@ func (d *serialFixture) DialContext(ctx context.Context, _ string, _ M.Socksaddr
 func (*serialFixture) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
 	panic("not used")
 }
-func (d *serialFixture) DialParallelInterface(ctx context.Context, network string, address M.Socksaddr, _ *C.NetworkStrategy, _ []C.InterfaceType, _ []C.InterfaceType, _ time.Duration) (net.Conn, error) {
-	return d.DialContext(ctx, network, address)
+func (d *serialFixture) DialParallelNetwork(ctx context.Context, network string, destination M.Socksaddr, _ []netip.Addr, _ *C.NetworkStrategy, _ time.Duration) (net.Conn, error) {
+	return d.DialContext(ctx, network, destination)
 }
-func (*serialFixture) ListenSerialInterfacePacket(context.Context, M.Socksaddr, *C.NetworkStrategy, []C.InterfaceType, []C.InterfaceType, time.Duration) (net.PacketConn, error) {
+func (*serialFixture) ListenSerialNetworkPacket(context.Context, M.Socksaddr, []netip.Addr, *C.NetworkStrategy) (net.PacketConn, netip.Addr, error) {
 	panic("not used")
 }
 

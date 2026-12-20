@@ -70,8 +70,13 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		// 显式配置 ALPN 时尊重用户配置（例如填 http/1.1 可回退旧行为）。
 		options.TLS.ALPN = []string{"h2", "http/1.1"}
 	}
-	// 官方 v1.13 签名：NewDialerFromOptions(ctx, logger, dialer, serverAddress, options)
-	detour, err := tls.NewDialerFromOptions(ctx, logger, outboundDialer, options.Server, common.PtrValueOrDefault(options.TLS))
+	detour, err := tls.NewDialerFromOptions(outboundDialer, tls.ClientOptions{
+		Context:        ctx,
+		Logger:         logger,
+		ServerAddress:  options.Server,
+		Options:        common.PtrValueOrDefault(options.TLS),
+		DomainResolver: options.DomainResolver,
+	})
 	if err != nil {
 		return nil, err
 	}

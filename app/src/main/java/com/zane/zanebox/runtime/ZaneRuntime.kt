@@ -551,12 +551,12 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         cancelAutoTestAlarm();autoTestJob?.cancel();autoTestJob=null;fixedNodeTests?.cancel();fixedNodeTests=null;networkRefresh.cancel()
         if(terminal)subscriptionUpdates?.cancel()
         releaseWakeLock()
-        if(current.get().connectionState==RuntimeState.STOPPED) { clashApiActive=false;if(terminal) {cancelSubscriptionAlarm();foregroundStop();owner.stopSelf()};return }
+        if(current.get().connectionState==RuntimeState.STOPPED) { clashApiActive=false;if(terminal) {appliedData=null;appliedConfig=null;activeUrlTestGroups=emptySet();managedUrlTestGroups=emptySet();lastLoggedRoundSeq.clear();cancelSubscriptionAlarm();foregroundStop();owner.stopSelf()};return }
         val data=store.snapshot();val selections=readSelections(data);if(syncSelection)syncDefaultSelection(data,selections)
         if(clashApiActive && data.bool("statsEnabled"))runCatching { traffic.sampleConnections(api("/connections")) }
         clashApiActive=false
         val old=current.get();publish(old.copy(state=RuntimeState.STOPPING.code));sampler?.cancel();sampler=null;chainTests?.cancel();chainTests=null;chainSelectionState="{}";event("chainSelections","{}");ruleUpdates?.cancel();ruleUpdates=null
-        try { recordTraffic(data,engine.close(),selections);traffic.persistTraffic();connectionBytes.clear() } finally { publish(RuntimeSnapshot(generation=old.generation+1,txTotal=sessionTx,rxTotal=sessionRx));if(terminal) {cancelSubscriptionAlarm();foregroundStop();owner.stopSelf()};event("message","已断开") }
+        try { recordTraffic(data,engine.close(),selections);traffic.persistTraffic();connectionBytes.clear() } finally { publish(RuntimeSnapshot(generation=old.generation+1,txTotal=sessionTx,rxTotal=sessionRx));if(terminal) {appliedData=null;appliedConfig=null;activeUrlTestGroups=emptySet();managedUrlTestGroups=emptySet();lastLoggedRoundSeq.clear();cancelSubscriptionAlarm();foregroundStop();owner.stopSelf()};event("message","已断开") }
     }
     /** Returns whether the user's selection really changed the node (re-picking the stored one does not). */
     private suspend fun selectNode(id:Long):Boolean {
@@ -947,18 +947,19 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
             }
             val flusher=launch {while(isActive){delay(1000);flush()}}
             try {
-                val prepared=ConfigBuilder.prepareTestBatch(data)
                 val timeout=com.zane.zanebox.data.SettingDefaults.testTimeout(data.setting("testTimeout"))
                 val frontDelays=mutableMapOf<String,Int>()
-                coroutineScope {selected.forEach {id -> launch {semaphore.withPermit {
-                    ensureActive()
-                    val task=currentCoroutineContext()[Job]!!
-                    val ping=try {engine.test(prepared.build(id),data.setting("testUrl"),timeout,frontDelays=frontDelays){task.isActive}}
-                        catch(e:Exception){if(e is CancellationException)throw e;-1}
-                    ensureActive()
-                    pings[id]=ping
-                    pending.add(NodeStatusUpdate(id,outbounds.getValue(id),ping,if(ping>0)3 else 1))
-                }}}}
+                ConfigBuilder.prepareTestBatch(data).use { prepared ->
+                    coroutineScope {selected.forEach {id -> launch {semaphore.withPermit {
+                        ensureActive()
+                        val task=currentCoroutineContext()[Job]!!
+                        val ping=try {engine.test(prepared.build(id),data.setting("testUrl"),timeout,frontDelays=frontDelays){task.isActive}}
+                            catch(e:Exception){if(e is CancellationException)throw e;-1}
+                        ensureActive()
+                        pings[id]=ping
+                        pending.add(NodeStatusUpdate(id,outbounds.getValue(id),ping,if(ping>0)3 else 1))
+                    }}}}
+                }
                 finished=true
             } catch(e:CancellationException) {throw e}
             catch(e:Exception) {event("message",safeError(e));throw e}
@@ -1112,36 +1113,38 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
     }
     private suspend fun runFixedSmartNodeRound(
         token:Long,
-        data:AppData,
+        powerMode:String,
+        testUrl:String,
+        timeout:Int,
+        concurrency:Int,
         nodeIds:List<Long>,
-        prepared:com.zane.zanebox.config.ConfigBuilder.PreparedTestBatch,
         outbounds:Map<Long,String>,
         memberPlans:Map<Long,TargetPlan>,
     ) {
         if(destroyed || current.get().connectionState!=RuntimeState.CONNECTED || current.get().generation!=token) return
         if(manualTestReserved || tests?.isActive==true) return
-        val url=data.setting("testUrl")
-        val timeout=com.zane.zanebox.data.SettingDefaults.testTimeout(data.setting("testTimeout"))
-        val concurrency=com.zane.zanebox.data.SettingDefaults.testConcurrency(data.setting("testConcurrency"))
+        val roundData=appliedData ?: store.snapshot()
         val frontDelays=java.util.Collections.synchronizedMap(mutableMapOf<String,Int>())
         val gate=Semaphore(concurrency)
         val results=ConcurrentHashMap<Long,Int>()
-        coroutineScope {
-            nodeIds.map { id ->
-                async(Dispatchers.IO) {
-                    gate.withPermit {
-                        ensureActive()
-                        if(destroyed || current.get().connectionState!=RuntimeState.CONNECTED || current.get().generation!=token || manualTestReserved || tests?.isActive==true) {
-                            throw CancellationException("fixed smart node test superseded")
+        ConfigBuilder.prepareTestBatch(roundData).use { prepared ->
+            coroutineScope {
+                nodeIds.map { id ->
+                    async(Dispatchers.IO) {
+                        gate.withPermit {
+                            ensureActive()
+                            if(destroyed || current.get().connectionState!=RuntimeState.CONNECTED || current.get().generation!=token || manualTestReserved || tests?.isActive==true) {
+                                throw CancellationException("fixed smart node test superseded")
+                            }
+                            val task=currentCoroutineContext()[Job] ?: return@withPermit
+                            val ping=try { engine.test(prepared.build(id),testUrl,timeout,frontDelays=frontDelays){task.isActive && !manualTestReserved && tests?.isActive!=true && current.get().generation==token} }
+                                catch(e:Exception) { if(e is CancellationException) throw e;-1 }
+                            ensureActive()
+                            results[id]=ping
                         }
-                        val task=currentCoroutineContext()[Job] ?: return@withPermit
-                        val ping=try { engine.test(prepared.build(id),url,timeout,frontDelays=frontDelays){task.isActive && !manualTestReserved && tests?.isActive!=true && current.get().generation==token} }
-                            catch(e:Exception) { if(e is CancellationException) throw e;-1 }
-                        ensureActive()
-                        results[id]=ping
                     }
-                }
-            }.awaitAll()
+                }.awaitAll()
+            }
         }
         if(destroyed || current.get().connectionState!=RuntimeState.CONNECTED || current.get().generation!=token) return
         val idsSet=nodeIds.toSet()
@@ -1180,26 +1183,30 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
             if(changed>0) event("nodeStatusUpdated","")
         }
         lastFixedNodeTestMs=SystemClock.elapsedRealtime()
-        android.util.Log.i("LinksAutoTest","mode=${data.setting("autoTestPowerMode")} fixedSmartNodes=${nodeIds.size} success=$succeeded failed=$failedCount")
+        android.util.Log.i("LinksAutoTest","mode=$powerMode fixedSmartNodes=${nodeIds.size} success=$succeeded failed=$failedCount")
     }
     private fun startFixedSmartNodeTests(token:Long,data:AppData) {
         fixedNodeTests?.cancel()
         val nodeIds=fixedSmartNodeIds(data)
         if(nodeIds.isEmpty()) return
         val intervalMs=urlTestIntervalMs(data)
-        val outbounds=data.nodes.associate { it.id to it.outbound }
+        val powerMode=data.setting("autoTestPowerMode")
+        val testUrl=data.setting("testUrl")
+        val timeout=com.zane.zanebox.data.SettingDefaults.testTimeout(data.setting("testTimeout"))
+        val concurrency=com.zane.zanebox.data.SettingDefaults.testConcurrency(data.setting("testConcurrency"))
+        val idSet=nodeIds.toSet()
+        val outbounds=data.nodes.filter { it.id in idSet }.associate { it.id to it.outbound }
         val memberPlans=TargetPlan.createBatch(data,nodeIds.map { "node:$it" }).mapKeys { it.key.removePrefix("node:").toLong() }
         fixedNodeTests=scope.launch {
-            val prepared=ConfigBuilder.prepareTestBatch(data)
             while(isActive && !destroyed && current.get().generation==token && current.get().connectionState==RuntimeState.CONNECTED) {
                 try {
-                    runFixedSmartNodeRound(token,data,nodeIds,prepared,outbounds,memberPlans)
+                    runFixedSmartNodeRound(token,powerMode,testUrl,timeout,concurrency,nodeIds,outbounds,memberPlans)
                 } catch(e:CancellationException) {
                     throw e
                 } catch(_:Exception) {
                     // Keep periodic fixed-node monitoring alive across transient errors.
                 }
-                if(data.setting("autoTestPowerMode")=="saving") break
+                if(powerMode=="saving") break
                 delay(intervalMs)
             }
         }
@@ -1363,27 +1370,28 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         val url=data.setting("testUrl")
         val timeout=com.zane.zanebox.data.SettingDefaults.testTimeout(data.setting("testTimeout"))
         val concurrency=com.zane.zanebox.data.SettingDefaults.testConcurrency(data.setting("testConcurrency"))
-        val prepared=ConfigBuilder.prepareTestBatch(data)
         val frontDelays=java.util.Collections.synchronizedMap(mutableMapOf<String,Int>())
         val gate=Semaphore(concurrency)
         val results=ConcurrentHashMap<Long,Int>()
-        coroutineScope {
-            idsToTest.map { id ->
-                async(Dispatchers.IO) {
-                    gate.withPermit {
-                        ensureActive()
-                        if(destroyed || current.get().connectionState!=RuntimeState.CONNECTED || current.get().generation!=token || manualTestReserved || tests?.isActive==true || !networkRefresh.isEpochActive(refreshEpoch)) {
-                            throw CancellationException("network refresh superseded")
+        ConfigBuilder.prepareTestBatch(data).use { prepared ->
+            coroutineScope {
+                idsToTest.map { id ->
+                    async(Dispatchers.IO) {
+                        gate.withPermit {
+                            ensureActive()
+                            if(destroyed || current.get().connectionState!=RuntimeState.CONNECTED || current.get().generation!=token || manualTestReserved || tests?.isActive==true || !networkRefresh.isEpochActive(refreshEpoch)) {
+                                throw CancellationException("network refresh superseded")
+                            }
+                            val task=currentCoroutineContext()[Job] ?: return@withPermit
+                            val ping=try { engine.test(prepared.build(id),url,timeout,frontDelays=frontDelays){task.isActive && !manualTestReserved && tests?.isActive!=true && networkRefresh.isEpochActive(refreshEpoch)} }
+                                catch(e:Exception) { if(e is CancellationException) throw e;-1 }
+                            ensureActive()
+                            if(manualTestReserved || tests?.isActive==true || !networkRefresh.isEpochActive(refreshEpoch)) throw CancellationException("network refresh superseded")
+                            results[id]=ping
                         }
-                        val task=currentCoroutineContext()[Job] ?: return@withPermit
-                        val ping=try { engine.test(prepared.build(id),url,timeout,frontDelays=frontDelays){task.isActive && !manualTestReserved && tests?.isActive!=true && networkRefresh.isEpochActive(refreshEpoch)} }
-                            catch(e:Exception) { if(e is CancellationException) throw e;-1 }
-                        ensureActive()
-                        if(manualTestReserved || tests?.isActive==true || !networkRefresh.isEpochActive(refreshEpoch)) throw CancellationException("network refresh superseded")
-                        results[id]=ping
                     }
-                }
-            }.awaitAll()
+                }.awaitAll()
+            }
         }
         if(destroyed || current.get().connectionState!=RuntimeState.CONNECTED || current.get().generation!=token || !networkRefresh.isEpochActive(refreshEpoch)) return RefreshOutcome.SKIPPED
         val updates=results.mapNotNull { (id,ping) ->

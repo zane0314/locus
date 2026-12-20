@@ -554,6 +554,140 @@ fn parse_obj(s: &str) -> Result<Map<String, Value>, String> {
         .ok_or_else(|| "JSON 必须是对象".to_string())
 }
 
+struct BeanCache<'a> {
+    nodes_by_id: &'a HashMap<i64, &'a Node>,
+    parsed: HashMap<i64, Map<String, Value>>,
+}
+
+impl<'a> BeanCache<'a> {
+    fn eager(nodes: &'a [Node], nodes_by_id: &'a HashMap<i64, &'a Node>) -> Result<Self, String> {
+        let mut parsed = HashMap::with_capacity(nodes.len());
+        for n in nodes {
+            parsed.insert(n.id, parse_obj(&n.outbound)?);
+        }
+        Ok(Self {
+            nodes_by_id,
+            parsed,
+        })
+    }
+
+    fn lazy(nodes_by_id: &'a HashMap<i64, &'a Node>) -> Self {
+        Self {
+            nodes_by_id,
+            parsed: HashMap::with_capacity(4),
+        }
+    }
+
+    fn get(&mut self, id: i64) -> Result<&Map<String, Value>, String> {
+        if !self.parsed.contains_key(&id) {
+            let node = self
+                .nodes_by_id
+                .get(&id)
+                .copied()
+                .ok_or_else(|| format!("节点不存在: {id}"))?;
+            let obj = parse_obj(&node.outbound)?;
+            self.parsed.insert(id, obj);
+        }
+        Ok(&self.parsed[&id])
+    }
+
+    fn is_custom_cached(&self, id: i64) -> bool {
+        self.parsed
+            .get(&id)
+            .and_then(|m| m.get("type"))
+            .and_then(Value::as_str)
+            == Some("custom")
+    }
+}
+
+enum SourceIndex<'a> {
+    Borrowed {
+        idx: &'a HashMap<(i64, String), usize>,
+        nodes: &'a [Node],
+    },
+    Owned(HashMap<(i64, String), &'a Node>),
+}
+
+impl<'a> SourceIndex<'a> {
+    fn get(&self, group_id: i64, tag: &str) -> Option<&'a Node> {
+        match self {
+            SourceIndex::Borrowed { idx, nodes } => idx
+                .get(&(group_id, tag.to_string()))
+                .and_then(|&i| nodes.get(i)),
+            SourceIndex::Owned(map) => map.get(&(group_id, tag.to_string())).copied(),
+        }
+    }
+}
+
+/// Pre-indexed snapshot for fast batch test config generation without re-parsing
+/// `AppData` or all node outbounds/metadata on every node.
+pub struct TestBatchContext {
+    data: AppData,
+    nodes_by_id_idx: HashMap<i64, usize>,
+    sources_idx: HashMap<(i64, String), usize>,
+    group_has_chain: HashMap<i64, bool>,
+}
+
+impl TestBatchContext {
+    pub fn new(data: AppData) -> Result<Self, String> {
+        validate_chain_target_syntax(&data)?;
+        let mode = data.setting("routeMode");
+        if !matches!(mode, "rule" | "global" | "direct") {
+            return Err("路由模式无效".to_string());
+        }
+        let service_mode = data.setting("serviceMode");
+        if !matches!(service_mode, "vpn" | "proxy") {
+            return Err("服务模式无效".to_string());
+        }
+        let mut nodes_by_id_idx = HashMap::with_capacity(data.nodes.len());
+        for (idx, n) in data.nodes.iter().enumerate() {
+            nodes_by_id_idx.insert(n.id, idx);
+        }
+        let mut sources_idx: HashMap<(i64, String), usize> = HashMap::new();
+        for (idx, n) in data.nodes.iter().enumerate().rev() {
+            if n.metadata.contains("sourceTag") || n.metadata.contains("\\u") {
+                let meta = parse_obj(&n.metadata)?;
+                if let Some(st) = meta
+                    .get("sourceTag")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    sources_idx.insert((n.group_id, st.to_string()), idx);
+                }
+            }
+        }
+        let mut group_has_chain = HashMap::with_capacity(data.groups.len());
+        for g in &data.groups {
+            let targets = crate::chain_routing::group_chain_targets(g);
+            let has_chain = targets != ChainTargets::default() || derived_group_source_id(g) > 0;
+            group_has_chain.insert(g.id, has_chain);
+        }
+        Ok(Self {
+            data,
+            nodes_by_id_idx,
+            sources_idx,
+            group_has_chain,
+        })
+    }
+
+    fn node_needs_chain_context(&self, node: &Node) -> bool {
+        node.metadata.contains("chain")
+            || node.outbound.contains("\"chain\"")
+            || node.outbound.contains("\"detour\"")
+            || node.outbound.contains("\\u")
+            || node.metadata.contains("\\u")
+            || self
+                .group_has_chain
+                .get(&node.group_id)
+                .copied()
+                .unwrap_or(false)
+    }
+
+    pub fn build_for_node(&self, test_node_id: i64) -> Result<String, String> {
+        build_config_impl(&self.data, Purpose::Test, test_node_id, "", None, Some(self))
+    }
+}
+
 pub fn build_config(
     data: &AppData,
     purpose: Purpose,
@@ -561,33 +695,21 @@ pub fn build_config(
     runtime_secret: &str,
     installed_packages: Option<&HashSet<String>>,
 ) -> Result<String, String> {
-    validate_chain_target_syntax(data)?;
-    let testing = purpose == Purpose::Test;
-    let nodes_by_id: HashMap<i64, &Node> = data.nodes.iter().map(|n| (n.id, n)).collect();
-    let groups_by_id: HashMap<i64, &Group> = data.groups.iter().map(|g| (g.id, g)).collect();
-    let mut beans: HashMap<i64, Map<String, Value>> = HashMap::with_capacity(data.nodes.len());
-    let mut metadata: HashMap<i64, Map<String, Value>> = HashMap::with_capacity(data.nodes.len());
-    for n in &data.nodes {
-        beans.insert(n.id, parse_obj(&n.outbound)?);
-        metadata.insert(n.id, parse_obj(&n.metadata)?);
-    }
-    let mut sources: HashMap<(i64, String), &Node> = HashMap::new();
-    for n in data.nodes.iter().rev() {
-        if let Some(st) = metadata[&n.id]
-            .get("sourceTag")
-            .and_then(Value::as_str)
-            .filter(|s| !s.trim().is_empty())
-        {
-            sources.insert((n.group_id, st.to_string()), n);
-        }
-    }
+    build_config_impl(data, purpose, test_node_id, runtime_secret, installed_packages, None)
+}
 
-    let sub_groups: HashSet<i64> = data
-        .groups
-        .iter()
-        .filter(|g| g.enabled && !g.subscription_url.trim().is_empty())
-        .map(|g| g.id)
-        .collect();
+fn build_config_impl(
+    data: &AppData,
+    purpose: Purpose,
+    test_node_id: i64,
+    runtime_secret: &str,
+    installed_packages: Option<&HashSet<String>>,
+    batch_ctx: Option<&TestBatchContext>,
+) -> Result<String, String> {
+    let testing = purpose == Purpose::Test;
+    if batch_ctx.is_none() {
+        validate_chain_target_syntax(data)?;
+    }
     let mode = data.setting("routeMode");
     if !matches!(mode, "rule" | "global" | "direct") {
         return Err("路由模式无效".to_string());
@@ -596,6 +718,84 @@ pub fn build_config(
     if !matches!(service_mode, "vpn" | "proxy") {
         return Err("服务模式无效".to_string());
     }
+
+    let chosen_idx_fast = if testing {
+        if let Some(ctx) = batch_ctx {
+            if data.nodes.is_empty() {
+                return Err("没有启用分组中的可用节点".to_string());
+            }
+            Some(
+                *ctx.nodes_by_id_idx
+                    .get(&test_node_id)
+                    .ok_or_else(|| "STATE:测速节点不存在".to_string())?,
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let chosen_needs_chain = if let Some(idx) = chosen_idx_fast {
+        batch_ctx
+            .unwrap()
+            .node_needs_chain_context(&data.nodes[idx])
+    } else {
+        true
+    };
+    let nodes_by_id: HashMap<i64, &Node> = if let Some(idx) = chosen_idx_fast {
+        if !chosen_needs_chain {
+            let chosen = &data.nodes[idx];
+            let mut m = HashMap::with_capacity(1);
+            m.insert(chosen.id, chosen);
+            m
+        } else {
+            data.nodes.iter().map(|n| (n.id, n)).collect()
+        }
+    } else {
+        data.nodes.iter().map(|n| (n.id, n)).collect()
+    };
+    let groups_by_id: HashMap<i64, &Group> = if testing {
+        HashMap::new()
+    } else {
+        data.groups.iter().map(|g| (g.id, g)).collect()
+    };
+    let mut beans = if testing {
+        BeanCache::lazy(&nodes_by_id)
+    } else {
+        BeanCache::eager(&data.nodes, &nodes_by_id)?
+    };
+    let sources: SourceIndex<'_> = if let Some(ctx) = batch_ctx {
+        SourceIndex::Borrowed {
+            idx: &ctx.sources_idx,
+            nodes: &data.nodes,
+        }
+    } else {
+        let mut s: HashMap<(i64, String), &Node> = HashMap::new();
+        for n in data.nodes.iter().rev() {
+            if n.metadata.contains("sourceTag") || n.metadata.contains("\\u") {
+                let meta = parse_obj(&n.metadata)?;
+                if let Some(st) = meta
+                    .get("sourceTag")
+                    .and_then(Value::as_str)
+                    .filter(|st| !st.trim().is_empty())
+                {
+                    s.insert((n.group_id, st.to_string()), n);
+                }
+            }
+        }
+        SourceIndex::Owned(s)
+    };
+
+    let sub_groups: HashSet<i64> = if testing {
+        HashSet::new()
+    } else {
+        data.groups
+            .iter()
+            .filter(|g| g.enabled && !g.subscription_url.trim().is_empty())
+            .map(|g| g.id)
+            .collect()
+    };
     let fake_dns_fallback = data.bool_setting("fakeDNS", Some(true));
     let fake_dns = !testing && mode != "direct" && data.bool_setting("fakeDns", Some(fake_dns_fallback));
 
@@ -610,41 +810,51 @@ pub fn build_config(
     }
 
     let eligible: Vec<&Node> = if testing {
-        data.nodes.iter().collect()
+        if data.nodes.is_empty() {
+            return Err("没有启用分组中的可用节点".to_string());
+        }
+        Vec::new()
     } else {
-        data.nodes
+        let list: Vec<&Node> = data
+            .nodes
             .iter()
             .filter(|n| groups_by_id.get(&n.group_id).is_some_and(|g| g.enabled))
-            .collect()
+            .collect();
+        if list.is_empty() {
+            return Err("没有启用分组中的可用节点".to_string());
+        }
+        list
     };
-    if eligible.is_empty() {
-        return Err("没有启用分组中的可用节点".to_string());
-    }
     let mut eligible_by_group: HashMap<i64, Vec<&Node>> = HashMap::new();
-    for &n in &eligible {
-        eligible_by_group.entry(n.group_id).or_default().push(n);
+    if !testing {
+        for &n in &eligible {
+            eligible_by_group.entry(n.group_id).or_default().push(n);
+        }
     }
 
     let auto = !testing && data.bool_setting("homeAutoSelect", None);
-    let home_eligible: Vec<&Node> = if auto {
-        eligible
-            .iter()
-            .copied()
-            .filter(|n| beans[&n.id].get("type").and_then(Value::as_str) != Some("custom"))
-            .collect()
-    } else {
-        eligible.clone()
-    };
-    if home_eligible.is_empty() {
-        return Err("没有可自动选择的节点".to_string());
-    }
-
     let chosen: &Node = if testing {
-        nodes_by_id
-            .get(&test_node_id)
-            .copied()
-            .ok_or_else(|| "STATE:测速节点不存在".to_string())?
+        if let Some(idx) = chosen_idx_fast {
+            &data.nodes[idx]
+        } else {
+            nodes_by_id
+                .get(&test_node_id)
+                .copied()
+                .ok_or_else(|| "STATE:测速节点不存在".to_string())?
+        }
     } else {
+        let home_eligible: Vec<&Node> = if auto {
+            eligible
+                .iter()
+                .copied()
+                .filter(|n| !beans.is_custom_cached(n.id))
+                .collect()
+        } else {
+            eligible.clone()
+        };
+        if home_eligible.is_empty() {
+            return Err("没有可自动选择的节点".to_string());
+        }
         home_eligible
             .iter()
             .copied()
@@ -658,27 +868,34 @@ pub fn build_config(
             .unwrap_or(home_eligible[0])
     };
 
-    if beans[&chosen.id].get("type").and_then(Value::as_str) == Some("custom") {
-        let cfg = beans[&chosen.id]
+    if beans.get(chosen.id)?.get("type").and_then(Value::as_str) == Some("custom") {
+        let cfg = beans
+            .get(chosen.id)?
             .get("config")
             .and_then(Value::as_object)
-            .ok_or_else(|| "自定义配置缺少 config".to_string())?;
-        return custom_config(cfg, data, purpose, runtime_secret);
+            .ok_or_else(|| "自定义配置缺少 config".to_string())?
+            .clone();
+        return custom_config(&cfg, data, purpose, runtime_secret);
     }
 
     let nodes: Vec<&Node> = if testing {
         vec![chosen]
     } else {
-        eligible.clone()
-    }
-    .into_iter()
-    .filter(|n| beans[&n.id].get("type").and_then(Value::as_str) != Some("custom"))
-    .collect();
+        eligible
+            .iter()
+            .copied()
+            .filter(|n| !beans.is_custom_cached(n.id))
+            .collect()
+    };
     if nodes.is_empty() {
         return Err("没有可用节点".to_string());
     }
 
-    let chain_index = ChainIndex::new(data);
+    let chain_index = if !testing || chosen_needs_chain {
+        Some(ChainIndex::new(data))
+    } else {
+        None
+    };
     let mut dynamic_chains = false;
     let mut dynamic_chain_tags: HashSet<String> = HashSet::new();
     let mut out: Vec<Value> = Vec::new();
@@ -780,8 +997,8 @@ pub fn build_config(
         active: &mut HashSet<i64>,
         data: &AppData,
         nodes_by_id: &HashMap<i64, &Node>,
-        beans: &HashMap<i64, Map<String, Value>>,
-        sources: &HashMap<(i64, String), &Node>,
+        beans: &mut BeanCache<'_>,
+        sources: &SourceIndex<'_>,
         raw_paths: &mut HashMap<i64, Vec<i64>>,
         emitted: &mut HashSet<String>,
         source_node_ids: &mut HashMap<String, i64>,
@@ -805,7 +1022,7 @@ pub fn build_config(
                 .get(&id)
                 .copied()
                 .ok_or_else(|| format!("代理链节点不存在: {id}"))?;
-            let mut item = beans[&id].clone();
+            let mut item = beans.get(id)?.clone();
             let current = if index + 1 == ids.len() {
                 tag.to_string()
             } else {
@@ -823,8 +1040,7 @@ pub fn build_config(
             {
                 if detour != "direct" {
                     let src = sources
-                        .get(&(n.group_id, detour))
-                        .copied()
+                        .get(n.group_id, &detour)
                         .ok_or_else(|| "代理链原始 detour 目标不存在".to_string())?;
                     let dep = format!("{tag}-source-{id}");
                     let src_path = if let Some(p) = raw_paths.get(&src.id) {
@@ -866,13 +1082,19 @@ pub fn build_config(
 
     for &n in &nodes {
         validate_chain_node_settings(data, n, &nodes_by_id)?;
-        if chain_index.chain_unavailable_reason(n).is_some() {
+        if chain_index
+            .as_ref()
+            .is_some_and(|ci| ci.chain_unavailable_reason(n).is_some())
+        {
             let tag = format!("node-{}", n.id);
             out.push(json!({ "type": "block", "tag": tag }));
             emitted.insert(tag);
             continue;
         }
-        let targets = chain_index.effective_chain_targets(n);
+        let targets = chain_index
+            .as_ref()
+            .map(|ci| ci.effective_chain_targets(n))
+            .unwrap_or_default();
         let body = if let Some(p) = raw_paths.get(&n.id) {
             p.clone()
         } else {
@@ -951,7 +1173,7 @@ pub fn build_config(
                     &mut a,
                     data,
                     &nodes_by_id,
-                    &beans,
+                    &mut beans,
                     &sources,
                     &mut raw_paths,
                     &mut emitted,
@@ -981,7 +1203,12 @@ pub fn build_config(
             Some(tag)
         } else {
             let rf = front_refs[0];
-            let tag = if chain_index.effective_chain_targets(rf) == ChainTargets::default() {
+            let tag = if chain_index
+                .as_ref()
+                .map(|ci| ci.effective_chain_targets(rf))
+                .unwrap_or_default()
+                == ChainTargets::default()
+            {
                 format!("node-{}", rf.id)
             } else {
                 format!("chain-{}-front-{}", n.id, rf.id)
@@ -994,7 +1221,7 @@ pub fn build_config(
                 &mut a,
                 data,
                 &nodes_by_id,
-                &beans,
+                &mut beans,
                 &sources,
                 &mut raw_paths,
                 &mut emitted,
@@ -1016,7 +1243,7 @@ pub fn build_config(
                 &mut a,
                 data,
                 &nodes_by_id,
-                &beans,
+                &mut beans,
                 &sources,
                 &mut raw_paths,
                 &mut emitted,
@@ -1036,7 +1263,7 @@ pub fn build_config(
                     &mut a2,
                     data,
                     &nodes_by_id,
-                    &beans,
+                    &mut beans,
                     &sources,
                     &mut raw_paths,
                     &mut emitted,
@@ -1075,7 +1302,7 @@ pub fn build_config(
                 &mut a,
                 data,
                 &nodes_by_id,
-                &beans,
+                &mut beans,
                 &sources,
                 &mut raw_paths,
                 &mut emitted,
@@ -1092,7 +1319,7 @@ pub fn build_config(
                 &mut a2,
                 data,
                 &nodes_by_id,
-                &beans,
+                &mut beans,
                 &sources,
                 &mut raw_paths,
                 &mut emitted,
@@ -1110,7 +1337,7 @@ pub fn build_config(
                 &mut a,
                 data,
                 &nodes_by_id,
-                &beans,
+                &mut beans,
                 &sources,
                 &mut raw_paths,
                 &mut emitted,
@@ -1132,9 +1359,7 @@ pub fn build_config(
                 .get(&g.id)
                 .map(|list| {
                     list.iter()
-                        .filter(|n| {
-                            beans[&n.id].get("type").and_then(Value::as_str) != Some("custom")
-                        })
+                        .filter(|n| !beans.is_custom_cached(n.id))
                         .map(|n| format!("node-{}", n.id))
                         .collect()
                 })
@@ -1179,8 +1404,10 @@ pub fn build_config(
             let mut members_set = IndexSet::new();
             for &n in &eligible {
                 if (mg_node_ids.contains(&n.id) || mg_group_ids.contains(&n.group_id))
-                    && chain_index.chain_unavailable_reason(n).is_none()
-                    && beans[&n.id].get("type").and_then(Value::as_str) != Some("custom")
+                    && chain_index
+                        .as_ref()
+                        .is_none_or(|ci| ci.chain_unavailable_reason(n).is_none())
+                    && !beans.is_custom_cached(n.id)
                 {
                     members_set.insert(format!("node-{}", n.id));
                 }
@@ -1229,7 +1456,7 @@ pub fn build_config(
         eligible
             .iter()
             .copied()
-            .filter(|n| beans[&n.id].get("type").and_then(Value::as_str) != Some("custom"))
+            .filter(|n| !beans.is_custom_cached(n.id))
             .collect()
     };
     if candidate_nodes.is_empty() {
@@ -1431,7 +1658,7 @@ pub fn build_config(
                               candidate_nodes: &[&Node],
                               sub_groups: &HashSet<i64>,
                               eligible_by_group: &HashMap<i64, Vec<&Node>>,
-                              beans: &HashMap<i64, Map<String, Value>>,
+                              beans: &BeanCache<'_>,
                               out: &mut Vec<Value>,
                               tags: &mut HashSet<String>|
      -> Result<Option<String>, String> {
@@ -1441,7 +1668,9 @@ pub fn build_config(
                 .copied()
                 .filter(|n| {
                     sub_groups.contains(&n.group_id)
-                        && chain_index.chain_unavailable_reason(n).is_none()
+                        && chain_index
+                            .as_ref()
+                            .is_none_or(|ci| ci.chain_unavailable_reason(n).is_none())
                 })
                 .collect();
             if cands.is_empty() {
@@ -1478,8 +1707,10 @@ pub fn build_config(
                 .map(|list| {
                     list.iter()
                         .filter(|n| {
-                            chain_index.chain_unavailable_reason(n).is_none()
-                                && beans[&n.id].get("type").and_then(Value::as_str) != Some("custom")
+                            chain_index
+                                .as_ref()
+                                .is_none_or(|ci| ci.chain_unavailable_reason(n).is_none())
+                                && !beans.is_custom_cached(n.id)
                         })
                         .map(|n| format!("node-{}", n.id))
                         .collect()
@@ -1508,7 +1739,12 @@ pub fn build_config(
                 if !target_id.is_some_and(|tid| {
                     candidate_nodes
                         .iter()
-                        .any(|n| n.id == tid && chain_index.chain_unavailable_reason(n).is_none())
+                        .any(|n| {
+                            n.id == tid
+                                && chain_index
+                                    .as_ref()
+                                    .is_none_or(|ci| ci.chain_unavailable_reason(n).is_none())
+                        })
                 }) {
                     return Ok(None);
                 }
@@ -1522,7 +1758,9 @@ pub fn build_config(
                         let mg_group_ids: HashSet<i64> = mg.group_ids.iter().copied().collect();
                         candidate_nodes.iter().any(|n| {
                             (mg_node_ids.contains(&n.id) || mg_group_ids.contains(&n.group_id))
-                                && chain_index.chain_unavailable_reason(n).is_none()
+                                && chain_index
+                                    .as_ref()
+                                    .is_none_or(|ci| ci.chain_unavailable_reason(n).is_none())
                         })
                     });
                 if !has_usable {
@@ -2231,8 +2469,11 @@ pub fn build_config(
         let custom = parse_obj(data.setting("globalCustomConfig"))?;
         merge_json(&mut root, &custom);
     }
-    if let Some(Value::Object(custom)) = metadata[&chosen.id].get("customConfig") {
-        merge_json(&mut root, custom);
+    if chosen.metadata.contains("customConfig") || chosen.metadata.contains("\\u") {
+        let chosen_meta = parse_obj(&chosen.metadata)?;
+        if let Some(Value::Object(custom)) = chosen_meta.get("customConfig") {
+            merge_json(&mut root, custom);
+        }
     }
 
     if purpose == Purpose::Main && !dynamic_chain_tags.is_empty() {
@@ -2970,5 +3211,161 @@ mod tests {
             }),
             "direct package_name must not be intercepted by dns-fake"
         );
+    }
+
+    #[test]
+    fn test_batch_context_matches_single_build_for_normal_detour_derived_and_chain_nodes() {
+        let mut data = sample_app_data(&[]);
+        data.groups = vec![
+            Group {
+                id: 1,
+                name: "main".to_string(),
+                subscription_url: String::new(),
+                updated_at: 0,
+                order: 0,
+                enabled: true,
+                front_proxy: -1,
+                landing_proxy: -1,
+                user_info: String::new(),
+                options: "{}".to_string(),
+            },
+            Group {
+                id: 2,
+                name: "derived-broken".to_string(),
+                subscription_url: String::new(),
+                updated_at: 0,
+                order: 1,
+                enabled: true,
+                front_proxy: -1,
+                landing_proxy: -1,
+                user_info: String::new(),
+                options: r#"{"chainSourceGroupId":999}"#.to_string(),
+            },
+        ];
+        data.nodes = vec![
+            Node {
+                id: 1,
+                group_id: 1,
+                name: "plain".to_string(),
+                outbound: r#"{"type":"socks","server":"10.0.2.2","server_port":19081}"#.to_string(),
+                share_link: String::new(),
+                ping: -1,
+                tx: 0,
+                rx: 0,
+                order: 0,
+                status: 0,
+                metadata: r#"{"sourceTag":"upstream-ok"}"#.to_string(),
+            },
+            Node {
+                id: 2,
+                group_id: 1,
+                name: "detour-broken".to_string(),
+                outbound: r#"{"type":"socks","server":"10.0.2.2","server_port":19082,"detour":"missing-upstream"}"#.to_string(),
+                share_link: String::new(),
+                ping: -1,
+                tx: 0,
+                rx: 0,
+                order: 1,
+                status: 0,
+                metadata: "{}".to_string(),
+            },
+            Node {
+                id: 3,
+                group_id: 1,
+                name: "detour-ok".to_string(),
+                outbound: r#"{"type":"socks","server":"10.0.2.2","server_port":19083,"detour":"upstream-ok"}"#.to_string(),
+                share_link: String::new(),
+                ping: -1,
+                tx: 0,
+                rx: 0,
+                order: 2,
+                status: 0,
+                metadata: "{}".to_string(),
+            },
+            Node {
+                id: 4,
+                group_id: 2,
+                name: "derived-member".to_string(),
+                outbound: r#"{"type":"socks","server":"10.0.2.2","server_port":19084}"#.to_string(),
+                share_link: String::new(),
+                ping: -1,
+                tx: 0,
+                rx: 0,
+                order: 0,
+                status: 0,
+                metadata: "{}".to_string(),
+            },
+            Node {
+                id: 5,
+                group_id: 1,
+                name: "multi-hop".to_string(),
+                outbound: r#"{"type":"chain","node_ids":[1,6]}"#.to_string(),
+                share_link: String::new(),
+                ping: -1,
+                tx: 0,
+                rx: 0,
+                order: 3,
+                status: 0,
+                metadata: "{}".to_string(),
+            },
+            Node {
+                id: 6,
+                group_id: 1,
+                name: "unicode-escaped".to_string(),
+                outbound: r#"{"type":"socks","server":"10.0.2.2","server_port":19086}"#.to_string(),
+                share_link: String::new(),
+                ping: -1,
+                tx: 0,
+                rx: 0,
+                order: 4,
+                status: 0,
+                metadata: r#"{"\u0073ourceTag":"esc-up","\u0063ustomConfig":{"log":{"level":"debug"}}}"#.to_string(),
+            },
+            Node {
+                id: 7,
+                group_id: 1,
+                name: "detour-to-escaped".to_string(),
+                outbound: r#"{"type":"socks","server":"10.0.2.2","server_port":19087,"detour":"esc-up"}"#.to_string(),
+                share_link: String::new(),
+                ping: -1,
+                tx: 0,
+                rx: 0,
+                order: 5,
+                status: 0,
+                metadata: "{}".to_string(),
+            },
+        ];
+
+        let batch = TestBatchContext::new(data.clone()).unwrap();
+        // Successful builds: verify unwrap + exact byte parity + real config semantics.
+        for id in [1i64, 2, 3, 4, 5, 6, 7] {
+            let single = build_config(&data, Purpose::Test, id, "", None).unwrap();
+            let batched = batch.build_for_node(id).unwrap();
+            assert_eq!(single, batched, "mismatch for node {id}");
+        }
+        // Plain node (1) and valid detour node (3) must emit socks outbounds with expected detour target.
+        let cfg1: Value = serde_json::from_str(&batch.build_for_node(1).unwrap()).unwrap();
+        assert!(cfg1["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "node-1" && o["type"] == "socks" && o.get("detour").is_none()));
+        let cfg3: Value = serde_json::from_str(&batch.build_for_node(3).unwrap()).unwrap();
+        let out3 = cfg3["outbounds"].as_array().unwrap();
+        let node3_detour = out3.iter().find(|o| o["tag"] == "node-3").and_then(|o| o.get("detour")).and_then(Value::as_str).expect("node-3 detour");
+        assert!(out3.iter().any(|o| o["tag"] == node3_detour && o["server_port"] == json!(19081)));
+        // Broken detour (2) & broken derived group (4) must degrade to block outbounds.
+        let cfg2: Value = serde_json::from_str(&batch.build_for_node(2).unwrap()).unwrap();
+        assert!(cfg2["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "node-2" && o["type"] == "block"));
+        let cfg4: Value = serde_json::from_str(&batch.build_for_node(4).unwrap()).unwrap();
+        assert!(cfg4["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "node-4" && o["type"] == "block"));
+        // Multi-hop chain (5: [1,6]) emits hop 1 (port 19081) as node-5 detouring via hop 6 (port 19086).
+        let cfg5: Value = serde_json::from_str(&batch.build_for_node(5).unwrap()).unwrap();
+        let out5 = cfg5["outbounds"].as_array().unwrap();
+        let node5_detour = out5.iter().find(|o| o["tag"] == "node-5" && o["server_port"] == json!(19081)).and_then(|o| o.get("detour")).and_then(Value::as_str).expect("node-5 detour");
+        assert!(out5.iter().any(|o| o["tag"] == node5_detour && o["server_port"] == json!(19086)));
+        // Unicode-escaped customConfig (6: non-default "debug") and sourceTag detour target (7 -> port 19086).
+        let cfg6: Value = serde_json::from_str(&batch.build_for_node(6).unwrap()).unwrap();
+        assert_eq!(cfg6["log"]["level"], json!("debug"));
+        let cfg7: Value = serde_json::from_str(&batch.build_for_node(7).unwrap()).unwrap();
+        let out7 = cfg7["outbounds"].as_array().unwrap();
+        let node7_detour = out7.iter().find(|o| o["tag"] == "node-7" && o["server_port"] == json!(19087)).and_then(|o| o.get("detour")).and_then(Value::as_str).expect("node-7 detour");
+        assert!(out7.iter().any(|o| o["tag"] == node7_detour && o["server_port"] == json!(19086)));
     }
 }

@@ -19,7 +19,6 @@ import (
 	"github.com/sagernet/sing-box/option"
 	"github.com/sagernet/sing/common"
 	E "github.com/sagernet/sing/common/exceptions"
-	F "github.com/sagernet/sing/common/format"
 	"github.com/sagernet/sing/common/json"
 	"github.com/sagernet/sing/common/logger"
 	"github.com/sagernet/sing/common/x/list"
@@ -44,13 +43,12 @@ type RemoteRuleSet struct {
 	options        option.RuleSet
 	updateInterval time.Duration
 	httpClient     *http.Client
-	access         sync.RWMutex
-	rules          []adapter.HeadlessRule
-	metadata       adapter.RuleSetMetadata
+	content        atomic.Pointer[ruleSetContent]
 	lastUpdated    time.Time
 	lastEtag       string
 	cacheFile      adapter.CacheFile
 	pauseManager   pause.Manager
+	access         sync.Mutex
 	callbacks      list.List[adapter.RuleSetUpdateCallback]
 	refs           atomic.Int32
 }
@@ -69,7 +67,7 @@ func NewRemoteRuleSet(ctx context.Context, logger logger.ContextLogger, tag stri
 		initialPath, _ = filepath.Abs(initialPath)
 	}
 	url := strings.ReplaceAll(options.RemoteOptions.URL, C.RuleSetTagPlaceholder, tag)
-	return &RemoteRuleSet{
+	ruleSet := &RemoteRuleSet{
 		ctx:            ctx,
 		cancel:         cancel,
 		outbound:       service.FromContext[adapter.OutboundManager](ctx),
@@ -81,7 +79,9 @@ func NewRemoteRuleSet(ctx context.Context, logger logger.ContextLogger, tag stri
 		options:        options,
 		updateInterval: updateInterval,
 		pauseManager:   service.FromContext[pause.Manager](ctx),
-	}, nil
+	}
+	ruleSet.content.Store(&ruleSetContent{})
+	return ruleSet, nil
 }
 
 func (s *RemoteRuleSet) Name() string {
@@ -89,7 +89,7 @@ func (s *RemoteRuleSet) Name() string {
 }
 
 func (s *RemoteRuleSet) String() string {
-	return strings.Join(F.MapToString(s.rules), " ")
+	return s.content.Load().String()
 }
 
 func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.HTTPStartContext) error {
@@ -139,15 +139,11 @@ func (s *RemoteRuleSet) StartContext(ctx context.Context, startContext *adapter.
 }
 
 func (s *RemoteRuleSet) Metadata() adapter.RuleSetMetadata {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return s.metadata
+	return s.content.Load().metadata
 }
 
 func (s *RemoteRuleSet) ExtractIPSet() []*netipx.IPSet {
-	s.access.RLock()
-	defer s.access.RUnlock()
-	return common.FlatMap(s.rules, extractIPSetFromRule)
+	return common.FlatMap(s.content.Load().rules, extractIPSetFromRule)
 }
 
 func (s *RemoteRuleSet) IncRef() {
@@ -161,10 +157,8 @@ func (s *RemoteRuleSet) DecRef() {
 }
 
 func (s *RemoteRuleSet) Cleanup() {
-	s.access.Lock()
-	defer s.access.Unlock()
 	if s.refs.Load() == 0 {
-		s.rules = nil
+		s.content.Store(&ruleSetContent{})
 	}
 }
 
@@ -215,9 +209,8 @@ func (s *RemoteRuleSet) loadBytes(content []byte) error {
 	if err != nil {
 		return err
 	}
+	s.content.Store(&ruleSetContent{rules: rules, metadata: metadata})
 	s.access.Lock()
-	s.metadata = metadata
-	s.rules = rules
 	callbacks := s.callbacks.Array()
 	s.access.Unlock()
 	for _, callback := range callbacks {
@@ -273,13 +266,7 @@ func (s *RemoteRuleSet) fetch(ctx context.Context, isStart bool) error {
 	default:
 		return E.New("unexpected status: ", response.Status)
 	}
-	if response.ContentLength > 32<<20 {
-		return E.New("rule-set download exceeds 32 MiB")
-	}
-	content, err := io.ReadAll(io.LimitReader(response.Body, (32<<20)+1))
-	if len(content) > 32<<20 {
-		return E.New("rule-set download exceeds 32 MiB")
-	}
+	content, err := io.ReadAll(response.Body)
 	if err != nil {
 		return err
 	}
@@ -332,23 +319,15 @@ func (s *RemoteRuleSet) resolveTransport() (adapter.HTTPTransport, error) {
 }
 
 func (s *RemoteRuleSet) Close() error {
-	s.access.Lock()
-	defer s.access.Unlock()
-	s.rules = nil
+	s.content.Store(&ruleSetContent{})
 	s.cancel()
 	return nil
 }
 
 func (s *RemoteRuleSet) Match(metadata *adapter.InboundContext) bool {
-	s.access.RLock()
-	rules := s.rules
-	s.access.RUnlock()
-	return matchAnyHeadlessRule(rules, metadata)
+	return s.content.Load().Match(metadata)
 }
 
-func (s *RemoteRuleSet) mergeableRule() *DefaultHeadlessRule {
-	s.access.RLock()
-	rules := s.rules
-	s.access.RUnlock()
-	return mergeableRuleIn(rules)
+func (s *RemoteRuleSet) loadContent() *ruleSetContent {
+	return s.content.Load()
 }

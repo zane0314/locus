@@ -55,11 +55,11 @@ func dialConcurrentTCP(ctx context.Context, dialer N.Dialer, network string, des
 	return nil, errors.Join(errs...)
 }
 
-type interfaceTCPDialer struct {
-	ParallelInterfaceDialer
+type parallelNetworkTCPDialer struct {
+	ParallelNetworkDialer
 	strategy func(context.Context, string, M.Socksaddr) (net.Conn, error)
 }
 
-func (d interfaceTCPDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
+func (d parallelNetworkTCPDialer) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
 	return d.strategy(ctx, network, destination)
 }

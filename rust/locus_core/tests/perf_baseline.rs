@@ -1,5 +1,5 @@
 use locus_core::chain_routing::ChainIndex;
-use locus_core::config_builder::{build_config, Purpose};
+use locus_core::config_builder::{build_config, Purpose, TestBatchContext};
 use locus_core::models::{AppData, Group, MergeGroup, Node};
 use locus_core::multicore_planner::{plan_extra_core_with_allocator, CORE_MIHOMO, CORE_XRAY};
 use std::collections::hash_map::DefaultHasher;
@@ -169,4 +169,28 @@ fn benchmark_config_build_and_chain_check_scaling() {
             stable_hash(&cfg)
         );
     }
+
+    let data = build_synthetic_app_data(5000);
+    let sample_ids: Vec<i64> = (1..=100).collect();
+    let t_old = Instant::now();
+    let mut old_hashes = Vec::with_capacity(sample_ids.len());
+    for &id in &sample_ids {
+        let cfg = build_config(&data, Purpose::Test, id, "", None).unwrap();
+        old_hashes.push(stable_hash(&cfg));
+    }
+    let old_ms = t_old.elapsed().as_secs_f64() * 1000.0;
+
+    let t_new = Instant::now();
+    let batch = TestBatchContext::new(data).unwrap();
+    let mut new_hashes = Vec::with_capacity(sample_ids.len());
+    for &id in &sample_ids {
+        let cfg = batch.build_for_node(id).unwrap();
+        new_hashes.push(stable_hash(&cfg));
+    }
+    let new_ms = t_new.elapsed().as_secs_f64() * 1000.0;
+    assert_eq!(old_hashes, new_hashes, "TestBatchContext output must match build_config byte-for-byte");
+    println!(
+        "BENCH_TEST_BATCH n=5000 sample=100 old_ms={old_ms:.3} new_ms={new_ms:.3} speedup={:.1}x",
+        old_ms / new_ms.max(0.001)
+    );
 }

@@ -98,7 +98,7 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
             db.execSQL("UPDATE state SET payload=?,revision=revision+1 WHERE id=1",arrayOf(metaOnly.toJson()))
         }
     }
-    private fun load(db:SQLiteDatabase):Cache {
+    private fun load(db:SQLiteDatabase,allowRepairWrite:Boolean=true):Cache {
         if(com.zane.zanebox.BuildConfig.DEBUG) android.util.Log.d("LinksStore","snapshot thread=${Thread.currentThread().name}")
         // Revisions are read before content: content can only be newer than its label, never older.
         val (revision,statusRevision,kvRevision,statusDeleteRevision)=db.rawQuery("SELECT revision,status_revision,kv_revision,status_delete_revision FROM state WHERE id=1",null).use {
@@ -108,6 +108,7 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
         val old=cache
         if(old!=null && old.revision==revision && old.statusRevision==statusRevision && old.kvRevision==kvRevision && old.statusDeleteRevision==statusDeleteRevision) return old
         var loadedRevision=revision
+        var repairedInMemory=false
         val base:AppData
         val reuseNodeMaps=old!=null && old.revision==revision
         if(reuseNodeMaps) {
@@ -119,9 +120,13 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
             val parsed=if(loadedNodes.isEmpty() && meta.nodes.isNotEmpty()) meta else meta.copy(nodes=loadedNodes)
             base=repairSocks(parsed)
             if(base!==parsed) {
-                syncNodesDiff(db,parsed.nodes,base.nodes)
-                db.execSQL("UPDATE state SET revision=revision+1 WHERE id=1")
-                loadedRevision++
+                if(allowRepairWrite) {
+                    syncNodesDiff(db,parsed.nodes,base.nodes)
+                    db.execSQL("UPDATE state SET revision=revision+1 WHERE id=1")
+                    loadedRevision++
+                } else {
+                    repairedInMemory=true
+                }
             }
         }
         val status=if(old!=null && old.statusRevision==statusRevision && old.statusDeleteRevision==statusDeleteRevision) {
@@ -149,12 +154,12 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
             loadedRevision,statusRevision,statusDeleteRevision,kvRevision,base,status,kv,
             cachedNodesById=if(reuseNodeMaps) old!!.nodesById else null,
             cachedNodeIndexById=if(reuseNodeMaps) old!!.nodeIndexById else null,
-        ).also { if(loadedRevision==revision) cache=it }
+        ).also { if(loadedRevision==revision && !repairedInMemory) cache=it }
     }
     @Synchronized fun snapshot():AppData {
         val db=readableDatabase
-        db.beginTransactionNonExclusive()
-        return try { load(db).merged.also { db.setTransactionSuccessful() } } finally { db.endTransaction() }
+        db.beginTransactionReadOnly()
+        return try { load(db,allowRepairWrite=false).merged.also { db.setTransactionSuccessful() } } finally { db.endTransaction() }
     }
     /** Startup mode/boot flags do not need a complete AppData snapshot. Call off the main thread. */
     @Synchronized fun readSetting(key:String,default:String=""):String = readableDatabase.rawQuery("SELECT value FROM kv WHERE key=?",arrayOf(key)).use { if(it.moveToFirst() && !it.isNull(0)) it.getString(0) else default }
@@ -358,8 +363,8 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
     private companion object {
         val DEFAULT=NodeState()
         fun readAllNodes(db:SQLiteDatabase):List<Node> {
-            val out=ArrayList<Node>()
-            db.rawQuery("SELECT id,group_id,name,outbound,share_link,ord,metadata FROM nodes ORDER BY seq",null).use { c ->
+            return db.rawQuery("SELECT id,group_id,name,outbound,share_link,ord,metadata FROM nodes ORDER BY seq",null).use { c ->
+                val out=ArrayList<Node>(c.count.coerceAtLeast(0))
                 while(c.moveToNext()) {
                     out.add(Node(
                         id=c.getLong(0),
@@ -371,8 +376,8 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
                         metadata=c.getString(6),
                     ))
                 }
+                out
             }
-            return out
         }
         fun writeAllNodes(db:SQLiteDatabase,nodes:List<Node>) {
             db.delete("nodes",null,null)

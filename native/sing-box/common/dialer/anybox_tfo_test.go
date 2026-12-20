@@ -19,7 +19,7 @@ func TestAnyBoxTFOCloseCancelsDial(t *testing.T) {
 		<-ctx.Done()
 		return ctx.Err()
 	}}}
-	conn, err := DialSlowContext(d, context.Background(), "tcp", M.ParseSocksaddr("127.0.0.1:1"))
+	conn, err := DialSlowContext(d, context.Background(), "", "tcp", M.ParseSocksaddr("127.0.0.1:1"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -46,7 +46,7 @@ func TestAnyBoxTFOCloseCancelsDial(t *testing.T) {
 	}
 	select {
 	case e := <-done:
-		if !errors.Is(e, os.ErrClosed) {
+		if !errors.Is(e, os.ErrClosed) && !errors.Is(e, context.Canceled) {
 			t.Fatal(e)
 		}
 	case <-time.After(time.Second):

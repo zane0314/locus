@@ -74,7 +74,19 @@ private data class RuleCatalogEntry(val name:String,val url:String,val page:Stri
         val smartSettings=data.settings.filterKeys{
             it.startsWith("smart.") || it.startsWith("smartRules.") || it.startsWith("smartUrl.") || it.startsWith("smartCustom.") || it=="smartPolicyOrder"
         }
-        listOf(data.groups,data.merges,smartSettings,data.nodes.map{listOf(it.id,it.groupId,it.name,it.outbound,it.metadata)})
+        // Allocation-free structural fingerprint: ignores dynamic ping/status/tx/rx updates during testing.
+        var h1=1125899906842597L
+        var h2=0x9e3779b97f4a7c15uL.toLong()
+        for(n in data.nodes) {
+            h1=h1*31L+n.id
+            h1=h1*31L+n.groupId
+            h1=h1*31L+n.name.hashCode()
+            h1=h1*31L+n.outbound.hashCode()
+            h1=h1*31L+n.metadata.hashCode()
+            h2=(h2 xor (n.id*0x517cc1b727220a95L))
+            h2=java.lang.Long.rotateLeft(h2,13)*5L+n.outbound.length
+        }
+        listOf(data.groups,data.merges,smartSettings,data.nodes.size,h1,h2)
     }
     val configWarnings by produceState<List<String>>(emptyList(),warningsKey){
         value=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO){

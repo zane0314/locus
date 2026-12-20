@@ -17,6 +17,7 @@ local.properties
 
 # Internal handoff / acceptance evidence
 .ai/
+reports
 reports/
 
 # Upstream test fixtures containing private-key material (kept local only)

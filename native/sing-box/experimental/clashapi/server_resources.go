@@ -187,7 +187,11 @@ func (s *Server) downloadZIP(ctx context.Context, body io.Reader, output string)
 		if trimDir {
 			_, name, _ = strings.Cut(name, "/")
 		}
-		target := filepath.Join(extracted, filepath.FromSlash(name))
+		relativePath := filepath.FromSlash(name)
+		if !filepath.IsLocal(relativePath) {
+			return E.New("invalid external UI archive entry: ", file.Name)
+		}
+		target := filepath.Join(extracted, relativePath)
 		if err = filemanager.MkdirAll(ctx, filepath.Dir(target), 0o755); err != nil {
 			return err
 		}

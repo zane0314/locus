@@ -186,11 +186,62 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
     val sortSettings=remember(data.settings){data.settings.filterKeys{it.startsWith("sort_ping_") || it.startsWith("sort_group_") || it.startsWith("sort_mode_group_") || it.startsWith("legacy.preference.anybox_nodes.sort_group_")}}
     val autoAllowed=remember(activeNodes){activeNodes.any{!it.outbound.contains("\"custom\"") || runCatching{JSONObject(it.outbound).optString("type")!="custom"}.getOrDefault(false)}}
     val showAddress=data.bool("alwaysShowAddress")
-    val groupNodes=remember(data.nodes,data.groups,search,sortSettings) {
-        val filtered=data.nodes.filter{search.isBlank() || it.name.contains(search,true)}.groupBy{it.groupId}
-        val grouped=orderedGroups.associate{it.id to filtered[it.id].orEmpty().sortedWith(nodeComparator(data,it))}
-        grouped+(0L to orderedGroups.filter{it.enabled}.flatMap{grouped[it.id].orEmpty()})
+    val baseGroupNodes=remember(data.nodes,orderedGroups,sortSettings) {
+        val buckets=HashMap<Long,ArrayList<Node>>(orderedGroups.size*2+1)
+        for(n in data.nodes) {
+            buckets.getOrPut(n.groupId) { ArrayList() }.add(n)
+        }
+        val grouped=HashMap<Long,List<Node>>(orderedGroups.size*2+2)
+        var totalEnabled=0
+        for(g in orderedGroups) {
+            val list=buckets[g.id]
+            if(list==null || list.isEmpty()) {
+                grouped[g.id]=emptyList()
+            } else {
+                list.sortWith(nodeComparator(data,g))
+                grouped[g.id]=list
+                if(g.enabled) totalEnabled+=list.size
+            }
+        }
+        val allEnabled=ArrayList<Node>(totalEnabled)
+        for(g in orderedGroups) {
+            if(g.enabled) grouped[g.id]?.let { allEnabled.addAll(it) }
+        }
+        grouped[0L]=allEnabled
+        grouped
     }
+    val trimmedSearch=search.trim()
+    val searchState by produceState<Triple<Map<Long,List<Node>>,String,Map<Long,List<Node>>>>(
+        initialValue=Triple(baseGroupNodes,"",baseGroupNodes),
+        baseGroupNodes,
+        trimmedSearch,
+    ) {
+        if(trimmedSearch.isBlank()) {
+            value=Triple(baseGroupNodes,"",baseGroupNodes)
+        } else if(data.nodes.size<=300) {
+            value=Triple(
+                baseGroupNodes,
+                trimmedSearch,
+                baseGroupNodes.mapValues { (_,list) -> list.filter { it.name.contains(trimmedSearch,ignoreCase=true) } },
+            )
+        } else {
+            val filtered=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
+                val out=HashMap<Long,List<Node>>(baseGroupNodes.size*2+1)
+                for((gid,list) in baseGroupNodes) {
+                    val matched=ArrayList<Node>()
+                    for(n in list) {
+                        if(n.name.contains(trimmedSearch,ignoreCase=true)) matched.add(n)
+                    }
+                    out[gid]=matched
+                }
+                out
+            }
+            value=Triple(baseGroupNodes,trimmedSearch,filtered)
+        }
+    }
+    val groupNodes=if(trimmedSearch.isBlank()) baseGroupNodes
+        else if(searchState.first==baseGroupNodes && searchState.second==trimmedSearch) searchState.third
+        else emptyMap()
     LaunchedEffect(data.browseGroupId,search) { selectingNodes=false;selectedNodes=emptySet() }
     LaunchedEffect(data.nodes) { selectedNodes=selectedNodes.intersect(data.nodes.map{it.id}.toSet()) }
     fun deleteNodes(ids:Set<Long>) {

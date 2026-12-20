@@ -30,7 +30,10 @@ func TestAnyBoxFakeIPCrashChild(t *testing.T) {
 		t.Fatal(err)
 	}
 	service.MustRegister[adapter.CacheFile](ctx, cache)
-	store := fakeip.NewStore(ctx, logger.NOP(), netip.MustParsePrefix("198.18.0.0/24"), netip.MustParsePrefix("fd00::/120"))
+	store, err := fakeip.NewStore(ctx, logger.NOP(), netip.MustParsePrefix("198.18.0.0/24"), netip.MustParsePrefix("fd00::/120"))
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := store.Start(); err != nil {
 		t.Fatal(err)
 	}

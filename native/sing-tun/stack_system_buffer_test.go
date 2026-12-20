@@ -7,7 +7,6 @@ import (
 	"net/netip"
 	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/sagernet/sing-tun/gtcpip/header"
 	"github.com/sagernet/sing/common/buf"
@@ -62,18 +61,18 @@ func TestSystemUDPPacketWriter4And6BatchPool(t *testing.T) {
 		TotalLength: header.IPv4MinimumSize + header.UDPMinimumSize,
 		TTL:         64,
 		Protocol:    uint8(header.UDPProtocolNumber),
-		SrcAddr:     netip.MustParseAddr("10.0.0.2"),
-		DstAddr:     netip.MustParseAddr("1.1.1.1"),
+		SrcAddr:     netip.MustParseAddr("1.1.1.1"),
+		DstAddr:     netip.MustParseAddr("10.0.0.2"),
 	})
 	udp4 := header.UDP(hdr4[header.IPv4MinimumSize:])
 	udp4.Encode(&header.UDPFields{SrcPort: 12345, DstPort: 53, Length: header.UDPMinimumSize})
 
 	tun4 := &fakeLinuxTUN{}
 	w4 := &systemUDPPacketWriter4{
-		tun:           tun4,
-		frontHeadroom: 10,
-		header:        hdr4,
-		source:        netip.MustParseAddrPort("10.0.0.2:12345"),
+		tun:            tun4,
+		frontHeadroom:  10,
+		header:         hdr4,
+		identification: new(atomic.Uint32),
 	}
 	b1 := buf.NewSize(w4.FrontHeadroom() + 16)
 	b1.Resize(w4.FrontHeadroom(), 0)
@@ -100,8 +99,8 @@ func TestSystemUDPPacketWriter4And6BatchPool(t *testing.T) {
 		PayloadLength:     header.UDPMinimumSize,
 		TransportProtocol: header.UDPProtocolNumber,
 		HopLimit:          64,
-		SrcAddr:           netip.MustParseAddr("fd00::2"),
-		DstAddr:           netip.MustParseAddr("2606:4700:4700::1111"),
+		SrcAddr:           netip.MustParseAddr("2606:4700:4700::1111"),
+		DstAddr:           netip.MustParseAddr("fd00::2"),
 	})
 	udp6 := header.UDP(hdr6[header.IPv6MinimumSize:])
 	udp6.Encode(&header.UDPFields{SrcPort: 23456, DstPort: 53, Length: header.UDPMinimumSize})
@@ -111,7 +110,6 @@ func TestSystemUDPPacketWriter4And6BatchPool(t *testing.T) {
 		tun:           tun6,
 		frontHeadroom: 10,
 		header:        hdr6,
-		source:        netip.MustParseAddrPort("[fd00::2]:23456"),
 	}
 	b2 := buf.NewSize(w6.FrontHeadroom() + 16)
 	b2.Resize(w6.FrontHeadroom(), 0)
@@ -172,7 +170,7 @@ func TestSystemAcceptLoopClosesUnknownSessionConn(t *testing.T) {
 		ctx:    ctx,
 		logger: logger.NOP(),
 	}
-	tcpNat := NewNat(ctx, 5*time.Second)
+	tcpNat := NewNat(ctx)
 
 	sys.acceptLoop(ln, tcpNat)
 

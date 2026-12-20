@@ -2,6 +2,7 @@ package sniff
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto"
 	"crypto/aes"
@@ -9,7 +10,7 @@ import (
 	"encoding/binary"
 	"io"
 	"os"
-	"sort"
+	"slices"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/common/ja3"
@@ -17,6 +18,7 @@ import (
 	C "github.com/sagernet/sing-box/constant"
 	"github.com/sagernet/sing/common/buf"
 	E "github.com/sagernet/sing/common/exceptions"
+	M "github.com/sagernet/sing/common/metadata"
 
 	"golang.org/x/crypto/hkdf"
 )
@@ -302,30 +304,41 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
 			return os.ErrInvalid
 		}
 	}
-	sort.Slice(fragments, func(i, j int) bool { return fragments[i].offset < fragments[j].offset })
-	buffer := buf.NewSize(5 + int(retained))
+	slices.SortFunc(fragments, func(a, b qCryptoFragment) int {
+		return cmp.Compare(a.offset, b.offset)
+	})
+	var frameLen uint64
+	for _, fragment := range fragments {
+		if fragment.offset > frameLen {
+			break
+		}
+		frameLen = max(frameLen, fragment.offset+fragment.length)
+	}
+	buffer := buf.NewSize(5 + int(frameLen))
 	defer buffer.Release()
-	buffer.Write([]byte{0x16, 0x03, 0x03, 0, 0})
+	buffer.WriteByte(0x16)
+	binary.Write(buffer, binary.BigEndian, uint16(0x0303))
+	binary.Write(buffer, binary.BigEndian, uint16(frameLen))
 	var index uint64
 	for _, fragment := range fragments {
 		if fragment.offset > index {
 			break
 		}
 		end := fragment.offset + fragment.length
-		if end <= index {
-			continue
+		if end > index {
+			buffer.Write(fragment.payload[index-fragment.offset:])
+			index = end
 		}
-		buffer.Write(fragment.payload[index-fragment.offset:])
-		index = end
 	}
-	binary.BigEndian.PutUint16(buffer.Bytes()[3:5], uint16(index))
 	metadata.Protocol = C.ProtocolQUIC
 	fingerprint, err := ja3.Compute(buffer.Bytes())
 	if err != nil {
 		metadata.SniffContext = fragments
 		return E.Cause1(ErrNeedMoreData, err)
 	}
-	metadata.Domain = fingerprint.ServerName
+	if domain := M.ParseSocksaddrHostPort(fingerprint.ServerName, 0).Fqdn; domain != "" && (domain != metadata.ECHPublicName || !slices.Contains(fingerprint.Extensions, extensionEncryptedClientHello)) {
+		metadata.Domain = domain
+	}
 	for metadata.Client == "" && len(frameTypeList) > 0 {
 		if len(frameTypeList) == 1 {
 			metadata.Client = C.ClientFirefox

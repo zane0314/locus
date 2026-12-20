@@ -78,7 +78,7 @@ ANDROID_API=23
 NATIVE_ABI="arm64-v8a"
 NATIVE_ENTRY="jni/$NATIVE_ABI/libgojni.so"
 NATIVE_TAGS='with_conntrack,with_gvisor,with_quic,with_wireguard,with_utls,with_clash_api'
-NATIVE_LDFLAGS='-s -w -X github.com/sagernet/sing-box/constant.Version=1.14.4 -extldflags=-Wl,-z,max-page-size=16384'
+NATIVE_LDFLAGS='-s -w -X github.com/sagernet/sing-box/constant.Version=1.14.10 -extldflags=-Wl,-z,max-page-size=16384'
 GVISOR_MOD='github.com/sagernet/gvisor'
 GVISOR_VERSION='v0.0.0-20260727.0-sing-box-mod.1'
 GVISOR_PATCH="$NATIVE_ROOT/patches/gvisor-$GVISOR_VERSION.patch"

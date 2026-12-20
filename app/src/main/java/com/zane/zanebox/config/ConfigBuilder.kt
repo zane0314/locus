@@ -9,18 +9,34 @@ enum class Purpose { MAIN, TEST, EXPORT }
 
 /** Complete sing-box / multi-core configuration compiler delegated to Rust `locus_core`. */
 object ConfigBuilder {
-    class PreparedTestBatch internal constructor(private val snapshotJson: String) {
-        fun build(nodeId: Long): String = RustCore.callString(
-            "buildConfig",
-            JSONObject()
-                .put("data", snapshotJson)
-                .put("purpose", Purpose.TEST.name)
-                .put("testNodeId", nodeId)
-                .put("runtimeSecret", ""),
-        )
+    class PreparedTestBatch internal constructor(private val batchId: Long) : java.io.Closeable {
+        private val closed = java.util.concurrent.atomic.AtomicBoolean(false)
+
+        fun build(nodeId: Long): String {
+            check(!closed.get()) { "测速批次已释放" }
+            return RustCore.callString(
+                "buildTestConfig",
+                JSONObject()
+                    .put("batchId", batchId)
+                    .put("testNodeId", nodeId),
+            )
+        }
+
+        override fun close() {
+            if (closed.compareAndSet(false, true)) {
+                runCatching {
+                    RustCore.callBool(
+                        "releaseTestBatch",
+                        JSONObject().put("batchId", batchId),
+                    )
+                }
+            }
+        }
     }
 
-    fun prepareTestBatch(data: AppData): PreparedTestBatch = PreparedTestBatch(data.toJson())
+    fun prepareTestBatch(data: AppData): PreparedTestBatch = PreparedTestBatch(
+        RustCore.callLong("createTestBatch", JSONObject().put("data", data.toJson())),
+    )
 
     internal fun normalizeTransportHost(outbound: JSONObject) {
         val result = RustCore.callObject("normalizeTransportHost", JSONObject().put("outbound", outbound))

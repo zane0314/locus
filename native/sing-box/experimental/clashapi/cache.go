@@ -23,11 +23,11 @@ func flushFakeip(ctx context.Context) func(w http.ResponseWriter, r *http.Reques
 		manager := service.FromContext[adapter.DNSTransportManager](ctx)
 		if manager != nil {
 			for _, transport := range manager.Transports() {
-				fake, ok := transport.(adapter.FakeIPTransport)
-				if !ok {
+				fakeIPTransport, isFakeIP := transport.(adapter.FakeIPTransport)
+				if !isFakeIP {
 					continue
 				}
-				err := fake.Store().Reset()
+				err := fakeIPTransport.Store().Reset()
 				if err != nil {
 					render.Status(r, http.StatusInternalServerError)
 					render.JSON(w, r, newError(err.Error()))

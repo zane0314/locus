@@ -22,12 +22,17 @@ func TestAnyBoxRangeAndWriteFailure(t *testing.T) {
 		} else {
 			v6 = p
 		}
-		s := NewStore(context.Background(), logger.NOP(), v4, v6)
-		if err := s.Start(); err == nil {
-			t.Errorf("accepted insufficient prefix %s", cidr)
+		s, err := NewStore(context.Background(), logger.NOP(), v4, v6)
+		if err == nil {
+			if err = s.Start(); err == nil {
+				t.Errorf("accepted insufficient prefix %s", cidr)
+			}
 		}
 	}
-	s := NewStore(context.Background(), logger.NOP(), netip.MustParsePrefix("198.18.0.9/24"), netip.Prefix{})
+	s, err := NewStore(context.Background(), logger.NOP(), netip.MustParsePrefix("198.18.0.9/24"), netip.Prefix{})
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := s.Start(); err != nil {
 		t.Fatal(err)
 	}
