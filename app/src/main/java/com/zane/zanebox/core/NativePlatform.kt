@@ -10,7 +10,8 @@ import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 import android.system.OsConstants
-import libcore.*
+import androidx.annotation.Keep
+import org.json.JSONArray
 import org.json.JSONObject
 import java.net.InetAddress
 import java.net.InetSocketAddress
@@ -18,11 +19,12 @@ import java.net.NetworkInterface as JavaNetworkInterface
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
+@Keep
 class NativePlatform(
     private val context:Context,
     private val vpn:VpnService?,
     private val selector:(String,String)->Unit,
-) : BoxPlatformInterface,NB4AInterface,NetworkPlatformInterface,LocalDNSTransport {
+) : SingBoxPlatformBridge {
     @Volatile var onNetworkChanged:(String,Boolean)->Unit={ _, _ -> }
     private val cm=context.getSystemService(Context.CONNECTIVITY_SERVICE) as ConnectivityManager
     @Volatile var tun:ParcelFileDescriptor?=null
@@ -33,7 +35,7 @@ class NativePlatform(
     @Volatile private var underlying:Network?=null
     private val available=ConcurrentHashMap<Network,LinkProperties>()
     private val capabilitiesCache=ConcurrentHashMap<Network,NetworkCapabilities>()
-    private val monitors=ConcurrentHashMap<Long,InterfaceUpdateListener>()
+    private val monitors=ConcurrentHashMap<Long,Long>()
     private val tokens=AtomicLong()
     private val lifecycleLock=Any()
     private var networkRegistered=false
@@ -70,7 +72,8 @@ class NativePlatform(
     fun currentNetworkSignature():String = lastValidatedSignature
     fun initialize() = synchronized(lifecycleLock) {
         if(registered) return
-        go.Seq.setContext(context)
+        SingBoxNative.ensureLoaded(context)
+        @Suppress("DEPRECATION")
         cm.allNetworks.filter { n -> cm.getNetworkCapabilities(n)?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED) }==true }.forEach { n -> cm.getLinkProperties(n)?.let { available[n]=it } }
         underlying=cm.activeNetwork?.takeIf { available.containsKey(it) }
             ?: available.keys.sortedWith(compareByDescending<Network> { cm.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true }.thenByDescending { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true }.thenBy { it.toString() }).firstOrNull()
@@ -87,8 +90,7 @@ class NativePlatform(
             },androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
             receiverRegistered=true
             val assets=java.io.File(context.filesDir,"core-assets").also { it.mkdirs() }
-            Libcore.initCore(context.packageName+":bg",context.cacheDir.absolutePath,assets.absolutePath+"/",assets.absolutePath+"/",2048,true,this,this,this)
-            Libcore.setNetworkPlatformInterface(this)
+            SingBoxNative.initPlatform(context.packageName+":bg",context.cacheDir.absolutePath,assets.absolutePath+"/",assets.absolutePath+"/",2048,true,this)
             registered=true
         } catch(t:Throwable) {
             if(receiverRegistered) { runCatching { context.unregisterReceiver(packageReceiver) };receiverRegistered=false }
@@ -113,7 +115,7 @@ class NativePlatform(
         lastNetwork=key
         vpn?.setUnderlyingNetworks(active?.let { arrayOf(it) })
         if(com.zane.zanebox.BuildConfig.DEBUG) android.util.Log.d("LinksNetwork","default interface updated: $name/$index validated=$validated")
-        monitors.values.forEach { listener -> runCatching { listener.updateDefaultInterface(name,index) } }
+        monitors.values.forEach { monitorId -> runCatching { SingBoxNative.updateDefaultInterface(monitorId,name,index) } }
         if(registered && netSig!=lastValidatedSignature) {
             lastValidatedSignature=netSig
             runCatching { onNetworkChanged(netSig,validated && netSig.isNotBlank()) }
@@ -121,25 +123,37 @@ class NativePlatform(
             lastValidatedSignature=netSig
         }
     }
-    override fun autoDetectInterfaceControl(fd:Int) {
+    fun autoDetectInterfaceControl(fd:Int) {
         if(tun!=null) check(vpn?.protect(fd)==true) { "代理套接字保护失败" }
         underlying?.let { network -> runCatching { ParcelFileDescriptor.fromFd(fd).use { network.bindSocket(it.fileDescriptor) } } }
     }
-    override fun useProcFS()=Build.VERSION.SDK_INT<29
-    override fun findConnectionOwner(ipProtocol:Int,sourceAddress:String,sourcePort:Int,destinationAddress:String,destinationPort:Int):Int {
+    @Keep override fun protectFd(fd:Int) = autoDetectInterfaceControl(fd)
+    @Keep override fun useProcFS():Boolean = Build.VERSION.SDK_INT<29
+    @Keep override fun findConnectionOwner(ipProtocol:Int,sourceAddressUtf8:ByteArray,sourcePort:Int,destinationAddressUtf8:ByteArray,destinationPort:Int):Int {
         if(Build.VERSION.SDK_INT<29) return -1
-        return cm.getConnectionOwnerUid(ipProtocol,InetSocketAddress(InetAddress.getByName(sourceAddress),sourcePort),InetSocketAddress(InetAddress.getByName(destinationAddress),destinationPort))
+        val src=sourceAddressUtf8.toString(Charsets.UTF_8)
+        val dst=destinationAddressUtf8.toString(Charsets.UTF_8)
+        return cm.getConnectionOwnerUid(ipProtocol,InetSocketAddress(InetAddress.getByName(src),sourcePort),InetSocketAddress(InetAddress.getByName(dst),destinationPort))
     }
-    override fun packageNameByUid(uid:Int):String = synchronized(uidPackages) {uidPackages.get(uid) ?: context.packageManager.getPackagesForUid(uid)?.filter { it.isNotBlank() }?.distinct()?.joinToString("\n").orEmpty().also {uidPackages.put(uid,it)}}
-    override fun uidByPackageName(packageName:String):Int = if(Build.VERSION.SDK_INT>=24) context.packageManager.getPackageUid(packageName,0) else context.packageManager.getApplicationInfo(packageName,0).uid
-    override fun wifiState():String = runCatching {
+    @Keep override fun packageNameByUid(uid:Int):ByteArray {
+        val result=synchronized(uidPackages) {uidPackages.get(uid) ?: context.packageManager.getPackagesForUid(uid)?.filter { it.isNotBlank() }?.distinct()?.joinToString("\n").orEmpty().also {uidPackages.put(uid,it)}}
+        return result.toByteArray(Charsets.UTF_8)
+    }
+    @Keep override fun uidByPackageName(packageNameUtf8:ByteArray):Int {
+        val pkg=packageNameUtf8.toString(Charsets.UTF_8)
+        return if(Build.VERSION.SDK_INT>=24) context.packageManager.getPackageUid(pkg,0) else context.packageManager.getApplicationInfo(pkg,0).uid
+    }
+    @Keep override fun wifiState():ByteArray = runCatching {
         @Suppress("DEPRECATION") val info=(context.applicationContext.getSystemService(Context.WIFI_SERVICE) as android.net.wifi.WifiManager).connectionInfo
         val ssid=info.ssid.orEmpty().trim('"').takeUnless { it=="<unknown ssid>" }.orEmpty()
-        ssid+","+info.bssid.orEmpty()
-    }.getOrDefault(",")
-    override fun useOfficialAssets()=false
-    override fun selector_OnProxySelected(selectorTag:String,tag:String) { selector(selectorTag,tag) }
-    override fun openTun(singTunOptionsJson:String,tunPlatformOptionsJson:String):Long {
+        (ssid+","+info.bssid.orEmpty()).toByteArray(Charsets.UTF_8)
+    }.getOrDefault(",".toByteArray(Charsets.UTF_8))
+    @Keep override fun useOfficialAssets():Boolean = false
+    @Keep override fun onProxySelected(selectorTagUtf8:ByteArray,tagUtf8:ByteArray) {
+        selector(selectorTagUtf8.toString(Charsets.UTF_8),tagUtf8.toString(Charsets.UTF_8))
+    }
+    @Keep override fun openTun(tunOptionsUtf8:ByteArray,platformOptionsUtf8:ByteArray):Int {
+        val singTunOptionsJson=tunOptionsUtf8.toString(Charsets.UTF_8)
         if(com.zane.zanebox.BuildConfig.DEBUG)java.io.File(context.cacheDir,"tun-options.json").writeText(singTunOptionsJson)
         val o=JSONObject(singTunOptionsJson)
         val builder=checkNotNull(vpn) { "仅代理模式没有VPN接口" }.Builder().setSession("Links").setMtu(o.optInt("MTU",9000))
@@ -154,7 +168,6 @@ class NativePlatform(
             val legacyExclude=Build.VERSION.SDK_INT<33
             (if(legacyExclude && exclude4.isNotEmpty()) RouteMath.subtract(v4,exclude4) else v4).forEach { prefix(it,builder::addRoute) }
             if(strings("Inet6Address").isNotEmpty()) (if(legacyExclude && exclude6.isNotEmpty()) RouteMath.subtract(v6,exclude6) else v6).forEach { prefix(it,builder::addRoute) }
-            // The tun DNS address sits inside 172.16.0.0/12, so it must stay routed when LAN ranges are carved out.
             if(legacyExclude && (exclude4.isNotEmpty() || exclude6.isNotEmpty())) dnsServers.forEach { server -> builder.addRoute(server,if(server.contains(':')) 128 else 32) }
         }
         dnsServers.forEach { builder.addDnsServer(it) }
@@ -169,7 +182,7 @@ class NativePlatform(
         builder.setBlocking(false)
         val next=builder.establish() ?: error("VPN接口创建失败，请重新授权")
         tun?.close();tun=next
-        return next.fd.toLong()
+        return next.fd
     }
     fun closeTun() { tun?.close();tun=null }
     fun close() = synchronized(lifecycleLock) {
@@ -180,36 +193,61 @@ class NativePlatform(
         registered=false
         networkCallbackThread?.quitSafely();networkCallbackThread=null
     }
-    override fun startDefaultInterfaceMonitor(listener:InterfaceUpdateListener):Long { val token=tokens.incrementAndGet();monitors[token]=listener
+    @Keep override fun startDefaultInterfaceMonitor(monitorId:Long):Long {
+        monitors[monitorId]=monitorId
         val name=underlying?.let {available[it]?.interfaceName}.orEmpty()
         val index=if(name.isBlank())-1 else runCatching {JavaNetworkInterface.getByName(name)?.index ?: -1}.getOrDefault(-1)
-        listener.updateDefaultInterface(name,index)
-        return token }
-    override fun closeDefaultInterfaceMonitor(token:Long) { monitors.remove(token) }
-    override fun getInterfaces():NetworkInterfaceIterator {
-        val list=JavaNetworkInterface.getNetworkInterfaces()?.toList().orEmpty().mapNotNull { j ->
+        SingBoxNative.updateDefaultInterface(monitorId,name,index)
+        return monitorId
+    }
+    @Keep override fun closeDefaultInterfaceMonitor(token:Long) { monitors.remove(token) }
+    @Keep override fun getInterfacesJson():ByteArray {
+        val arr=JSONArray()
+        JavaNetworkInterface.getNetworkInterfaces()?.toList().orEmpty().forEach { j ->
             runCatching {
                 val props=available.values.firstOrNull { it.interfaceName==j.name }
                 val network=available.entries.firstOrNull { it.value.interfaceName==j.name }?.key
                 val caps=network?.let { cm.getNetworkCapabilities(it) }
-                NetworkInterface().apply {
-                    name=j.name;index=j.index;mtu=runCatching { j.mtu }.getOrDefault(1500)
-                    flags=(if(j.isUp) OsConstants.IFF_UP or OsConstants.IFF_RUNNING else 0) or (if(j.isLoopback) OsConstants.IFF_LOOPBACK else 0) or (if(j.supportsMulticast()) OsConstants.IFF_MULTICAST else 0)
-                    addresses=StringValues(j.interfaceAddresses.mapNotNull { ia -> ia.address?.hostAddress?.substringBefore('%')?.let { "$it/${ia.networkPrefixLength}" } })
-                    setDNSServer(StringValues(props?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()))
-                    type=when { caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true -> Libcore.InterfaceTypeWIFI;caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)==true -> Libcore.InterfaceTypeCellular;caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)==true -> Libcore.InterfaceTypeEthernet;else -> Libcore.InterfaceTypeOther }
-                    metered=caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)!=true
+                val flags=(if(j.isUp) OsConstants.IFF_UP or OsConstants.IFF_RUNNING else 0) or
+                    (if(j.isLoopback) OsConstants.IFF_LOOPBACK else 0) or
+                    (if(j.supportsMulticast()) OsConstants.IFF_MULTICAST else 0)
+                val type=when {
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true -> SingBoxNative.INTERFACE_TYPE_WIFI
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)==true -> SingBoxNative.INTERFACE_TYPE_CELLULAR
+                    caps?.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)==true -> SingBoxNative.INTERFACE_TYPE_ETHERNET
+                    else -> SingBoxNative.INTERFACE_TYPE_OTHER
                 }
-            }.getOrNull()
+                val addrs=JSONArray()
+                j.interfaceAddresses.mapNotNull { ia -> ia.address?.hostAddress?.substringBefore('%')?.let { "$it/${ia.networkPrefixLength}" } }.forEach { addrs.put(it) }
+                val dns=JSONArray()
+                props?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty().forEach { dns.put(it) }
+                arr.put(
+                    JSONObject()
+                        .put("name",j.name)
+                        .put("index",j.index)
+                        .put("mtu",runCatching { j.mtu }.getOrDefault(1500))
+                        .put("flags",flags)
+                        .put("type",type)
+                        .put("metered",caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)!=true)
+                        .put("addresses",addrs)
+                        .put("dnsServers",dns)
+                )
+            }
         }
-        return object:NetworkInterfaceIterator { var i=0;override fun hasNext()=i<list.size;override fun next()=list[i++];override fun length()=list.size }
+        return arr.toString().toByteArray(Charsets.UTF_8)
     }
-    override fun raw()=Build.VERSION.SDK_INT>=29
-    override fun networkHandle():Long = if(Build.VERSION.SDK_INT>=23) underlying?.networkHandle ?: 0 else 0
-    override fun lookup(ctx:ExchangeContext,network:String,domain:String) {
-        try { val addresses=underlying?.getAllByName(domain) ?: InetAddress.getAllByName(domain);ctx.success(addresses.filter { (network!="ip4" || it is java.net.Inet4Address)&&(network!="ip6" || it is java.net.Inet6Address) }.mapNotNull { it.hostAddress?.substringBefore('%') }.joinToString("\n")) }
-        catch(_:Exception) { ctx.errorCode(2) }
+    @Keep override fun localDnsRaw():Boolean = Build.VERSION.SDK_INT>=29
+    @Keep override fun localDnsNetworkHandle():Long = if(Build.VERSION.SDK_INT>=23) underlying?.networkHandle ?: 0L else 0L
+    @Keep override fun localDnsLookup(networkUtf8:ByteArray,domainUtf8:ByteArray):ByteArray {
+        val network=networkUtf8.toString(Charsets.UTF_8)
+        val domain=domainUtf8.toString(Charsets.UTF_8)
+        val addresses=underlying?.getAllByName(domain) ?: InetAddress.getAllByName(domain)
+        val joined=addresses.filter { (network!="ip4" || it is java.net.Inet4Address)&&(network!="ip6" || it is java.net.Inet6Address) }
+            .mapNotNull { it.hostAddress?.substringBefore('%') }
+            .joinToString("\n")
+        return joined.toByteArray(Charsets.UTF_8)
     }
-    override fun exchange(ctx:ExchangeContext,message:ByteArray) { ctx.errorCode(2) }
+    @Keep override fun subDnsProtect(queryId:Long,fd:Int) {
+        SingBoxNative.dispatchSubDnsProtect(queryId,fd)
+    }
 }
-class StringValues(private val values:List<String>) : StringIterator { private var i=0;override fun hasNext()=i<values.size;override fun next()=values[i++];override fun length()=values.size }

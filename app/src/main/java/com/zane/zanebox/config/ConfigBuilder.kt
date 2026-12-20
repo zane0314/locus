@@ -25,14 +25,21 @@ object ConfigBuilder {
         override fun close() {
             if (closed.compareAndSet(false, true)) {
                 runCatching {
-                    RustCore.callBool(
+                    val removed = RustCore.callBool(
                         "releaseTestBatch",
                         JSONObject().put("batchId", batchId),
                     )
+                    if (!removed) {
+                        runCatching { android.util.Log.w("LinksConfig", "releaseTestBatch($batchId) handle already released or unknown") }
+                    }
+                }.onFailure { err ->
+                    runCatching { android.util.Log.w("LinksConfig", "releaseTestBatch($batchId) failed: ${err.message}", err) }
                 }
             }
         }
     }
+
+    internal fun activeTestBatchCount(): Int = RustCore.callInt("activeTestBatchCount")
 
     fun prepareTestBatch(data: AppData): PreparedTestBatch = PreparedTestBatch(
         RustCore.callLong("createTestBatch", JSONObject().put("data", data.toJson())),

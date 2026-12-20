@@ -502,12 +502,21 @@ fn dispatch(op: &str, body: &str) -> Result<Value, String> {
         }
         "releaseTestBatch" => {
             let req = parse_req(body)?;
-            if let Some(batch_id) = req.get("batchId").and_then(Value::as_u64) {
-                if let Ok(mut map) = TEST_BATCHES.lock() {
-                    map.remove(&batch_id);
-                }
-            }
-            Ok(Value::Bool(true))
+            let batch_id = req
+                .get("batchId")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "缺少 batchId".to_string())?;
+            let mut map = TEST_BATCHES
+                .lock()
+                .map_err(|_| "测速批次锁异常".to_string())?;
+            Ok(Value::Bool(map.remove(&batch_id).is_some()))
+        }
+        "activeTestBatchCount" => {
+            let count = TEST_BATCHES
+                .lock()
+                .map_err(|_| "测速批次锁异常".to_string())?
+                .len();
+            Ok(json!(count))
         }
         "buildConfig" => {
             let req = parse_req(body)?;
@@ -722,6 +731,29 @@ fn dispatch(op: &str, body: &str) -> Result<Value, String> {
                 &tested_ids,
                 &excluded_ids
             )))
+        }
+
+        "unxz" => {
+            let req = parse_req(body)?;
+            let src = req_str(&req, "srcPath")?;
+            let dst = req_str(&req, "dstPath")?;
+            let max_bytes = req
+                .get("maxBytes")
+                .and_then(Value::as_u64)
+                .ok_or_else(|| "缺少 maxBytes".to_string())?;
+            let written = crate::archive_crypto::unxz_file(src, dst, max_bytes)?;
+            Ok(json!(written))
+        }
+        "verifyEd25519" => {
+            let req = parse_req(body)?;
+            let public_key = req_str(&req, "publicKey")?;
+            let message_b64 = req_str(&req, "messageB64")?;
+            let signature = req_str(&req, "signature")?;
+            Ok(Value::Bool(crate::archive_crypto::verify_ed25519(
+                public_key,
+                message_b64,
+                signature,
+            )?))
         }
 
         other => Err(format!("未知 RustCore 操作: {other}")),

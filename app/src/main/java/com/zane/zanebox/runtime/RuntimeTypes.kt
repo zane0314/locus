@@ -35,6 +35,10 @@ internal enum class RuntimeCommand(val wire:String) {
     CANCEL_SPEED("cancelSpeed"),
     STUN("stun"),
     CANCEL_STUN("cancelStun"),
-    TARGET_TEST("targetTest");
+    TARGET_TEST("targetTest"),
+    RESOLVE_SUBSCRIPTION_DNS("resolveSubscriptionDns"),
+    QUERY_CORE_INFO("queryCoreInfo"),
+    RESTART_BG_PROCESS("restartBgProcess"),
+    RECYCLE_EXTRA_CORES("recycleExtraCores");
     companion object {fun fromWire(wire:String)=entries.firstOrNull {it.wire==wire}}
 }

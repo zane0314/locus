@@ -269,6 +269,12 @@ import org.json.JSONObject
     var confirmation by remember{mutableStateOf<Pair<String,()->Unit>?>(null)}
     var downloadCoreKind by remember{mutableStateOf<String?>(null)}
     val coreStatuses by vm.extraCoreStatuses.collectAsStateWithLifecycle()
+    val managedCores by vm.managedCoreStatuses.collectAsStateWithLifecycle()
+    val liveCoreInfoRaw by vm.liveCoreInfo.collectAsStateWithLifecycle()
+    LaunchedEffect(Unit) { vm.service.queryCoreInfo() }
+    val liveSingBoxInfo = remember(liveCoreInfoRaw) {
+        runCatching { org.json.JSONObject(liveCoreInfoRaw) }.getOrNull()
+    }
     val context=LocalContext.current
     val sections=preferenceSections(data)
     fun resolvedIpv6Mode():String = data.resolvedIpv6Mode()
@@ -293,44 +299,142 @@ import org.json.JSONObject
                 }
             }}
             if(title=="软件设置") {
-                item{UiSection("附加内核管理")}
+                item{
+                    Row(
+                        Modifier.fillMaxWidth().padding(top=6.dp),
+                        verticalAlignment=androidx.compose.ui.Alignment.CenterVertically,
+                        horizontalArrangement=Arrangement.SpaceBetween,
+                    ) {
+                        UiSection("内核管理")
+                        TextButton(
+                            onClick={ vm.checkCoreUpdates() },
+                            modifier=Modifier.heightIn(min=48.dp).testTag("core_check_updates"),
+                        ) { Text(uiText("检查更新")) }
+                    }
+                }
                 item{UiCard {
-                    com.zane.zanebox.core.ExtraCoreManager.SUPPORTED_KINDS.forEachIndexed { idx, kind ->
-                        val st = coreStatuses[kind]
-                        val coreName = com.zane.zanebox.core.ExtraCoreNative.displayName(kind)
-                        val sub = when {
-                            st?.isDownloading == true -> uiText("正在下载 %s…", coreName)
-                            st?.isInstalled == true -> uiText("已下载 · %s", bytes(st.installedBytes))
-                            else -> uiText("未下载 · 压缩包 %s", bytes(st?.compressedBytes ?: 0L))
-                        }
+                    val sbManaged = managedCores[com.zane.zanebox.core.MultiCorePlanner.CORE_SING_BOX]
+                    val sbVer = liveSingBoxInfo?.optString("version")?.lineSequence()?.firstOrNull()?.takeIf { it.isNotBlank() }
+                        ?: sbManaged?.installedVersion?.takeIf { it.isNotBlank() } ?: "内置保底"
+                    val sbSourceLabel = if (sbManaged?.source == com.zane.zanebox.core.CoreSourceKind.EXTERNAL_SLOT) {
+                        "外部热更 (${sbManaged.activeSlot ?: "slot"})"
+                    } else "内置保底"
+                    val sbSubtitle = buildString {
+                        append("$sbVer · $sbSourceLabel")
+                        if (!sbManaged?.remoteVersion.isNullOrBlank()) append("\n远端：${sbManaged!!.remoteVersion}")
+                        if (!sbManaged?.releaseNotes.isNullOrBlank()) append(" — ${sbManaged!!.releaseNotes}")
+                        if (!sbManaged?.incompatibleReason.isNullOrBlank()) append("\n${sbManaged!!.incompatibleReason}")
+                        if (!sbManaged?.lastRollbackReason.isNullOrBlank()) append("\n${sbManaged!!.lastRollbackReason}")
+                    }
+                    Column {
                         UiRow(
-                            title=coreName,
-                            subtitle=sub,
+                            title="sing-box",
+                            subtitle=sbSubtitle,
                             icon=Icons.Outlined.Memory,
                             translateTitle=false,
                             translateSubtitle=false,
                             chevron=false,
-                            modifier=Modifier.testTag("extra_core_row_$kind"),
+                            summaryLines=4,
+                            modifier=Modifier.testTag("managed_core_row_sing-box"),
                             trailing={
                                 when {
-                                    st?.isDownloading == true -> TextButton(
-                                        onClick={ vm.cancelExtraCoreDownload(kind) },
-                                        modifier=Modifier.testTag("extra_core_cancel_$kind"),
+                                    sbManaged?.downloading == true -> TextButton(
+                                        onClick={ vm.cancelManagedCoreDownload(com.zane.zanebox.core.MultiCorePlanner.CORE_SING_BOX) },
+                                        modifier=Modifier.heightIn(min=48.dp).testTag("managed_core_cancel_sing-box"),
                                     ) { Text(uiText("取消")) }
-                                    st?.isInstalled == true -> {
-                                        val deletePrompt = uiText("删除 %s 内核？若当前正在使用，将先停止连接并回切至 sing-box。", coreName)
+                                    sbManaged?.updateAvailable == true -> TextButton(
+                                        onClick={ vm.updateManagedCore(com.zane.zanebox.core.MultiCorePlanner.CORE_SING_BOX) },
+                                        modifier=Modifier.heightIn(min=48.dp).testTag("managed_core_update_sing-box"),
+                                    ) { Text(uiText("更新")) }
+                                    sbManaged?.source == com.zane.zanebox.core.CoreSourceKind.EXTERNAL_SLOT -> Row {
+                                        if (sbManaged.canRollbackPrevious) {
+                                            TextButton(
+                                                onClick={ vm.rollbackManagedCore(com.zane.zanebox.core.MultiCorePlanner.CORE_SING_BOX) },
+                                                modifier=Modifier.heightIn(min=48.dp).testTag("managed_core_rollback_sing-box"),
+                                            ) { Text(uiText("回滚")) }
+                                        }
                                         TextButton(
-                                            onClick={ confirmation = deletePrompt to { vm.deleteExtraCore(kind) } },
-                                            modifier=Modifier.testTag("extra_core_delete_$kind"),
-                                        ) { Text(uiText("删除")) }
+                                            onClick={
+                                                confirmation = "恢复 sing-box 内置保底内核并重启后台进程？" to {
+                                                    vm.resetManagedCoreToBuiltin(com.zane.zanebox.core.MultiCorePlanner.CORE_SING_BOX)
+                                                }
+                                            },
+                                            modifier=Modifier.heightIn(min=48.dp).testTag("managed_core_reset_sing-box"),
+                                        ) { Text(uiText("恢复内置")) }
                                     }
-                                    else -> TextButton(
-                                        onClick={ downloadCoreKind = kind },
-                                        modifier=Modifier.testTag("extra_core_download_$kind"),
-                                    ) { Text(uiText("开始下载")) }
                                 }
                             },
                         )
+                        if (sbManaged?.downloading == true) {
+                            LinearProgressIndicator(
+                                progress={ sbManaged.progress },
+                                modifier=Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=4.dp),
+                            )
+                        }
+                    }
+                    HorizontalDivider(Modifier.padding(start=50.dp,end=16.dp),thickness=.5.dp,color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=.4f))
+                    com.zane.zanebox.core.ExtraCoreManager.SUPPORTED_KINDS.forEachIndexed { idx, kind ->
+                        val st = coreStatuses[kind]
+                        val mg = managedCores[kind]
+                        val coreName = com.zane.zanebox.core.ExtraCoreNative.displayName(kind)
+                        val sub = buildString {
+                            when {
+                                mg?.downloading == true -> append(uiText("正在更新 %s…", coreName))
+                                st?.isDownloading == true -> append(uiText("正在下载 %s…", coreName))
+                                mg?.source == com.zane.zanebox.core.CoreSourceKind.EXTERNAL_SLOT ->
+                                    append("${mg.installedVersion} · 外部热更 (${mg.activeSlot ?: "slot"})")
+                                st?.isInstalled == true -> append(uiText("已下载 · %s", bytes(st.installedBytes)))
+                                else -> append(uiText("未下载 · 压缩包 %s", bytes(st?.compressedBytes ?: 0L)))
+                            }
+                            if (!mg?.remoteVersion.isNullOrBlank()) append("\n远端：${mg!!.remoteVersion}")
+                            if (!mg?.incompatibleReason.isNullOrBlank()) append("\n${mg!!.incompatibleReason}")
+                            if (!mg?.lastRollbackReason.isNullOrBlank()) append("\n${mg!!.lastRollbackReason}")
+                        }
+                        Column {
+                            UiRow(
+                                title=coreName,
+                                subtitle=sub,
+                                icon=Icons.Outlined.Memory,
+                                translateTitle=false,
+                                translateSubtitle=false,
+                                chevron=false,
+                                summaryLines=4,
+                                modifier=Modifier.testTag("extra_core_row_$kind"),
+                                trailing={
+                                    when {
+                                        mg?.downloading == true -> TextButton(
+                                            onClick={ vm.cancelManagedCoreDownload(kind) },
+                                            modifier=Modifier.heightIn(min=48.dp).testTag("managed_core_cancel_$kind"),
+                                        ) { Text(uiText("取消")) }
+                                        st?.isDownloading == true -> TextButton(
+                                            onClick={ vm.cancelExtraCoreDownload(kind) },
+                                            modifier=Modifier.heightIn(min=48.dp).testTag("extra_core_cancel_$kind"),
+                                        ) { Text(uiText("取消")) }
+                                        mg?.updateAvailable == true -> TextButton(
+                                            onClick={ vm.updateManagedCore(kind) },
+                                            modifier=Modifier.heightIn(min=48.dp).testTag("managed_core_update_$kind"),
+                                        ) { Text(uiText("更新")) }
+                                        st?.isInstalled == true || mg?.source == com.zane.zanebox.core.CoreSourceKind.EXTERNAL_SLOT -> {
+                                            val deletePrompt = uiText("删除 %s 内核？若当前正在使用，将先停止连接并回切至 sing-box。", coreName)
+                                            TextButton(
+                                                onClick={ confirmation = deletePrompt to { vm.deleteExtraCore(kind) } },
+                                                modifier=Modifier.heightIn(min=48.dp).testTag("extra_core_delete_$kind"),
+                                            ) { Text(uiText("删除")) }
+                                        }
+                                        else -> TextButton(
+                                            onClick={ downloadCoreKind = kind },
+                                            modifier=Modifier.heightIn(min=48.dp).testTag("extra_core_download_$kind"),
+                                        ) { Text(uiText("开始下载")) }
+                                    }
+                                },
+                            )
+                            if (mg?.downloading == true) {
+                                LinearProgressIndicator(
+                                    progress={ mg.progress },
+                                    modifier=Modifier.fillMaxWidth().padding(horizontal=16.dp,vertical=4.dp),
+                                )
+                            }
+                        }
                         if (idx < com.zane.zanebox.core.ExtraCoreManager.SUPPORTED_KINDS.lastIndex) {
                             HorizontalDivider(Modifier.padding(start=50.dp,end=16.dp),thickness=.5.dp,color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=.4f))
                         }

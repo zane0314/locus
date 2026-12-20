@@ -14,6 +14,8 @@ import java.util.Locale
 object ExtraCoreNative {
     @Volatile
     private var activeLoadedKind: String? = null
+    @Volatile
+    private var taintedByPendingMismatch: Boolean = false
 
     internal fun displayName(kind: String): String = when (kind.lowercase(Locale.ROOT)) {
         MultiCorePlanner.CORE_XRAY -> "Xray"
@@ -59,6 +61,17 @@ object ExtraCoreNative {
 
     fun verifyCoreReady(context: Context, kind: String): String? {
         val normalized = kind.lowercase(Locale.ROOT)
+        val slotStore = CoreSlotStore(ExtraCoreManager.coresDir(context))
+        val slotState = slotStore.readState(normalized)
+        if (slotState.pendingSlot != null || slotState.activeSlot != null) {
+            val slot = slotState.pendingSlot ?: slotState.activeSlot!!
+            val soName = if (slotState.pendingSlot != null) slotState.pendingSoName else slotState.activeSoName
+            val expectedSha = if (slotState.pendingSlot != null) slotState.pendingSha256 else slotState.activeSha256
+            val expectedBytes = if (slotState.pendingSlot != null) slotState.pendingSoBytes else slotState.activeSoBytes
+            val soFile = slotStore.slotFile(normalized, slot, soName)
+            val err = slotStore.verifyInstalledSlotFile(soFile, expectedSha, expectedBytes, requireElf16k = true)
+            if (err == null) return null
+        }
         val manifest = runCatching { ExtraCoreManifest.load(context) }.getOrElse {
             return "内核清单读取失败：${it.message ?: "未知错误"}"
         }
@@ -69,30 +82,86 @@ object ExtraCoreNative {
 
     @Synchronized
     private fun ensureLoaded(context: Context, kind: String): Pair<String?, String?> {
+        if (taintedByPendingMismatch) {
+            return null to "当前外核进程已因版本校验失败被标记回收，禁止继续使用"
+        }
         val normalized = kind.lowercase(Locale.ROOT)
         if (activeLoadedKind == normalized) {
             return normalized to null
         }
-        val manifest = runCatching { ExtraCoreManifest.load(context) }.getOrElse {
-            return null to "内核清单读取失败：${it.message ?: "未知错误"}"
+        val slotStore = CoreSlotStore(ExtraCoreManager.coresDir(context))
+        val candidate = slotStore.prepareLoadCandidate(normalized, requireElf16k = true)
+        if (candidate != null) {
+            try {
+                when (normalized) {
+                    MultiCorePlanner.CORE_XRAY -> ExtraCoreXrayNative.loadFrom(candidate.file)
+                    MultiCorePlanner.CORE_MIHOMO -> ExtraCoreMihomoNative.loadFrom(candidate.file)
+                    else -> return null to "不支持的附加内核：$kind"
+                }
+                val ver = when (normalized) {
+                    MultiCorePlanner.CORE_XRAY -> ExtraCoreXrayNative.version(normalized)
+                    MultiCorePlanner.CORE_MIHOMO -> ExtraCoreMihomoNative.version(normalized)
+                    else -> ""
+                }.trim()
+                if (ver.isBlank()) {
+                    throw IllegalStateException("内核版本探针返回空")
+                }
+                if (candidate.isPending) {
+                    // Strictly verify exact runtime version BEFORE committing pending -> active!
+                    if (candidate.expectedRuntimeVersion.isNotBlank() &&
+                        !CoreUpdateManager.matchesLoadedVersion(candidate.expectedRuntimeVersion, ver)
+                    ) {
+                        slotStore.rejectPendingSlot(
+                            normalized,
+                            "新内核 ${candidate.version} 版本不匹配（期望 ${candidate.expectedRuntimeVersion}，实际加载 $ver），已自动回退",
+                        )
+                        taintedByPendingMismatch = true
+                        return null to "${displayName(normalized)} 版本不匹配：期望 ${candidate.expectedRuntimeVersion}，实际加载 $ver"
+                    }
+                    slotStore.commitPendingSlot(normalized)
+                }
+                activeLoadedKind = normalized
+                return normalized to null
+            } catch (t: Throwable) {
+                if (candidate.isPending) {
+                    slotStore.rejectPendingSlot(
+                        normalized,
+                        "新内核 ${candidate.version} 加载/探针失败（${t.message ?: t.javaClass.simpleName}），已自动回退",
+                    )
+                    taintedByPendingMismatch = true
+                    return null to "${displayName(normalized)} 新内核加载失败：${t.message ?: t.javaClass.simpleName}"
+                }
+                // Fall through to legacy path if installed, otherwise return error.
+                val legacyErr = tryLoadLegacy(context, normalized)
+                if (legacyErr == null) return normalized to null
+                return null to "${displayName(normalized)} 内核加载失败：${t.message ?: t.javaClass.simpleName}"
+            }
         }
-        val spec = manifest[normalized] ?: return null to "不支持的附加内核：$kind"
+        val legacyErr = tryLoadLegacy(context, normalized)
+        return if (legacyErr == null) normalized to null else null to legacyErr
+    }
+
+    private fun tryLoadLegacy(context: Context, normalized: String): String? {
+        val manifest = runCatching { ExtraCoreManifest.load(context) }.getOrElse {
+            return "内核清单读取失败：${it.message ?: "未知错误"}"
+        }
+        val spec = manifest[normalized] ?: return "不支持的附加内核：$normalized"
         val soFile = File(ExtraCoreManager.coresDir(context), spec.soName)
-        verifyCoreFile(soFile, spec)?.let { return null to it }
+        verifyCoreFile(soFile, spec)?.let { return it }
         return try {
             when (normalized) {
                 MultiCorePlanner.CORE_XRAY -> ExtraCoreXrayNative.loadFrom(soFile)
                 MultiCorePlanner.CORE_MIHOMO -> ExtraCoreMihomoNative.loadFrom(soFile)
-                else -> return null to "不支持的附加内核：$kind"
+                else -> return "不支持的附加内核：$normalized"
             }
             activeLoadedKind = normalized
-            normalized to null
+            null
         } catch (e: UnsatisfiedLinkError) {
-            null to "${displayName(normalized)} 内核加载失败：${e.message ?: "动态库不兼容"}"
+            "${displayName(normalized)} 内核加载失败：${e.message ?: "动态库不兼容"}"
         } catch (e: SecurityException) {
-            null to "${displayName(normalized)} 内核被系统拒绝加载：${e.message ?: "权限受限"}"
+            "${displayName(normalized)} 内核被系统拒绝加载：${e.message ?: "权限受限"}"
         } catch (t: Throwable) {
-            null to "${displayName(normalized)} 内核加载异常：${t.message ?: t.javaClass.simpleName}"
+            "${displayName(normalized)} 内核加载异常：${t.message ?: t.javaClass.simpleName}"
         }
     }
 

@@ -90,6 +90,26 @@ object RustCore {
     fun geoAssetCode(kind: String, bytes: ByteArray): String =
         unwrap(nativeGeoAssetCode(kind, bytes)) as String
 
+    fun unxz(srcPath: String, dstPath: String, maxBytes: Long): Long =
+        callLong(
+            "unxz",
+            JSONObject()
+                .put("srcPath", srcPath)
+                .put("dstPath", dstPath)
+                .put("maxBytes", maxBytes),
+        )
+
+    fun verifyEd25519(publicKey: String, message: ByteArray, signature: String): Boolean {
+        val messageB64 = java.util.Base64.getEncoder().encodeToString(message)
+        return callBool(
+            "verifyEd25519",
+            JSONObject()
+                .put("publicKey", publicKey)
+                .put("messageB64", messageB64)
+                .put("signature", signature),
+        )
+    }
+
     fun version(): String {
         val info = callObject("version")
         return "${info.optString("name", "locus_core")} ${info.optString("version", "0.1.0")}"

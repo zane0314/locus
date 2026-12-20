@@ -69,19 +69,20 @@ import org.json.JSONObject
         else {onChoose(it);if(smart)onDismiss()}
     }
 }
-internal class TargetNameIndex(data:AppData) {
+internal class TargetNameIndex(private val data:AppData) {
     val enabledGroupIds:Set<Long> = data.groups.filter{it.enabled}.mapTo(HashSet(data.groups.size * 2)){it.id}
     val groupsById:Map<Long,Group> = HashMap<Long,Group>(data.groups.size * 2).apply { data.groups.forEach { put(it.id,it) } }
     val mergesById:Map<Long,MergeGroup> = HashMap<Long,MergeGroup>(data.merges.size * 2).apply { data.merges.forEach { put(it.id,it) } }
-    val nodesById:Map<Long,Node> = HashMap<Long,Node>(data.nodes.size * 4 / 3 + 1).apply { data.nodes.forEach { put(it.id,it) } }
-    private val enabledGroupsByName:Map<String,Set<Long>>
-    init {
+    val nodesById:Map<Long,Node> by lazy {
+        HashMap<Long,Node>(data.nodes.size * 4 / 3 + 1).apply { data.nodes.forEach { put(it.id,it) } }
+    }
+    private val enabledGroupsByName:Map<String,Set<Long>> by lazy {
         val map=HashMap<String,MutableSet<Long>>(data.nodes.size)
         for(n in data.nodes) {
             if(n.groupId !in enabledGroupIds) continue
             map.getOrPut(n.name) { HashSet(2) }.add(n.groupId)
         }
-        enabledGroupsByName=map
+        map
     }
     fun nodeDisplayName(node:Node):String {
         val groups=enabledGroupsByName[node.name]

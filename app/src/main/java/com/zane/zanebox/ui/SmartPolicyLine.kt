@@ -98,39 +98,80 @@ internal fun summarizeMembers(members: List<Node>, testing: Set<Long>, includeLo
  */
 internal fun smartPanelSummary(data: AppData, testing: Set<Long>): SmartPanelSummary {
     val policyOrder = computeSmartPolicyKeys(data)
-    val enabledGroups = HashSet<Long>(data.groups.size * 2)
-    val subGroups = HashSet<Long>(data.groups.size * 2)
+    val enabledGroups = HashSet<Long>(data.groups.size * 2 + 1)
+    val subGroups = HashSet<Long>(data.groups.size * 2 + 1)
     for (g in data.groups) {
         if (g.enabled) {
             enabledGroups.add(g.id)
             if (g.subscriptionUrl.trim().isNotEmpty()) subGroups.add(g.id)
         }
     }
-    val active = ArrayList<Node>(data.nodes.size)
-    val autoMembers = ArrayList<Node>()
-    val activeById = HashMap<Long, Node>(data.nodes.size * 4 / 3 + 1)
-    val activeByGroup = HashMap<Long, ArrayList<Node>>()
-    for (n in data.nodes) {
-        if (n.groupId !in enabledGroups || isCustomOutbound(n.outbound)) continue
-        active.add(n)
-        if (n.groupId in subGroups) autoMembers.add(n)
-        activeById[n.id] = n
-        activeByGroup.getOrPut(n.groupId) { ArrayList() }.add(n)
-    }
-    val mergesById = HashMap<Long, com.zane.zanebox.data.MergeGroup>(data.merges.size * 2)
-    for (m in data.merges) mergesById[m.id] = m
-
-    val selectedId = data.selectedNodeId
-    val proxyMembers = activeById[selectedId]?.let { listOf(it) } ?: active.take(1)
-
-    val targetCache = HashMap<String, MemberSummary>()
-    val policies = LinkedHashMap<String, SmartPolicyRowSummary>(policyOrder.size * 2)
+    val policyTargets = ArrayList<Pair<String, String>>(policyOrder.size)
+    var needAuto = false
+    var needProxy = false
+    val neededNodeIds = HashSet<Long>()
+    val neededGroupIds = HashSet<Long>()
+    val neededMergeIds = HashSet<Long>()
     for (key in policyOrder) {
         val target = smartTarget(data, key)
+        policyTargets.add(key to target)
+        val choice = normalizeSmartTarget(target)
+        when {
+            choice == "auto" -> needAuto = true
+            choice == "proxy" -> needProxy = true
+            choice.startsWith("node:") -> choice.removePrefix("node:").toLongOrNull()?.let { neededNodeIds.add(it) }
+            choice.startsWith("group:") -> choice.removePrefix("group:").toLongOrNull()?.let { neededGroupIds.add(it) }
+            choice.startsWith("merge:") -> choice.removePrefix("merge:").toLongOrNull()?.let { neededMergeIds.add(it) }
+        }
+    }
+    val mergesById = if (neededMergeIds.isEmpty()) emptyMap() else {
+        HashMap<Long, com.zane.zanebox.data.MergeGroup>(neededMergeIds.size * 2 + 1).apply {
+            for (m in data.merges) if (m.id in neededMergeIds) put(m.id, m)
+        }
+    }
+    val mergeNodeIds = if (mergesById.isEmpty()) emptySet() else HashSet<Long>().apply {
+        mergesById.values.forEach { addAll(it.nodeIds) }
+    }
+    val mergeGroupIds = if (mergesById.isEmpty()) emptySet() else HashSet<Long>().apply {
+        mergesById.values.forEach { addAll(it.groupIds) }
+    }
+
+    val selectedId = data.selectedNodeId
+    var selectedNode: Node? = null
+    var firstActive: Node? = null
+    var autoNodeCount = 0
+    val autoMembers = if (needAuto) ArrayList<Node>() else null
+    val activeById = if (neededNodeIds.isEmpty()) emptyMap() else HashMap<Long, Node>(neededNodeIds.size * 2 + 1)
+    val activeByGroup = if (neededGroupIds.isEmpty()) emptyMap() else HashMap<Long, ArrayList<Node>>(neededGroupIds.size * 2 + 1)
+    val mergeCandidates = if (mergesById.isEmpty()) null else ArrayList<Node>()
+
+    for (n in data.nodes) {
+        if (n.groupId !in enabledGroups || isCustomOutbound(n.outbound)) continue
+        if (needProxy) {
+            if (firstActive == null) firstActive = n
+            if (n.id == selectedId) selectedNode = n
+        }
+        if (n.groupId in subGroups) {
+            autoNodeCount++
+            autoMembers?.add(n)
+        }
+        if (n.id in neededNodeIds) (activeById as HashMap<Long, Node>)[n.id] = n
+        if (n.groupId in neededGroupIds) (activeByGroup as HashMap<Long, ArrayList<Node>>).getOrPut(n.groupId) { ArrayList() }.add(n)
+        if (mergeCandidates != null && (n.id in mergeNodeIds || n.groupId in mergeGroupIds)) {
+            mergeCandidates.add(n)
+        }
+    }
+
+    val proxyNode = selectedNode ?: firstActive
+    val proxyMembers = if (proxyNode != null) listOf(proxyNode) else emptyList()
+
+    val targetCache = HashMap<String, MemberSummary>()
+    val policies = LinkedHashMap<String, SmartPolicyRowSummary>(policyOrder.size * 2 + 1)
+    for ((key, target) in policyTargets) {
         val computed = targetCache.getOrPut(target) {
             val choice = normalizeSmartTarget(target)
             when {
-                choice == "auto" -> summarizeMembers(autoMembers, testing, includeLowest = true)
+                choice == "auto" -> summarizeMembers(autoMembers.orEmpty(), testing, includeLowest = true)
                 choice.startsWith("node:") -> {
                     val node = choice.removePrefix("node:").toLongOrNull()?.let { activeById[it] }
                     if (node != null) summarizeMembers(listOf(node), testing, includeLowest = false)
@@ -143,10 +184,10 @@ internal fun smartPanelSummary(data: AppData, testing: Set<Long>): SmartPanelSum
                 }
                 choice.startsWith("merge:") -> {
                     val merge = choice.removePrefix("merge:").toLongOrNull()?.let { mergesById[it] }
-                    if (merge != null) {
+                    if (merge != null && mergeCandidates != null) {
                         val nodeIds = merge.nodeIds.toHashSet()
                         val groupIds = merge.groupIds.toHashSet()
-                        val members = active.filter { it.id in nodeIds || it.groupId in groupIds }
+                        val members = mergeCandidates.filter { it.id in nodeIds || it.groupId in groupIds }
                         summarizeMembers(members, testing, includeLowest = true)
                     } else MemberSummary(null, null, -1)
                 }
@@ -163,7 +204,7 @@ internal fun smartPanelSummary(data: AppData, testing: Set<Long>): SmartPanelSum
     }
     return SmartPanelSummary(
         policyOrder = policyOrder,
-        autoNodeCount = autoMembers.size,
+        autoNodeCount = autoNodeCount,
         policies = policies,
     )
 }

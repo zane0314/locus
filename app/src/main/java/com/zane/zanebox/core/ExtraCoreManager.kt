@@ -207,14 +207,16 @@ class ExtraCoreManager(
     private val coresDir: File,
     private val manifestProvider: () -> Map<String, ExtraCorePackSpec>,
     private val unxz: (archivePath: String, outputPath: String) -> Unit = { archive, output ->
-        libcore.Libcore.unxz(archive, output)
+        RustCore.unxz(archive, output, MAX_UNCOMPRESSED_BYTES)
     },
     private val httpClientFactory: (proxyPort: Int?) -> OkHttpClient = ::defaultHttpClient,
     private val maxCompressedBytes: Long = MAX_COMPRESSED_BYTES,
+    autoRefresh: Boolean = true,
 ) {
-    constructor(context: Context) : this(
+    constructor(context: Context, autoRefresh: Boolean = true) : this(
         coresDir = coresDir(context),
         manifestProvider = { ExtraCoreManifest.load(context.applicationContext) },
+        autoRefresh = autoRefresh,
     )
 
     private class ActiveOp(
@@ -224,13 +226,14 @@ class ExtraCoreManager(
     )
 
     private val opSeq = AtomicLong(0L)
+    private val slotStore = CoreSlotStore(coresDir)
     private val kindLocks = ConcurrentHashMap<String, Any>()
     private val activeOps = ConcurrentHashMap<String, ActiveOp>()
     private val _statuses = MutableStateFlow<Map<String, ExtraCoreStatus>>(emptyMap())
     val statuses: StateFlow<Map<String, ExtraCoreStatus>> = _statuses.asStateFlow()
 
     init {
-        refreshStatuses()
+        if (autoRefresh) refreshStatuses()
     }
 
     private fun kindLock(kind: String): Any = kindLocks.computeIfAbsent(kind) { Any() }
@@ -250,7 +253,9 @@ class ExtraCoreManager(
     }
 
     fun isInstalled(kind: String, verifyHash: Boolean = false): Boolean {
-        val spec = specFor(kind) ?: return false
+        val normalized = kind.lowercase(Locale.ROOT)
+        if (slotStore.hasInstalledSlot(normalized, verifyHash)) return true
+        val spec = specFor(normalized) ?: return false
         val file = File(coresDir, spec.soName)
         if (!file.isFile || !ExtraCoreNative.isReadOnly0444(file)) return false
         if (spec.soBytes > 0L && file.length() != spec.soBytes) return false
@@ -268,22 +273,25 @@ class ExtraCoreManager(
                 next[kind] = existing
                 continue
             }
+            val slotFile = slotStore.installedSlotFile(kind)
             val spec = specs[kind]
-            if (spec == null) {
+            if (spec == null && slotFile == null) {
                 next[kind] = ExtraCoreStatus(kind = kind, state = ExtraCoreInstallState.NOT_INSTALLED)
                 continue
             }
-            val file = File(coresDir, spec.soName)
-            val installed = file.isFile && ExtraCoreNative.isReadOnly0444(file) &&
-                (spec.soBytes <= 0L || file.length() == spec.soBytes)
+            val legacyFile = spec?.let { File(coresDir, it.soName) }
+            val legacyInstalled = legacyFile != null && legacyFile.isFile && ExtraCoreNative.isReadOnly0444(legacyFile) &&
+                (spec.soBytes <= 0L || legacyFile.length() == spec.soBytes)
+            val activeFile = slotFile ?: legacyFile?.takeIf { legacyInstalled }
+            val installed = activeFile != null
             next[kind] = ExtraCoreStatus(
                 kind = kind,
                 state = if (installed) ExtraCoreInstallState.INSTALLED else ExtraCoreInstallState.NOT_INSTALLED,
-                installedBytes = if (installed) file.length() else 0L,
-                compressedBytes = spec.compressedBytes,
-                soBytes = spec.soBytes,
-                downloadedBytes = if (installed) spec.compressedBytes else 0L,
-                totalBytes = spec.compressedBytes,
+                installedBytes = activeFile?.length() ?: 0L,
+                compressedBytes = spec?.compressedBytes ?: 0L,
+                soBytes = spec?.soBytes ?: (activeFile?.length() ?: 0L),
+                downloadedBytes = if (installed) (spec?.compressedBytes ?: 0L) else 0L,
+                totalBytes = spec?.compressedBytes ?: 0L,
             )
         }
         _statuses.value = next
@@ -570,6 +578,7 @@ class ExtraCoreManager(
 
     companion object {
         const val MAX_COMPRESSED_BYTES: Long = 128L * 1024L * 1024L
+        const val MAX_UNCOMPRESSED_BYTES: Long = 160L * 1024L * 1024L
         val SUPPORTED_KINDS = listOf(MultiCorePlanner.CORE_XRAY, MultiCorePlanner.CORE_MIHOMO)
 
         fun coresDir(context: Context): File = File(context.applicationContext.filesDir, "cores")

@@ -71,6 +71,11 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
     @Volatile private var subscriptionRequest=""
     private val panelState=MutableStateFlow("");val panelUrl:StateFlow<String> = panelState
     private val stunState=MutableStateFlow("{}");val stunResult:StateFlow<String> = stunState
+    private val coreInfoState=MutableStateFlow("");val coreInfo:StateFlow<String> = coreInfoState
+    private val subDnsResults=MutableStateFlow<Map<String,JSONObject>>(emptyMap())
+    private val extraCoreRecycleResults=MutableStateFlow<Map<String,JSONObject>>(emptyMap())
+    @Volatile private var pendingReconnectAfterBgRestart=false
+    @Volatile private var pendingBgRestartRebind=false
     @Volatile private var remote:IRuntime?=null
     @Volatile private var closed=false
     @Volatile private var pendingStop=false
@@ -131,6 +136,10 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
             "subscriptionMeasured" -> {val request=JSONObject(payload).getString("request");if(request==subscriptionRequest)subscriptionMeasurements.update {it+request}}
             "panel" -> panelState.value=payload
             "stun" -> stunState.value=payload
+            "coreInfo" -> coreInfoState.value=payload
+            "subDnsResult" -> { val o=JSONObject(payload);subDnsResults.update { it+(o.getString("request") to o) } }
+            "extraCoreRecycled" -> { val o=JSONObject(payload);extraCoreRecycleResults.update { it+(o.getString("request") to o) } }
+            "bgRestarting" -> { val o=JSONObject(payload);pendingReconnectAfterBgRestart=o.optBoolean("wasConnected",false);pendingBgRestartRebind=true }
             "restored" -> { event.tryEmit("备份已恢复");val o=JSONObject(payload);if(o.optBoolean("modeChanged"))submit { ensureMode();if(o.optBoolean("running"))startRemote() } }
             else -> event.tryEmit(payload)
         } } } }
@@ -151,15 +160,34 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
                     }
                     if(!connected) {runCatching {runtime.unregisterCallback(nextCallback)};return@launch}
                     runtime.command("uiVisible","$visibilityToken|$uiVisible");runtime.command("refreshNotification","")
+                    if(pendingReconnectAfterBgRestart) {
+                        pendingReconnectAfterBgRestart=false
+                        submit { startRemote() }
+                    }
                 } catch(e:Exception) {
                     runCatching {runtime.unregisterCallback(nextCallback)}
                     if(synchronized(bindingLock) {if(epoch==bindingEpoch.get()) {invalidateBinding();remote=null;true} else false})event.emit("服务连接失败")
                 }
             }
         }
-        override fun onServiceDisconnected(name:ComponentName) {synchronized(bindingLock) {invalidateBinding();remote=null;callback=null;clearPendingTests();switchGate.clear();state.value=RuntimeSnapshot(error="后台服务已断开")}}
+        override fun onServiceDisconnected(name:ComponentName) {
+            val shouldRebind=synchronized(bindingLock) {
+                invalidateBinding();remote=null;callback=null;clearPendingTests();switchGate.clear()
+                coreInfoState.value=""
+                state.value=RuntimeSnapshot(error="后台服务已断开")
+                val r=pendingBgRestartRebind;pendingBgRestartRebind=false;r
+            }
+            if(shouldRebind && !closed) {
+                val self=this
+                submit {
+                    synchronized(bindingLock) { if(bound) { runCatching { context.unbindService(self) }; bound=false } }
+                    delay(150)
+                    if(!closed) connectNow()
+                }
+            }
+        }
         // A dead binding never reconnects by itself (e.g. after the APK is updated); rebind so later commands work.
-        override fun onBindingDied(name:ComponentName) {synchronized(bindingLock) {invalidateBinding();remote=null;callback=null;clearPendingTests();switchGate.clear()};submit {synchronized(bindingLock) {if(bound) {runCatching {context.unbindService(this)};bound=false}};if(!closed)connect()}}
+        override fun onBindingDied(name:ComponentName) {synchronized(bindingLock) {invalidateBinding();remote=null;callback=null;coreInfoState.value="";clearPendingTests();switchGate.clear()};submit {synchronized(bindingLock) {if(bound) {runCatching {context.unbindService(this)};bound=false}};if(!closed)connect()}}
     }
     private fun clearPendingTests() {
         synchronized(testLock) {
@@ -285,6 +313,51 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
     fun openPanel() { panelState.value="";command("panel") }
     fun stun(server:String)=command("stun",server)
     fun cancelStun()=command("cancelStun")
+    fun queryCoreInfo()=command("queryCoreInfo")
+    fun restartBgProcess()=command("restartBgProcess")
+    suspend fun recycleExtraCores(
+        kind:String,
+        expectedVersion:String="",
+        requireInstalled:Boolean=true,
+    ):String {
+        val reqId=java.util.UUID.randomUUID().toString()
+        ensureBinding()
+        val runtime=connectedRuntime()
+        try {
+            runtime.command(
+                "recycleExtraCores",
+                JSONObject()
+                    .put("request",reqId)
+                    .put("kind",kind)
+                    .put("expectedVersion",expectedVersion)
+                    .put("requireInstalled",requireInstalled)
+                    .toString(),
+            )
+            val res=withTimeout(30000L) { extraCoreRecycleResults.first { it.containsKey(reqId) }.getValue(reqId) }
+            val err=res.optString("error")
+            if(err.isNotBlank()) throw IllegalStateException(err)
+            val ver=res.optString("version").trim()
+            if(requireInstalled && ver.isBlank()) throw IllegalStateException("外核新进程未能返回有效版本")
+            return ver
+        } finally {
+            extraCoreRecycleResults.update { it-reqId }
+        }
+    }
+    suspend fun resolveSubscriptionDnsRemote(host:String,resolver:String):List<String> {
+        val reqId=java.util.UUID.randomUUID().toString()
+        ensureBinding()
+        val runtime=connectedRuntime()
+        try {
+            runtime.command("resolveSubscriptionDns",JSONObject().put("request",reqId).put("host",host).put("resolver",resolver).toString())
+            val res=withTimeout(10000L) { subDnsResults.first { it.containsKey(reqId) }.getValue(reqId) }
+            val err=res.optString("error")
+            if(err.isNotBlank()) throw IllegalArgumentException(err)
+            val arr=res.optJSONArray("addresses") ?: JSONArray()
+            return (0 until arr.length()).map { arr.getString(it) }
+        } finally {
+            subDnsResults.update { it-reqId }
+        }
+    }
     fun validateConfig(name:String,json:String) { submit {
         val filename="validate-${java.util.UUID.randomUUID()}.json"
         val file=android.util.AtomicFile(java.io.File(context.noBackupFilesDir,filename))
@@ -334,6 +407,10 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
         suspend fun updateSubscription(context:Context,groupId:Long,onApplied:()->Unit={}):Boolean {
             val client=ServiceClient(context,runningServiceClass(context) ?: RuntimeServiceTarget.serviceClass(context))
             return try {client.applySubscription(groupId,onApplied)} finally {client.close()}
+        }
+        suspend fun resolveSubscriptionDns(context:Context,host:String,resolver:String):List<String> {
+            val client=ServiceClient(context,runningServiceClass(context) ?: RuntimeServiceTarget.serviceClass(context))
+            return try { client.resolveSubscriptionDnsRemote(host,resolver) } finally { client.close() }
         }
     }
 }

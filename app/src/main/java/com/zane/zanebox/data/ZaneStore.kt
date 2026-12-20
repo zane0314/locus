@@ -10,6 +10,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 
 data class NodeStatusUpdate(val id:Long, val outbound:String, val ping:Int, val status:Int)
+data class StoreSnapshot(val data:AppData = AppData(), val structuralRevision:Long = 0L)
 
 /**
  * SQLite serializes read-modify-write transactions across UI and :bg processes.
@@ -44,6 +45,9 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
     }
     private val state = MutableStateFlow(AppData())
     val data:StateFlow<AppData> = state
+    private val snapshotFlow = MutableStateFlow(StoreSnapshot())
+    /** Atomic pair of AppData + structural revision (changes only on structural edits, never on ping/status updates). */
+    val snapshotState:StateFlow<StoreSnapshot> = snapshotFlow
     @Volatile private var cache:Cache?=null
     init { setWriteAheadLoggingEnabled(true);if(autoLoad)reload() }
     override fun onConfigure(db:SQLiteDatabase) {
@@ -161,9 +165,32 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
         db.beginTransactionReadOnly()
         return try { load(db,allowRepairWrite=false).merged.also { db.setTransactionSuccessful() } } finally { db.endTransaction() }
     }
+    /** Looks up a subset of nodes by ID using the cached [Cache.nodeIndexById] in O(ids.size). */
+    @Synchronized fun snapshotNodesByIds(ids:Collection<Long>):Map<Long,Node> {
+        if(ids.isEmpty()) return emptyMap()
+        val db=readableDatabase
+        db.beginTransactionReadOnly()
+        val loaded=try { load(db,allowRepairWrite=false).also { db.setTransactionSuccessful() } } finally { db.endTransaction() }
+        val nodes=loaded.merged.nodes
+        val idxMap=loaded.nodeIndexById
+        val out=HashMap<Long,Node>(ids.size * 4 / 3 + 1)
+        for(id in ids) {
+            val idx=idxMap[id] ?: continue
+            if(idx in nodes.indices) out[id]=nodes[idx]
+        }
+        return out
+    }
     /** Startup mode/boot flags do not need a complete AppData snapshot. Call off the main thread. */
     @Synchronized fun readSetting(key:String,default:String=""):String = readableDatabase.rawQuery("SELECT value FROM kv WHERE key=?",arrayOf(key)).use { if(it.moveToFirst() && !it.isNull(0)) it.getString(0) else default }
-    fun reload():AppData = snapshot().also { state.value=it }
+    @Synchronized fun reload():AppData {
+        val db=readableDatabase
+        db.beginTransactionReadOnly()
+        val loaded=try { load(db,allowRepairWrite=false).also { db.setTransactionSuccessful() } } finally { db.endTransaction() }
+        val merged=loaded.merged
+        snapshotFlow.value=StoreSnapshot(merged,loaded.revision)
+        state.value=merged
+        return merged
+    }
     @Synchronized fun update(transform:(AppData)->AppData):AppData {
         val db=writableDatabase;db.beginTransaction()
         val next:Cache
@@ -248,8 +275,11 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
                 next=Cache(revision,statusRevision,statusDeleteRevision,kvRevision,base,status,kv,result)
             }
         } finally { db.endTransaction() }
-        cache=next;state.value=next.merged
-        return next.merged
+        cache=next
+        val merged=next.merged
+        snapshotFlow.value=StoreSnapshot(merged,next.revision)
+        state.value=merged
+        return merged
     }
     fun replace(data:AppData):AppData = update { data }
     /** Automatic results retain the pre-test sort ping in kv; manual results release it. Both commit atomically. */
@@ -258,6 +288,7 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
         preserveSort:Boolean=false,
         validate:(AppData,NodeStatusUpdate)->Boolean={_,_->true},
         expand:(AppData,List<NodeStatusUpdate>)->List<NodeStatusUpdate> = {_,valid->valid},
+        onRejected:(NodeStatusUpdate)->Unit={},
     ):Int {
         if(updates.isEmpty()) return 0
         val db=writableDatabase;db.beginTransaction()
@@ -267,7 +298,14 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
             val nodes=current.nodesById
             val status=HashMap(current.status)
             val kv=HashMap(current.kv)
-            val valid=updates.filter { update -> nodes[update.id]?.outbound==update.outbound && validate(current.merged,update) }
+            val valid=ArrayList<NodeStatusUpdate>(updates.size)
+            for(update in updates) {
+                if(nodes[update.id]?.outbound==update.outbound && validate(current.merged,update)) {
+                    valid.add(update)
+                } else {
+                    onRejected(update)
+                }
+            }
             val effective=if(valid.isEmpty()) emptyList() else expand(current.merged,valid)
             val nextStatusRev=current.statusRevision+1
             var deletedAny=false
@@ -346,7 +384,14 @@ class ZaneStore(context:Context,databaseName:String="zanebox.db",autoLoad:Boolea
         } finally { db.endTransaction() }
         next?.let { publish(it) }
     }
-    private fun publish(next:Cache) { cache=next;if(state.subscriptionCount.value>0) state.value=next.merged }
+    private fun publish(next:Cache) {
+        cache=next
+        if(state.subscriptionCount.value>0 || snapshotFlow.subscriptionCount.value>0) {
+            val merged=next.merged
+            snapshotFlow.value=StoreSnapshot(merged,next.revision)
+            state.value=merged
+        }
+    }
     @Synchronized fun nextId():Long = nextIds(1).first
     /** Allocates [count] contiguous IDs in a single SQLite transaction. */
     @Synchronized fun nextIds(count:Int):LongRange {

@@ -12,14 +12,19 @@ class MainActivity : ComponentActivity() {
     private lateinit var model:AppViewModel
     private val notifications=registerForActivityResult(androidx.activity.result.contract.ActivityResultContracts.RequestPermission()) { }
     override fun onCreate(savedInstanceState: Bundle?) {
-        super.onCreate(savedInstanceState)
-        androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window,false)
-        model = ViewModelProvider(this)[AppViewModel::class.java]
-        setContent { ZaneApp(model) }
-        if(savedInstanceState==null) importIntent(intent)
-        if(android.os.Build.VERSION.SDK_INT>=33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED) {
-            val preferences=getSharedPreferences("permissions",MODE_PRIVATE)
-            if(!preferences.getBoolean("notificationAsked",false)) { preferences.edit().putBoolean("notificationAsked",true).apply();notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS) }
+        android.os.Trace.beginSection("Locus.MainActivityOnCreate")
+        try {
+            super.onCreate(savedInstanceState)
+            androidx.core.view.WindowCompat.setDecorFitsSystemWindows(window,false)
+            model = ViewModelProvider(this)[AppViewModel::class.java]
+            setContent { ZaneApp(model) }
+            if(savedInstanceState==null) importIntent(intent)
+            if(android.os.Build.VERSION.SDK_INT>=33 && checkSelfPermission(android.Manifest.permission.POST_NOTIFICATIONS)!=android.content.pm.PackageManager.PERMISSION_GRANTED) {
+                val preferences=getSharedPreferences("permissions",MODE_PRIVATE)
+                if(!preferences.getBoolean("notificationAsked",false)) { preferences.edit().putBoolean("notificationAsked",true).apply();notifications.launch(android.Manifest.permission.POST_NOTIFICATIONS) }
+            }
+        } finally {
+            android.os.Trace.endSection()
         }
     }
     override fun onStart() {super.onStart();model.service.setUiVisible(true)}

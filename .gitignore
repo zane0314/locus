@@ -7,6 +7,7 @@ tests/probe/build/
 tests/__pycache__/
 rust/locus_core/target/
 app/src/main/jniLibs/arm64-v8a/liblocus_core.so
+app/src/main/jniLibs/arm64-v8a/liblocus_singbox.so
 native/OwnBoxForAndroid/libcore/.build/
 
 # Local SDK paths

@@ -112,6 +112,40 @@ class MultiCoreEngine(
         }
     }
 
+    /**
+     * Closes both `:extraMain` and `:extraTest` bound clients and verifies their processes exit.
+     * Throws `IllegalStateException` if either process fails to exit within the timeout.
+     */
+    fun recycleExtraCores(timeoutMs: Long = 5_000L) {
+        activeExtraKind = null
+        val mainExited = extraMain.closeAndAwaitExit(timeoutMs)
+        val testExited = synchronized(extraTestLock) {
+            extraTest.closeAndAwaitExit(timeoutMs)
+        }
+        ExtraCoreClient.requireProcessExited(
+            mainExited && testExited,
+            "外核子进程退出超时（extraMainExited=$mainExited, extraTestExited=$testExited）",
+        )
+    }
+
+    /**
+     * Queries the actual loaded version string of an extra kernel from a live or freshly spawned
+     * isolated process (and exits `:extraTest` immediately after probing).
+     */
+    fun probeExtraCoreVersion(kind: String): String {
+        val normalized = kind.lowercase(java.util.Locale.ROOT)
+        if (activeExtraKind == normalized) {
+            return extraMain.version(normalized)
+        }
+        return synchronized(extraTestLock) {
+            try {
+                extraTest.version(normalized)
+            } finally {
+                runCatching { extraTest.close() }
+            }
+        }
+    }
+
     fun query(tag: String, direction: String): Long = singBox.query(tag, direction)
     fun select(tag: String): Boolean = singBox.select(tag)
     fun selectGroup(groupTag: String, tag: String): Boolean = singBox.selectGroup(groupTag, tag)

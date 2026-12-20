@@ -38,11 +38,15 @@ import kotlinx.coroutines.sync.withLock
 
 class AppViewModel(app: Application) : AndroidViewModel(app) {
     val store = ZaneStore(app,autoLoad=false)
-    val extraCores = com.zane.zanebox.core.ExtraCoreManager(app)
+    val extraCores = com.zane.zanebox.core.ExtraCoreManager(app, autoRefresh = false)
     val extraCoreStatuses get() = extraCores.statuses
+    val coreUpdater = com.zane.zanebox.core.CoreUpdateManager(app)
+    val managedCoreStatuses get() = coreUpdater.statuses
+    val liveCoreInfo get() = service.coreInfo
     private val initialized=kotlinx.coroutines.CompletableDeferred<Unit>()
     val service = ServiceClient(app)
     val data = store.data
+    val snapshotState = store.snapshotState
     val message = MutableStateFlow("")
     val busy = MutableStateFlow(true)
     private var taskCount=0
@@ -56,19 +60,31 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     init {
         viewModelScope.launch {
             try {
-                withContext(Dispatchers.IO) {
-                    store.reload()
-                    val snapshot=store.snapshot()
-                    if(snapshot.setting("factoryRouteDefaultsVersion")!="1" || snapshot.settings[SettingDefaults.MTU_MIGRATION_KEY]!=SettingDefaults.MTU_MIGRATION_VERSION) {
-                        store.update { current ->
-                            val routed=if(current.setting("factoryRouteDefaultsVersion")!="1") {
-                                com.zane.zanebox.config.withFactoryRouteDefaults(current,java.util.Locale.getDefault().country)
-                            } else current
-                            SettingDefaults.withMigratedMtuDefault(routed)
-                        }
+                val initialSnapshot = withContext(Dispatchers.IO) {
+                    android.os.Trace.beginSection("Locus.StoreReload")
+                    try {
+                        val loaded = store.reload()
+                        if(loaded.setting("factoryRouteDefaultsVersion")!="1" || loaded.settings[SettingDefaults.MTU_MIGRATION_KEY]!=SettingDefaults.MTU_MIGRATION_VERSION) {
+                            store.update { current ->
+                                val routed=if(current.setting("factoryRouteDefaultsVersion")!="1") {
+                                    com.zane.zanebox.config.withFactoryRouteDefaults(current,java.util.Locale.getDefault().country)
+                                } else current
+                                SettingDefaults.withMigratedMtuDefault(routed)
+                            }
+                        } else loaded
+                    } finally {
+                        android.os.Trace.endSection()
                     }
                 }
-                initialized.complete(Unit);service.connect()
+                initialized.complete(Unit)
+                android.os.Trace.beginSection("Locus.ServiceConnect")
+                try { service.connect() } finally { android.os.Trace.endSection() }
+                // Defer non-critical disk/WorkManager work off the critical first-frame path.
+                viewModelScope.launch(Dispatchers.IO) {
+                    runCatching { extraCores.refreshStatuses() }
+                    runCatching { coreUpdater.refreshStatuses() }
+                    runCatching { SubscriptionScheduler.reconcile(getApplication(), initialSnapshot) }
+                }
             } catch(e:Exception) {initialized.completeExceptionally(e);message.value=e.message ?: "数据库加载失败"}
             finally {busy.value=false}
         }
@@ -226,7 +242,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 return@task
             }
         }
+        runCatching { service.recycleExtraCores(kind) }.onFailure {
+            com.zane.zanebox.core.CoreUpdateManager.recycleExtraCoreProcesses(getApplication())
+        }
+        coreUpdater.slotStore.resetToBuiltin(kind)
         val deleted = extraCores.delete(kind)
+        extraCores.refreshStatuses()
+        coreUpdater.refreshStatuses()
         if (!deleted) {
             message.value = "删除内核失败，请重试"
             return@task
@@ -236,6 +258,113 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
             message.value = "内核已删除，已回切 sing-box"
         } else {
             message.value = "内核已删除"
+        }
+    }
+
+    fun checkCoreUpdates(forceReinstall: Boolean = false) = task {
+        val snap = store.snapshot()
+        val customUrl = snap.setting("coreManifestUrl").trim()
+        val urls = if (customUrl.isNotEmpty()) listOf(customUrl) + com.zane.zanebox.core.CoreManifestV2.DEFAULT_MANIFEST_URLS
+            else com.zane.zanebox.core.CoreManifestV2.DEFAULT_MANIFEST_URLS
+        val builtinVer = runCatching { org.json.JSONObject(service.coreInfo.value).optString("version").lineSequence().firstOrNull().orEmpty() }.getOrDefault("")
+        val manifest = coreUpdater.checkForUpdates(
+            manifestUrls = urls,
+            proxyPort = extraCoreProxyPort(),
+            forceReinstall = forceReinstall,
+            builtinSingBoxVersion = builtinVer,
+        )
+        message.value = "内核清单已校验 (seq=${manifest.manifestSeq})"
+    }
+
+    fun updateManagedCore(kind: String, forceReinstall: Boolean = false) {
+        viewModelScope.launch {
+            try {
+                initialized.await()
+                val spec = coreUpdater.currentManifest()?.cores?.get(kind)
+                    ?: throw IllegalStateException("请先检查内核更新")
+                val mirror = store.snapshot().setting("extraCoreMirrorUrl")
+                coreUpdater.downloadAndStage(
+                    spec = spec,
+                    mirrorUrl = mirror,
+                    proxyPort = extraCoreProxyPort(),
+                    forceReinstall = forceReinstall,
+                )
+                if (kind == com.zane.zanebox.core.MultiCorePlanner.CORE_SING_BOX) {
+                    service.restartBgProcess()
+                    message.value = "sing-box 新内核已就绪，正在热切后台进程"
+                } else {
+                    val expectedVer = spec.upstreamVersion.ifBlank { spec.coreVersion }
+                    val loadedVer = withContext(Dispatchers.IO) {
+                        try {
+                            service.recycleExtraCores(
+                                kind = kind,
+                                expectedVersion = expectedVer,
+                                requireInstalled = true,
+                            )
+                        } finally {
+                            extraCores.refreshStatuses()
+                            coreUpdater.refreshStatuses()
+                        }
+                    }
+                    val verSuffix = loadedVer.lineSequence().firstOrNull()?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+                    message.value = "${com.zane.zanebox.core.ExtraCoreNative.displayName(kind)} 已更新并重启外核进程$verSuffix"
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                message.value = "已取消内核更新"
+            } catch (e: Throwable) {
+                message.value = e.message?.takeIf { it.isNotBlank() } ?: "内核更新失败"
+            }
+        }
+    }
+
+    fun cancelManagedCoreDownload(kind: String) {
+        coreUpdater.cancelDownload(kind)
+    }
+
+    fun rollbackManagedCore(kind: String) = task {
+        val ok = coreUpdater.slotStore.rollbackToPreviousSlot(kind)
+        if (!ok) {
+            message.value = "没有可回滚的上一版本内核"
+            return@task
+        }
+        if (kind == com.zane.zanebox.core.MultiCorePlanner.CORE_SING_BOX) {
+            service.restartBgProcess()
+            message.value = "已回滚 sing-box，正在重启后台进程"
+        } else {
+            val slotState = coreUpdater.slotStore.readState(kind)
+            val targetVer = slotState.activeUpstreamVersion.ifBlank { slotState.activeVersion }
+            val loadedVer = try {
+                service.recycleExtraCores(
+                    kind = kind,
+                    expectedVersion = targetVer,
+                    requireInstalled = true,
+                )
+            } finally {
+                extraCores.refreshStatuses()
+                coreUpdater.refreshStatuses()
+            }
+            val verSuffix = loadedVer.lineSequence().firstOrNull()?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
+            message.value = "已回滚 ${com.zane.zanebox.core.ExtraCoreNative.displayName(kind)} 并重启外核进程$verSuffix"
+        }
+    }
+
+    fun resetManagedCoreToBuiltin(kind: String) = task {
+        coreUpdater.slotStore.resetToBuiltin(kind)
+        if (kind == com.zane.zanebox.core.MultiCorePlanner.CORE_SING_BOX) {
+            service.restartBgProcess()
+            message.value = "sing-box 已恢复内置保底内核，正在重启后台进程"
+        } else {
+            try {
+                service.recycleExtraCores(
+                    kind = kind,
+                    expectedVersion = "",
+                    requireInstalled = false,
+                )
+            } finally {
+                extraCores.refreshStatuses()
+                coreUpdater.refreshStatuses()
+            }
+            message.value = "${com.zane.zanebox.core.ExtraCoreNative.displayName(kind)} 已清理热更槽位"
         }
     }
     fun reorderNodes(ids:List<Long>)=task {store.update{it.reorderNodes(ids)};message.value="节点顺序已保存"}

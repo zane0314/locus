@@ -7,7 +7,7 @@ NATIVE_ROOT="$SCRIPT_DIR"
 LIBCORE_ROOT="$NATIVE_ROOT/OwnBoxForAndroid/libcore"
 EXTRA_CORES_ROOT="$NATIVE_ROOT/extra-cores"
 BUILD_DIR="$LIBCORE_ROOT/.build"
-AAR="$BUILD_DIR/libcore.aar"
+SINGBOX_SO="$PROJECT_ROOT/app/src/main/jniLibs/arm64-v8a/liblocus_singbox.so"
 INPUT_HASH_FILE="$BUILD_DIR/native-input.sha256"
 EXTRA_CORES_BUILD_DIR="$EXTRA_CORES_ROOT/.build"
 EXTRA_CORES_PACK_DIR="$PROJECT_ROOT/.build/extra-core-packs"
@@ -107,11 +107,9 @@ find_ndk_host() {
 }
 
 check_toolchain() {
-  local revision go_ver gomobile_info gobind_info ndk_host
+  local revision go_ver ndk_host
   [ -n "$GO_BIN" ] || die "go is not on PATH"
   need_exec "$GO_BIN"
-  need_exec "$GOMOBILE_BIN"
-  need_exec "$GOBIND_BIN"
   need_file "$ANDROID_NDK_HOME/source.properties"
   ndk_host="$(find_ndk_host)"
   need_exec "$ndk_host/bin/aarch64-linux-android${ANDROID_API}-clang"
@@ -124,16 +122,6 @@ check_toolchain() {
   esac
   revision="$(sed -n 's/^Pkg.Revision = //p' "$ANDROID_NDK_HOME/source.properties")"
   [ -n "$revision" ] || die "Android NDK revision unreadable under $ANDROID_NDK_HOME"
-  gomobile_info="$("$GO_BIN" version -m "$GOMOBILE_BIN")"
-  case "$gomobile_info" in
-    *"golang.org/x/mobile"*"$GOMOBILE_VERSION"*) ;;
-    *) die "gomobile-matsuri is not fixed x/mobile $GOMOBILE_VERSION" ;;
-  esac
-  gobind_info="$("$GO_BIN" version -m "$GOBIND_BIN")"
-  case "$gobind_info" in
-    *"golang.org/x/mobile"*"$GOMOBILE_VERSION"*) ;;
-    *) die "gobind-matsuri is not fixed x/mobile $GOMOBILE_VERSION" ;;
-  esac
   [ -d "$LIBCORE_ROOT" ] || die "missing libcore source tree: $LIBCORE_ROOT"
   [ -f "$LIBCORE_ROOT/go.mod" ] || die "missing libcore go.mod"
   if [ -d "$EXTRA_CORES_ROOT" ]; then
@@ -142,7 +130,7 @@ check_toolchain() {
     need_exec "$XZ_BIN"
     [ -n "$PYTHON_BIN" ] || die "python3 is required for extra-core manifest generation/verification"
   fi
-  log "toolchain checked: $go_ver, NDK $revision, gomobile/gobind $GOMOBILE_VERSION"
+  log "toolchain checked: $go_ver, NDK $revision (c-shared JNI mode)"
 }
 
 hash_tree_with_header() {
@@ -195,13 +183,12 @@ native_input_hash() {
   local actual_go_ver
   actual_go_ver="$("$GO_BIN" env GOVERSION 2>/dev/null || echo "go$GO_VERSION")"
   hash_tree_with_header "$NATIVE_ROOT" 1 \
-    'native-input-schema=3-portable-go-script' \
+    'native-input-schema=4-singbox-cshared-jni' \
     "android-api=$ANDROID_API" \
     "abi=$NATIVE_ABI" \
     "go=$actual_go_ver" \
     "gvisor=$GVISOR_VERSION" \
     "ndk=$NDK_VERSION" \
-    "gomobile=$GOMOBILE_VERSION" \
     "tags=$NATIVE_TAGS" \
     "ldflags=$NATIVE_LDFLAGS"
 }
@@ -301,23 +288,34 @@ verify_elf_arm64_16k() {
     || die "native library has a LOAD segment not aligned to 16 KiB: $lib"
 }
 
-extract_artifact() {
-  mkdir -p "$VERIFY_DIR"
-  [ -s "$AAR" ] || die "native AAR is empty: $AAR"
-  unzip -t "$AAR" >/dev/null || die "native AAR is not a valid zip: $AAR"
-  unzip -Z1 "$AAR" | grep -Fx "$NATIVE_ENTRY" >/dev/null \
-    || die "native AAR has no $NATIVE_ENTRY"
-  unzip -p "$AAR" classes.jar > "$VERIFY_DIR/classes.jar"
-  unzip -p "$AAR" "$NATIVE_ENTRY" > "$VERIFY_DIR/libgojni.so"
-  [ -s "$VERIFY_DIR/classes.jar" ] || die "native AAR classes.jar is empty"
-  [ -s "$VERIFY_DIR/libgojni.so" ] || die "native AAR libgojni.so is empty"
-  verify_elf_arm64_16k "$VERIFY_DIR/libgojni.so"
-}
-
-check_legacy_abi() {
-  [ -n "$PYTHON_BIN" ] || die "python3 is required for native ABI verification"
-  need_file "$ABI_CHECK"
-  "$PYTHON_BIN" "$ABI_CHECK"
+verify_singbox_so() {
+  local so_path="$1" ndk_host dyn_syms sym
+  [ -s "$so_path" ] || die "sing-box library is empty: $so_path"
+  verify_elf_arm64_16k "$so_path"
+  ndk_host="$(find_ndk_host)"
+  dyn_syms="$("$ndk_host/bin/llvm-readelf" --dyn-syms "$so_path")"
+  for sym in \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeAbiVersion \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeVersion \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeInitPlatform \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeSetNetworkChangeResetConnections \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeResetAllConnections \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeUpdateDefaultInterface \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeBoxCreate \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeBoxStart \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeBoxClose \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeBoxRelease \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeUrlTestSingle \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeUrlTestDetail \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeSpeedTestCreate \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeStunTest \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeHttpGetViaBox \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeSubDnsCreate \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeSubDnsLookup \
+    Java_com_zane_zanebox_core_SingBoxNative_nativeSubDnsCancel; do
+    printf '%s\n' "$dyn_syms" | grep -Fq "$sym" \
+      || die "missing SingBoxNative JNI export $sym in $so_path"
+  done
 }
 
 write_extra_cores_manifest() {
@@ -571,45 +569,52 @@ build_extra_cores() {
 }
 
 build_native() {
-  local input_hash previous_hash aar_tmp final_input_hash
+  local input_hash previous_hash so_tmp final_input_hash ndk_host cc_bin
   input_hash="$(native_input_hash)"
   previous_hash=""
   [ -f "$INPUT_HASH_FILE" ] && previous_hash="$(sed -n '1p' "$INPUT_HASH_FILE")"
 
-  if [ "${FORCE_BUILD:-0}" != 1 ] && [ -s "$AAR" ] && [ "$input_hash" = "$previous_hash" ]; then
-    log "native sources unchanged; reusing $AAR"
+  if [ "${FORCE_BUILD:-0}" != 1 ] && [ -s "$SINGBOX_SO" ] && [ "$input_hash" = "$previous_hash" ]; then
+    log "sing-box native sources unchanged; reusing $SINGBOX_SO"
   else
     acquire_gvisor_lock
     prepare_gvisor_overlay
-    mkdir -p "$BUILD_DIR/android"
-    aar_tmp="$BUILD_DIR/libcore.new.aar"
-    rm -f "$aar_tmp"
-    log "building current native sources with gomobile (hash $input_hash)"
+    mkdir -p "$BUILD_DIR" "$(dirname "$SINGBOX_SO")"
+    ndk_host="$(find_ndk_host)"
+    cc_bin="$ndk_host/bin/aarch64-linux-android${ANDROID_API}-clang"
+    so_tmp="$BUILD_DIR/liblocus_singbox.new.so"
+    rm -f "$so_tmp" "${so_tmp%.so}.h"
+    log "building sing-box c-shared JNI library liblocus_singbox.so (hash $input_hash)"
     (
       cd "$LIBCORE_ROOT"
-      "$GOMOBILE_BIN" bind \
-        -target=android/arm64 \
-        -androidapi "$ANDROID_API" \
-        -cache "$BUILD_DIR/android" \
+      CGO_ENABLED=1 \
+      GOOS=android \
+      GOARCH=arm64 \
+      CC="$cc_bin" \
+      GOTOOLCHAIN=local \
+      GOFLAGS=-mod=readonly \
+      "$GO_BIN" build \
+        -buildmode=c-shared \
         -trimpath \
-        -ldflags="$NATIVE_LDFLAGS" \
+        -buildvcs=false \
         -tags="$NATIVE_TAGS" \
-        -o "$aar_tmp" \
-        .
+        -ldflags="$NATIVE_LDFLAGS" \
+        -o "$so_tmp" \
+        ./cmd/singboxjni
     )
-    [ -s "$aar_tmp" ] || die "gomobile did not produce $aar_tmp"
-    mv -f "$aar_tmp" "$AAR"
+    rm -f "${so_tmp%.so}.h"
+    [ -s "$so_tmp" ] || die "go build did not produce $so_tmp"
+    mv -f "$so_tmp" "$SINGBOX_SO"
     release_gvisor_lock
   fi
 
-  extract_artifact
-  check_legacy_abi
+  verify_singbox_so "$SINGBOX_SO"
   final_input_hash="$(native_input_hash)"
   [ "$final_input_hash" = "$input_hash" ] \
     || die "native sources changed during build/check; rerun against one stable snapshot"
-  # Record the hash only after the AAR, ELF and 285-member ABI checks pass.
+  mkdir -p "$BUILD_DIR"
   printf '%s\n' "$input_hash" > "$INPUT_HASH_FILE"
-  log "native artifact verified: $AAR"
+  log "sing-box c-shared JNI library verified: $SINGBOX_SO"
 }
 
 ACTION=build

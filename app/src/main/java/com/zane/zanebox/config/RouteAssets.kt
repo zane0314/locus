@@ -62,6 +62,276 @@ internal fun geoAssetCode(kind: String, file: java.io.File): String {
     return RustCore.geoAssetCode(kind, slice)
 }
 
+internal enum class AssetRecoveryResult { NONE, RESTORED, CLEANED_COMMITTED_BACKUP, FAILED }
+internal enum class StartupAssetHealth { OK, RECOVERED, CLEANUP_ONLY_FAILED, RESTORED_BUNDLED, UNRECOVERABLE }
+
+internal fun fileSha256Hex(file: java.io.File): String {
+    val md = java.security.MessageDigest.getInstance("SHA-256")
+    file.inputStream().use { input ->
+        val buf = ByteArray(65536)
+        while (true) {
+            val n = input.read(buf)
+            if (n < 0) break
+            md.update(buf, 0, n)
+        }
+    }
+    return md.digest().joinToString("") { "%02x".format(it) }
+}
+
+private fun writeChecksumAtomic(checksumFile: java.io.File, hex: String) {
+    val tmp = java.io.File(checksumFile.parentFile, "${checksumFile.name}.tmp")
+    try {
+        tmp.outputStream().use { output ->
+            output.write(hex.toByteArray(Charsets.UTF_8))
+            output.fd.sync()
+        }
+        java.nio.file.Files.move(
+            tmp.toPath(),
+            checksumFile.toPath(),
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+        )
+    } catch (e: Exception) {
+        tmp.delete()
+        throw e
+    }
+}
+
+/**
+ * Creates a crash-safe rollback backup: streams [targetFile] to `.rollback.tmp` while computing
+ * SHA-256, atomically writes `.rollback.sha256` FIRST, then atomically moves `.rollback.tmp`
+ * into [backupFile]. A crash before the final move leaves no `.rollback` and only a harmless
+ * orphan checksum/temp file that startup recovery cleans up.
+ */
+internal fun createAssetRollbackBackup(targetFile: java.io.File, backupFile: java.io.File) {
+    val checksumFile = java.io.File(backupFile.parentFile, "${backupFile.name}.sha256")
+    val tmpFile = java.io.File(backupFile.parentFile, "${backupFile.name}.tmp")
+    try {
+        val md = java.security.MessageDigest.getInstance("SHA-256")
+        targetFile.inputStream().use { input ->
+            tmpFile.outputStream().use { output ->
+                val buf = ByteArray(65536)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    output.write(buf, 0, n)
+                    md.update(buf, 0, n)
+                }
+                output.fd.sync()
+            }
+        }
+        val hex = md.digest().joinToString("") { "%02x".format(it) }
+        writeChecksumAtomic(checksumFile, hex)
+        java.nio.file.Files.move(
+            tmpFile.toPath(),
+            backupFile.toPath(),
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+        )
+    } catch (e: Exception) {
+        tmpFile.delete()
+        if (!backupFile.exists()) checksumFile.delete()
+        throw e
+    }
+}
+
+internal fun writeAssetRollbackChecksum(backupFile: java.io.File) {
+    val checksumFile = java.io.File(backupFile.parentFile, "${backupFile.name}.sha256")
+    writeChecksumAtomic(checksumFile, fileSha256Hex(backupFile))
+}
+
+internal fun writeAssetCommittedChecksum(targetFile: java.io.File) {
+    val checksumFile = java.io.File(targetFile.parentFile, "${targetFile.name}.sha256")
+    writeChecksumAtomic(checksumFile, fileSha256Hex(targetFile))
+}
+
+internal fun deleteAssetRollbackFiles(backupFile: java.io.File): Boolean {
+    val checksumFile = java.io.File(backupFile.parentFile, "${backupFile.name}.sha256")
+    val tmpFile = java.io.File(backupFile.parentFile, "${backupFile.name}.tmp")
+    val backupGone = !backupFile.exists() || backupFile.delete()
+    val checksumGone = !checksumFile.exists() || checksumFile.delete()
+    val tmpGone = !tmpFile.exists() || tmpFile.delete()
+    return backupGone && checksumGone && tmpGone
+}
+
+internal fun isCommittedAssetValid(assetsDir: java.io.File, kind: String): Boolean {
+    val targetFile = java.io.File(assetsDir, "$kind.db")
+    val committedFile = java.io.File(assetsDir, "$kind.db.sha256")
+    if (!targetFile.isFile || !committedFile.isFile) return false
+    val committedHash = runCatching { committedFile.readText(Charsets.UTF_8).trim() }.getOrNull() ?: return false
+    if (committedHash.length != 64) return false
+    val currentHash = runCatching { fileSha256Hex(targetFile) }.getOrNull() ?: return false
+    if (currentHash != committedHash) return false
+    return runCatching { geoAssetCode(kind, targetFile) }.isSuccess
+}
+
+/**
+ * Recovers an interrupted `installAsset` transaction left with a `.rollback` sentinel.
+ * - Normal restarts without `.rollback` clean any orphan `.rollback.sha256`/`.rollback.tmp` and
+ *   return [AssetRecoveryResult.NONE] immediately.
+ * - If `$kind.db.sha256` matches the full SHA-256 of the current target file, the target is
+ *   already committed: never revert it to `.rollback`; clean stale rollback files (or return
+ *   [AssetRecoveryResult.FAILED] if cleanup or target format validation fails).
+ * - If `.rollback.sha256` is missing (legacy interrupted backup) but `targetFile` and `.rollback`
+ *   are byte-for-byte identical and pass [geoAssetCode], write the committed checksum and clean
+ *   `.rollback` to prevent permanent deadlock (P2-01).
+ * - Otherwise, requires a valid `.rollback.sha256` full SHA-256 and header/tail check before
+ *   atomically replacing the target via `ATOMIC_MOVE` without ever deleting the target first.
+ * - When backup validation fails and the target is not cryptographically committed, preserves
+ *   both files untouched and returns [AssetRecoveryResult.FAILED].
+ * - Any failure to remove `.rollback` / `.rollback.sha256` returns [AssetRecoveryResult.FAILED]
+ *   so callers never start a new installation over an uncleared rollback state.
+ */
+internal fun recoverPendingAssetRollback(
+    assetsDir: java.io.File,
+    kind: String,
+    deleteRollback: (java.io.File) -> Boolean = ::deleteAssetRollbackFiles,
+): AssetRecoveryResult {
+    val targetFile = java.io.File(assetsDir, "$kind.db")
+    val committedFile = java.io.File(assetsDir, "$kind.db.sha256")
+    val backupFile = java.io.File(assetsDir, "$kind.db.rollback")
+    val checksumFile = java.io.File(assetsDir, "$kind.db.rollback.sha256")
+    val tmpBackupFile = java.io.File(assetsDir, "$kind.db.rollback.tmp")
+    if (!backupFile.isFile) {
+        if (tmpBackupFile.isFile) tmpBackupFile.delete()
+        if (checksumFile.isFile && !checksumFile.delete()) return AssetRecoveryResult.FAILED
+        return AssetRecoveryResult.NONE
+    }
+    val committedHash = if (committedFile.exists()) {
+        if (!committedFile.isFile) return AssetRecoveryResult.FAILED
+        runCatching { committedFile.readText(Charsets.UTF_8).trim() }.getOrElse { return AssetRecoveryResult.FAILED }
+    } else {
+        null
+    }
+    val committedDigestMatches = if (committedHash != null && committedHash.length == 64 && targetFile.isFile) {
+        val currentTargetHash = runCatching { fileSha256Hex(targetFile) }.getOrElse { return AssetRecoveryResult.FAILED }
+        currentTargetHash == committedHash
+    } else {
+        false
+    }
+    if (committedDigestMatches) {
+        if (runCatching { geoAssetCode(kind, targetFile) }.isFailure) {
+            return AssetRecoveryResult.FAILED
+        }
+        return if (deleteRollback(backupFile)) {
+            AssetRecoveryResult.CLEANED_COMMITTED_BACKUP
+        } else {
+            AssetRecoveryResult.FAILED
+        }
+    }
+    if (!checksumFile.exists() && targetFile.isFile) {
+        val targetHash = runCatching { fileSha256Hex(targetFile) }.getOrNull()
+        val backupHash = runCatching { fileSha256Hex(backupFile) }.getOrNull()
+        if (targetHash != null && targetHash == backupHash && runCatching { geoAssetCode(kind, targetFile) }.isSuccess) {
+            return try {
+                writeChecksumAtomic(committedFile, targetHash)
+                if (deleteRollback(backupFile)) {
+                    AssetRecoveryResult.CLEANED_COMMITTED_BACKUP
+                } else {
+                    AssetRecoveryResult.FAILED
+                }
+            } catch (_: Exception) {
+                AssetRecoveryResult.FAILED
+            }
+        }
+    }
+    val expectedHash = if (checksumFile.isFile) runCatching { checksumFile.readText(Charsets.UTF_8).trim() }.getOrNull() else null
+    val hashValid = expectedHash != null &&
+        expectedHash.length == 64 &&
+        runCatching { fileSha256Hex(backupFile) == expectedHash }.getOrDefault(false)
+    val backupValid = hashValid &&
+        runCatching { geoAssetCode(kind, backupFile) }.isSuccess
+    if (!backupValid) {
+        return AssetRecoveryResult.FAILED
+    }
+    val tempFile = java.io.File(assetsDir, "$kind.db.recovering")
+    return try {
+        backupFile.inputStream().use { input ->
+            tempFile.outputStream().use { output ->
+                val buf = ByteArray(65536)
+                while (true) {
+                    val n = input.read(buf)
+                    if (n < 0) break
+                    output.write(buf, 0, n)
+                }
+                output.fd.sync()
+            }
+        }
+        if (fileSha256Hex(tempFile) != expectedHash) {
+            error("recovered temp checksum mismatch")
+        }
+        geoAssetCode(kind, tempFile)
+        java.nio.file.Files.move(
+            tempFile.toPath(),
+            targetFile.toPath(),
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+        )
+        writeAssetCommittedChecksum(targetFile)
+        if (!deleteRollback(backupFile)) {
+            return AssetRecoveryResult.FAILED
+        }
+        AssetRecoveryResult.RESTORED
+    } catch (_: Exception) {
+        tempFile.delete()
+        AssetRecoveryResult.FAILED
+    }
+}
+
+/**
+ * Startup asset health check: distinguishes "active target is committed & verified, only
+ * rollback cleanup failed" ([StartupAssetHealth.CLEANUP_ONLY_FAILED]) from "active target
+ * and rollback are unverified/corrupt" — in the latter case quarantines corrupt files and
+ * atomically re-extracts the bundled fallback asset before core initialization.
+ */
+internal fun recoverOrFallbackAssetOnStartup(
+    assetsDir: java.io.File,
+    kind: String,
+    extractBundled: (java.io.File) -> Unit,
+    deleteRollback: (java.io.File) -> Boolean = ::deleteAssetRollbackFiles,
+): StartupAssetHealth {
+    val result = recoverPendingAssetRollback(assetsDir, kind, deleteRollback)
+    if (result == AssetRecoveryResult.NONE) return StartupAssetHealth.OK
+    if (result == AssetRecoveryResult.RESTORED || result == AssetRecoveryResult.CLEANED_COMMITTED_BACKUP) {
+        return StartupAssetHealth.RECOVERED
+    }
+    if (isCommittedAssetValid(assetsDir, kind)) {
+        return StartupAssetHealth.CLEANUP_ONLY_FAILED
+    }
+    val targetFile = java.io.File(assetsDir, "$kind.db")
+    val committedFile = java.io.File(assetsDir, "$kind.db.sha256")
+    val backupFile = java.io.File(assetsDir, "$kind.db.rollback")
+    val corruptFile = java.io.File(assetsDir, "$kind.db.corrupt")
+    val stagedFile = java.io.File(assetsDir, "$kind.db.bundled.tmp")
+    return try {
+        if (targetFile.isFile) {
+            runCatching {
+                java.nio.file.Files.move(
+                    targetFile.toPath(),
+                    corruptFile.toPath(),
+                    java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+                )
+            }.onFailure { targetFile.delete() }
+        }
+        committedFile.delete()
+        deleteAssetRollbackFiles(backupFile)
+        stagedFile.delete()
+        extractBundled(stagedFile)
+        geoAssetCode(kind, stagedFile)
+        java.nio.file.Files.move(
+            stagedFile.toPath(),
+            targetFile.toPath(),
+            java.nio.file.StandardCopyOption.REPLACE_EXISTING,
+            java.nio.file.StandardCopyOption.ATOMIC_MOVE,
+        )
+        writeAssetCommittedChecksum(targetFile)
+        StartupAssetHealth.RESTORED_BUNDLED
+    } catch (_: Exception) {
+        stagedFile.delete()
+        StartupAssetHealth.UNRECOVERABLE
+    }
+}
+
 internal val builtinSmartRuleFiles = mapOf(
     "speed" to listOf("Speed"),
     "youtube" to listOf("YouTube"),

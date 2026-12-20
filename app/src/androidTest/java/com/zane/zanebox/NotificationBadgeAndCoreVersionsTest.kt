@@ -14,7 +14,7 @@ import com.zane.zanebox.data.Node
 import com.zane.zanebox.data.ZaneStore
 import com.zane.zanebox.runtime.ServiceClient
 import com.zane.zanebox.runtime.ZaneRuntime
-import libcore.Libcore
+import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -167,13 +167,25 @@ class NotificationBadgeAndCoreVersionsTest {
 
     @Test
     fun allThreeNativeCoresReportTargetVersions() {
-        val singBoxVersion = Libcore.versionBox()
-        assertTrue(
-            "Expected sing-box 1.14.4, got: $singBoxVersion",
-            singBoxVersion.contains("sing-box: 1.14.4")
-        )
-        // Always query libextra_cores.so via its isolated :extraTest process so the main
-        // process never loads two Go runtimes simultaneously.
+        // Query sing-box version via :bg process so UI test process never loads liblocus_singbox.so.
+        val client = ServiceClient(context)
+        try {
+            client.connect()
+            client.queryCoreInfo()
+            waitFor("sing-box coreInfo", 15_000) { client.coreInfo.value.isNotBlank() }
+            val info = JSONObject(client.coreInfo.value)
+            val singBoxVersion = info.optString("version")
+            assertTrue(
+                "Expected sing-box 1.14.x, got: $singBoxVersion",
+                singBoxVersion.contains("sing-box: 1.14.")
+            )
+            // Verify UI/instrumentation process never mapped liblocus_singbox.so.
+            val maps = File("/proc/self/maps").readText()
+            assertFalse("UI process must never load liblocus_singbox.so", maps.contains("liblocus_singbox.so"))
+        } finally {
+            client.close()
+        }
+        // Always query extra cores via isolated :extraTest process.
         ExtraCoreClient(context, ExtraCoreTestService::class.java).use { extraClient ->
             assertEquals("26.11.9", extraClient.version("xray"))
             assertEquals("v1.19.34", extraClient.version("mihomo"))

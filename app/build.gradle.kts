@@ -14,6 +14,37 @@ val releaseSigningFile = System.getenv("LINKS_SIGNING_PROPERTIES")?.let { File(i
 val releaseSigning = Properties().apply { if (releaseSigningFile.isFile) releaseSigningFile.inputStream().use { load(it) } }
 val releaseKeystore = releaseSigning.getProperty("storeFile")?.let { releaseSigningFile.parentFile.resolve(it) }
 val linksCertificateSha256 = "501a5ab904e2e601d38cf8b04b19cc3165a503235710d888ff121d2c55d9ee29"
+val forbiddenTestCoreManifestPubKey = "3b6a27bcceb6a42d62a3a8d02a6f0d73653215771de243a63ac048a18b59da29"
+val pinnedProductionCoreManifestPubKeyV1 = "6e0dca6cbe2968066e8ab60d587831b4231455c29289ee6942f07ccc4ef06351"
+val coreManifestPubKeyV1 = (
+    (project.findProperty("locusCoreManifestPubKeyV1") as? String)
+        ?: System.getenv("LOCUS_CORE_MANIFEST_PUBKEY_V1")
+        ?: pinnedProductionCoreManifestPubKeyV1
+    ).trim().lowercase()
+val verifyReleaseCoreManifestKey by tasks.registering {
+    doLast {
+        require(Regex("^[0-9a-f]{64}$").matches(coreManifestPubKeyV1)) {
+            "CORE_MANIFEST_PUBKEY_V1 must be a valid 64-char hex Ed25519 public key"
+        }
+        require(coreManifestPubKeyV1 != forbiddenTestCoreManifestPubKey) {
+            "Release build is forbidden from embedding the public all-zero test Ed25519 key"
+        }
+        val mainSrcDir = project.file("src/main")
+        val leaked = mainSrcDir.walkTopDown()
+            .filter { it.isFile && (it.extension == "kt" || it.extension == "java" || it.extension == "json") }
+            .firstOrNull { it.readText().contains(forbiddenTestCoreManifestPubKey, ignoreCase = true) }
+        require(leaked == null) {
+            "Forbidden test Ed25519 public key found in production source: ${leaked?.relativeTo(rootProject.projectDir)}"
+        }
+        val localPubFile = File(System.getProperty("user.home"), ".agent-shared/credentials/locus-core-release/core-release-ed25519.pub")
+        if (localPubFile.isFile) {
+            val localPub = localPubFile.readText().trim().lowercase()
+            require(localPub == coreManifestPubKeyV1) {
+                "Pinned CORE_MANIFEST_PUBKEY_V1 ($coreManifestPubKeyV1) does not match local release pubkey ($localPub)"
+            }
+        }
+    }
+}
 val verifyReleaseSigning by tasks.registering {
     doLast {
         require(releaseSigningFile.isFile) { "Links release signing.properties is missing; restore the existing signing backup. Never generate a replacement key." }
@@ -37,6 +68,7 @@ android {
         versionName = identity.getProperty("versionName")
         versionCode = identity.getProperty("versionCode").toInt()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        buildConfigField("String", "CORE_MANIFEST_PUBKEY_V1", "\"$coreManifestPubKeyV1\"")
         ndk { abiFilters += "arm64-v8a" }
     }
     signingConfigs { create("linksRelease") {
@@ -68,7 +100,6 @@ android {
 }
 kotlin { compilerOptions { jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17) } }
 dependencies {
-    implementation(files("../native/OwnBoxForAndroid/libcore/.build/libcore.aar"))
     implementation(platform("androidx.compose:compose-bom:2024.10.01"))
     implementation("androidx.compose.ui:ui")
     implementation("androidx.compose.foundation:foundation")
@@ -111,4 +142,4 @@ val buildRustAndroid by tasks.registering(Exec::class) {
 tasks.named("preBuild").configure { dependsOn(verifyNative, buildRustAndroid) }
 tasks.matching { it.name.endsWith("UnitTest") }.configureEach { dependsOn(buildRustHost) }
 
-tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(verifyReleaseSigning) }
+tasks.matching { it.name == "preReleaseBuild" }.configureEach { dependsOn(verifyReleaseSigning, verifyReleaseCoreManifestKey) }

@@ -1,0 +1,54 @@
+# Locus Automated Core Release Bot (Template — not auto-enabled until secrets are configured)
+name: Locus Core Release Bot
+
+on:
+  schedule:
+    - cron: '0 */6 * * *'
+  workflow_dispatch:
+    inputs:
+      singbox_version:
+        description: 'Target sing-box version (e.g. 1.14.11-locus.1)'
+        required: true
+      upstream_version:
+        description: 'Upstream sing-box tag (e.g. 1.14.11)'
+        required: true
+      release_notes:
+        description: 'Short changelog'
+        required: false
+        default: 'Automated sing-box core update'
+
+permissions:
+  contents: write
+
+jobs:
+  build-verify-sign:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate stable upstream release tag (fail-closed)
+        run: |
+          python3 scripts/core-release/build_and_sign_cores.py \
+            --check-tag "${{ github.event.inputs.upstream_version }}"
+
+      - name: Setup Go & Android NDK
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.26.2'
+
+      - name: Build, verify 16 KiB ELF + JNI ABI, run go test -race, and sign manifest v2
+        env:
+          LOCUS_CORE_SIGNING_KEY_PEM: ${{ secrets.LOCUS_CORE_SIGNING_KEY_PEM }}
+        run: |
+          python3 scripts/core-release/build_and_sign_cores.py \
+            --out-dir .build/core-release-out \
+            --singbox-version "${{ github.event.inputs.singbox_version }}" \
+            --upstream-version "${{ github.event.inputs.upstream_version }}" \
+            --primary-base-url "${{ vars.LOCUS_CORES_R2_BASE_URL }}" \
+            --backup-base-url "https://github.com/${{ github.repository }}/releases/download/cores-${{ github.event.inputs.singbox_version }}" \
+            --release-notes "${{ github.event.inputs.release_notes }}"
+
+      - name: Upload artifacts (R2 primary + GitHub Release backup)
+        if: env.LOCUS_CORES_R2_BUCKET != ''
+        run: |
+          echo "Configure rclone/wrangler R2 upload and gh release upload here once R2 secrets are provisioned."

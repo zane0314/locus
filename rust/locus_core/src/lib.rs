@@ -1,3 +1,4 @@
+pub mod archive_crypto;
 pub mod backup;
 pub mod chain_routing;
 pub mod config_builder;

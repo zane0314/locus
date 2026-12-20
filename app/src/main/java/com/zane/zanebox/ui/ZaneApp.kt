@@ -27,6 +27,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.pager.HorizontalPager
 import androidx.compose.foundation.pager.rememberPagerState
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.flow.drop
 import androidx.compose.material.icons.Icons
@@ -65,7 +66,9 @@ internal data class TextEditor(val title:String,val fields:List<Pair<String,Stri
 internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctUntilChangedBy {listOf(it.state,it.generation,it.error,it.pendingManual)}
 
 @Composable fun ZaneApp(vm:AppViewModel) {
-    val savedData by vm.data.collectAsStateWithLifecycle()
+    val storeSnap by vm.snapshotState.collectAsStateWithLifecycle()
+    val savedData=storeSnap.data
+    val structuralRev=storeSnap.structuralRevision
     val pendingSkin by vm.pendingUiSkin.collectAsStateWithLifecycle()
     val data=remember(savedData,pendingSkin) {
         pendingSkin?.let {savedData.copy(settings=savedData.settings+("uiSkin" to it))} ?: savedData
@@ -184,21 +187,64 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
         }
     }
     val sortSettings=remember(data.settings){data.settings.filterKeys{it.startsWith("sort_ping_") || it.startsWith("sort_group_") || it.startsWith("sort_mode_group_") || it.startsWith("legacy.preference.anybox_nodes.sort_group_")}}
-    val autoAllowed=remember(activeNodes){activeNodes.any{!it.outbound.contains("\"custom\"") || runCatching{JSONObject(it.outbound).optString("type")!="custom"}.getOrDefault(false)}}
+    val autoAllowed=remember(structuralRev,enabledIds){activeNodes.any{!it.outbound.contains("\"custom\"") || runCatching{JSONObject(it.outbound).optString("type")!="custom"}.getOrDefault(false)}}
     val showAddress=data.bool("alwaysShowAddress")
-    val baseGroupNodes=remember(data.nodes,orderedGroups,sortSettings) {
-        val buckets=HashMap<Long,ArrayList<Node>>(orderedGroups.size*2+1)
-        for(n in data.nodes) {
-            buckets.getOrPut(n.groupId) { ArrayList() }.add(n)
+    // Pre-normalized lowercase search index keyed strictly on structuralRevision (never rebuilt on ping/status ticks).
+    val searchNamesById=remember(structuralRev) {
+        HashMap<Long,String>(data.nodes.size*4/3+1).apply {
+            for(n in data.nodes) put(n.id,n.name.lowercase(java.util.Locale.ROOT))
         }
+    }
+    // Pre-parsed protocol & optional host:port metadata keyed strictly on (structuralRevision, showAddress).
+    val nodeMetaCache=remember(structuralRev,showAddress) {
+        HashMap<Long,Pair<String,String>>(data.nodes.size*4/3+1)
+    }
+    val staticSortSettings=remember(sortSettings) {
+        sortSettings.filterKeys { !it.startsWith("sort_ping_") }
+    }
+    // Cached structural bucketing + static (DEFAULT/NAME) indices; ping updates only re-sort groups in LATENCY mode.
+    val staticGroupIndex=remember(structuralRev,orderedGroups,staticSortSettings) {
+        val buckets=HashMap<Long,ArrayList<Int>>(orderedGroups.size*2+1)
+        data.nodes.forEachIndexed { idx,n ->
+            buckets.getOrPut(n.groupId) { ArrayList() }.add(idx)
+        }
+        val orderByGroup=HashMap<Long,List<Int>>(orderedGroups.size*2+1)
+        val latencyGroups=HashSet<Long>()
+        for(g in orderedGroups) {
+            val indices=buckets[g.id]
+            if(indices==null || indices.isEmpty()) {
+                orderByGroup[g.id]=emptyList()
+            } else {
+                val mode=nodeSortMode(data,g)
+                if(mode==NodeSortMode.LATENCY) {
+                    latencyGroups.add(g.id)
+                    orderByGroup[g.id]=indices
+                } else {
+                    val cmp=nodeComparator(mode)
+                    indices.sortWith { a,b -> cmp.compare(data.nodes[a],data.nodes[b]) }
+                    orderByGroup[g.id]=indices
+                }
+            }
+        }
+        Pair(orderByGroup,latencyGroups)
+    }
+    val baseGroupNodes=remember(data.nodes,staticGroupIndex,sortSettings) {
+        val (orderByGroup,latencyGroups)=staticGroupIndex
+        val allNodes=data.nodes
         val grouped=HashMap<Long,List<Node>>(orderedGroups.size*2+2)
         var totalEnabled=0
         for(g in orderedGroups) {
-            val list=buckets[g.id]
-            if(list==null || list.isEmpty()) {
+            val indices=orderByGroup[g.id]
+            if(indices==null || indices.isEmpty()) {
                 grouped[g.id]=emptyList()
             } else {
-                list.sortWith(nodeComparator(data,g))
+                val list=ArrayList<Node>(indices.size)
+                for(idx in indices) {
+                    if(idx in allNodes.indices) list.add(allNodes[idx])
+                }
+                if(g.id in latencyGroups) {
+                    list.sortWith(nodeComparator(data,g))
+                }
                 grouped[g.id]=list
                 if(g.enabled) totalEnabled+=list.size
             }
@@ -211,41 +257,60 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
         grouped
     }
     val trimmedSearch=search.trim()
+    val loweredSearch=remember(trimmedSearch){trimmedSearch.lowercase(java.util.Locale.ROOT)}
     val searchState by produceState<Triple<Map<Long,List<Node>>,String,Map<Long,List<Node>>>>(
         initialValue=Triple(baseGroupNodes,"",baseGroupNodes),
         baseGroupNodes,
-        trimmedSearch,
+        orderedGroups,
+        loweredSearch,
+        searchNamesById,
     ) {
-        if(trimmedSearch.isBlank()) {
+        if(loweredSearch.isBlank()) {
             value=Triple(baseGroupNodes,"",baseGroupNodes)
         } else if(data.nodes.size<=300) {
-            value=Triple(
-                baseGroupNodes,
-                trimmedSearch,
-                baseGroupNodes.mapValues { (_,list) -> list.filter { it.name.contains(trimmedSearch,ignoreCase=true) } },
-            )
+            val out=HashMap<Long,List<Node>>(orderedGroups.size*2+2)
+            val allMatched=ArrayList<Node>()
+            for(g in orderedGroups) {
+                val list=baseGroupNodes[g.id].orEmpty()
+                val matched=list.filter { (searchNamesById[it.id] ?: it.name.lowercase(java.util.Locale.ROOT)).contains(loweredSearch) }
+                out[g.id]=matched
+                if(g.enabled) allMatched.addAll(matched)
+            }
+            out[0L]=allMatched
+            value=Triple(baseGroupNodes,loweredSearch,out)
         } else {
             val filtered=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.Default) {
-                val out=HashMap<Long,List<Node>>(baseGroupNodes.size*2+1)
-                for((gid,list) in baseGroupNodes) {
+                val out=HashMap<Long,List<Node>>(orderedGroups.size*2+2)
+                val allMatched=ArrayList<Node>()
+                var scanned=0
+                for(g in orderedGroups) {
+                    val list=baseGroupNodes[g.id].orEmpty()
                     val matched=ArrayList<Node>()
                     for(n in list) {
-                        if(n.name.contains(trimmedSearch,ignoreCase=true)) matched.add(n)
+                        if((++scanned and 127)==0) ensureActive()
+                        val key=searchNamesById[n.id] ?: n.name.lowercase(java.util.Locale.ROOT)
+                        if(key.contains(loweredSearch)) matched.add(n)
                     }
-                    out[gid]=matched
+                    out[g.id]=matched
+                    if(g.enabled) allMatched.addAll(matched)
                 }
+                out[0L]=allMatched
                 out
             }
-            value=Triple(baseGroupNodes,trimmedSearch,filtered)
+            value=Triple(baseGroupNodes,loweredSearch,filtered)
         }
     }
-    val groupNodes=if(trimmedSearch.isBlank()) baseGroupNodes
-        else if(searchState.first==baseGroupNodes && searchState.second==trimmedSearch) searchState.third
-        else emptyMap()
+    val searchPending=loweredSearch.isNotBlank() && (searchState.first!=baseGroupNodes || searchState.second!=loweredSearch)
+    val groupNodes=if(loweredSearch.isBlank()) baseGroupNodes else searchState.third
     LaunchedEffect(data.browseGroupId,search) { selectingNodes=false;selectedNodes=emptySet() }
-    LaunchedEffect(data.nodes) { selectedNodes=selectedNodes.intersect(data.nodes.map{it.id}.toSet()) }
+    LaunchedEffect(data.nodes) {
+        if(selectedNodes.isEmpty()) return@LaunchedEffect
+        val validIds=HashSet<Long>(data.nodes.size*4/3+1)
+        for(n in data.nodes) validIds.add(n.id)
+        selectedNodes=selectedNodes.intersect(validIds)
+    }
     fun deleteNodes(ids:Set<Long>) {
-        if(ids.isEmpty())return
+        if(ids.isEmpty() || searchPending)return
         val chains=com.zane.zanebox.subscription.nodeRemovalIds(data.nodes,ids).size-ids.size
         val action={vm.deleteNodes(ids);selectedNodes=emptySet();selectingNodes=false}
         if(ids.size==1 && chains==0 && !data.bool("confirmProfileDelete"))action()
@@ -367,11 +432,16 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                 @Composable fun PageContent(homeGroupId:Long) {
                 val listState=rememberLazyListState()
                 val visibleNodes=groupNodes[homeGroupId].orEmpty()
-                val visibleIds=remember(visibleNodes){visibleNodes.map{it.id}}
-                val nodesById=remember(visibleNodes){visibleNodes.associateBy{it.id}}
-                val drag=rememberDragSort(visibleIds,listState,canMove={from,to->nodesById[from]?.groupId==nodesById[to]?.groupId}){vm.reorderNodes(it.filterIsInstance<Long>())}
-                val nodes=remember(drag.order,nodesById){drag.order.mapNotNull{nodesById[it]}}
-                val testingNodes by vm.service.testingNodes.collectAsStateWithLifecycle()
+                val dragKey=if(homeGroupId in staticGroupIndex.second) visibleNodes else Triple(structuralRev,loweredSearch,homeGroupId)
+                val visibleIds=remember(dragKey){visibleNodes.map{it.id}}
+                val groupIdByNodeId=remember(dragKey){HashMap<Long,Long>(visibleNodes.size*4/3+1).apply { for(n in visibleNodes) put(n.id,n.groupId) }}
+                val drag=rememberDragSort(visibleIds,listState,canMove={from,to->groupIdByNodeId[from]==groupIdByNodeId[to]}){vm.reorderNodes(it.filterIsInstance<Long>())}
+                val nodes=remember(drag.dragging,drag.order,visibleNodes){
+                    if(drag.dragging==null) visibleNodes else {
+                        val byId=HashMap<Long,Node>(visibleNodes.size*4/3+1).apply { for(n in visibleNodes) put(n.id,n) }
+                        drag.order.mapNotNull{byId[it]}
+                    }
+                }
                 val latencyMeasurer=androidx.compose.ui.text.rememberTextMeasurer()
                 val latencyDensity=androidx.compose.ui.platform.LocalDensity.current
                 val latencyMono=skinPalette.monoNumbers
@@ -407,22 +477,24 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                                     }
                                 }
                             }
-                            if(selectingNodes && nodes.isNotEmpty())item {
-                                NodeSelectionBar(selectingNodes,selectedNodes.size,"home",{selectingNodes=!selectingNodes;selectedNodes=emptySet()},{selectedNodes=nodes.map{it.id}.toSet()},{deleteNodes(selectedNodes)})
+                            if(selectingNodes && !searchPending && nodes.isNotEmpty())item {
+                                NodeSelectionBar(selectingNodes,selectedNodes.size,"home",{selectingNodes=!selectingNodes;selectedNodes=emptySet()},{if(!searchPending)selectedNodes=nodes.map{it.id}.toSet()},{deleteNodes(selectedNodes)})
                             }
                             items(nodes,key={it.id},contentType={"node"}){n->
                                 val enabled=n.groupId in enabledIds
                                 val isNodeSelected=!data.bool("homeAutoSelect") && data.selectedNodeId==n.id
-                                val parsedNodeMeta=remember(n.outbound,showAddress) {
-                                    extractNodeMetaFast(n.outbound,showAddress)
+                                val parsedNodeMeta=remember(n.id,structuralRev,showAddress) {
+                                    nodeMetaCache.getOrPut(n.id) { extractNodeMetaFast(n.outbound,showAddress) }
                                 }
-                                UiCard(Modifier.animateItem(placementSpec=if(drag.dragging==n.id)null else spring()).then(if(selectingNodes)Modifier else drag.modifier(n.id)),selected=linearUi && isNodeSelected) {
+                                val itemModifier=(if(drag.dragging!=null) Modifier.animateItem(placementSpec=if(drag.dragging==n.id)null else ZaneMotion.defaultSpatial()) else Modifier)
+                                    .then(if(selectingNodes || searchPending)Modifier else drag.modifier(n.id))
+                                UiCard(itemModifier,selected=linearUi && isNodeSelected) {
                                     Row(Modifier.fillMaxWidth().heightIn(min=60.dp).padding(start=8.dp,end=4.dp),verticalAlignment=Alignment.CenterVertically) {
-                                    if(selectingNodes)Checkbox(n.id in selectedNodes,{checked->selectedNodes=if(checked)selectedNodes+n.id else selectedNodes-n.id},modifier=Modifier.testTag("home_node_check_${n.id}"))
-                                    else RadioButton(isNodeSelected,onClick={if(enabled)vm.service.selectNode(n.id)},enabled=enabled)
+                                    if(selectingNodes)Checkbox(n.id in selectedNodes,{checked->if(!searchPending)selectedNodes=if(checked)selectedNodes+n.id else selectedNodes-n.id},enabled=!searchPending,modifier=Modifier.testTag("home_node_check_${n.id}"))
+                                    else RadioButton(isNodeSelected,onClick={if(enabled && !searchPending)vm.service.selectNode(n.id)},enabled=enabled && !searchPending)
                                     Column(
                                         Modifier.weight(1f)
-                                            .clickable(enabled=selectingNodes || enabled,onClick={if(selectingNodes)selectedNodes=if(n.id in selectedNodes)selectedNodes-n.id else selectedNodes+n.id else vm.service.selectNode(n.id)})
+                                            .clickable(enabled=(selectingNodes || enabled) && !searchPending,onClick={if(selectingNodes)selectedNodes=if(n.id in selectedNodes)selectedNodes-n.id else selectedNodes+n.id else vm.service.selectNode(n.id)})
                                             .testTag("node_${n.id}")
                                             .padding(vertical=10.dp),
                                         verticalArrangement=Arrangement.spacedBy(3.dp),
@@ -441,9 +513,9 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                                             }
                                         }
                                     }
-                                    HomeNodeLatencyText(node=n,isTesting=n.id in testingNodes,vm=vm,enabled=enabled,minColWidth=latencyMinWidth)
-                                    IconButton(onClick={info=n},modifier=Modifier.testTag("node_info_${n.id}")){Icon(painterResource(R.drawable.zb_ref_ic_baseline_info_24),"节点详情",Modifier.size(20.dp),tint=skinSecondaryText)}
-                                    UiMenu({listOf("链式代理" to {chainNode=n;editorSaveError=""},"编辑" to {nodeForm(n)},"测试延迟" to {vm.service.testNodes(listOf(n.id))},"速度测试" to {speedNode=n.id},"分享" to {share(shareText(listOf(n)))},"二维码" to {qr=shareText(listOf(n))},"复制" to {copy(shareText(listOf(n)))},"节点区域" to {form("节点区域",listOf("hk/us/kr/jp/sg/tw（留空自动）" to data.setting("nodeRegion.${n.id}"))){val key="nodeRegion.${n.id}";val region=it[0].trim().lowercase(java.util.Locale.ROOT);validatePreference(key,region);vm.setting(key,region)}},"多选" to {selectingNodes=true;selectedNodes=selectedNodes+n.id},"删除" to {deleteNodes(setOf(n.id))}).filter{enabled || it.first !in listOf("测试延迟","速度测试")}},"node_menu_${n.id}")
+                                    HomeNodeLatencyCell(node=n,vm=vm,enabled=enabled && !searchPending,minColWidth=latencyMinWidth)
+                                    IconButton(onClick={if(!searchPending)info=n},enabled=!searchPending,modifier=Modifier.testTag("node_info_${n.id}")){Icon(painterResource(R.drawable.zb_ref_ic_baseline_info_24),"节点详情",Modifier.size(20.dp),tint=skinSecondaryText)}
+                                    if(!searchPending) UiMenu({listOf("链式代理" to {chainNode=n;editorSaveError=""},"编辑" to {nodeForm(n)},"测试延迟" to {vm.service.testNodes(listOf(n.id))},"速度测试" to {speedNode=n.id},"分享" to {share(shareText(listOf(n)))},"二维码" to {qr=shareText(listOf(n))},"复制" to {copy(shareText(listOf(n)))},"节点区域" to {form("节点区域",listOf("hk/us/kr/jp/sg/tw（留空自动）" to data.setting("nodeRegion.${n.id}"))){val key="nodeRegion.${n.id}";val region=it[0].trim().lowercase(java.util.Locale.ROOT);validatePreference(key,region);vm.setting(key,region)}},"多选" to {if(!searchPending){selectingNodes=true;selectedNodes=selectedNodes+n.id}},"删除" to {deleteNodes(setOf(n.id))}).filter{enabled || it.first !in listOf("测试延迟","速度测试")}},"node_menu_${n.id}")
                                 } }
                             }
                             if(nodes.isEmpty())item {
@@ -544,11 +616,73 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
     }
 }
 
-private fun extractNodeMetaFast(outbound:String,showAddress:Boolean):Pair<String,String> =
-    runCatching {
+private fun extractJsonStringFieldFast(json:String,key:String):String? {
+    val needle="\"$key\""
+    var pos=json.indexOf(needle)
+    while(pos>=0) {
+        var i=pos+needle.length
+        while(i<json.length && json[i].isWhitespace()) i++
+        if(i<json.length && json[i]==':') {
+            i++
+            while(i<json.length && json[i].isWhitespace()) i++
+            if(i<json.length && json[i]=='"') {
+                val start=i+1
+                var end=start
+                while(end<json.length) {
+                    val c=json[end]
+                    if(c=='\\') return null // fallback to JSONObject for escaped strings
+                    if(c=='"') return json.substring(start,end)
+                    end++
+                }
+            }
+            return null
+        }
+        pos=json.indexOf(needle,pos+needle.length)
+    }
+    return null
+}
+
+private fun extractJsonIntFieldFast(json:String,key:String):Int? {
+    val needle="\"$key\""
+    var pos=json.indexOf(needle)
+    while(pos>=0) {
+        var i=pos+needle.length
+        while(i<json.length && json[i].isWhitespace()) i++
+        if(i<json.length && json[i]==':') {
+            i++
+            while(i<json.length && json[i].isWhitespace()) i++
+            val start=i
+            if(i<json.length && json[i]=='-') i++
+            while(i<json.length && json[i].isDigit()) i++
+            if(i>start) return json.substring(start,i).toIntOrNull()
+            return null
+        }
+        pos=json.indexOf(needle,pos+needle.length)
+    }
+    return null
+}
+
+internal fun extractNodeMetaFast(outbound:String,showAddress:Boolean):Pair<String,String> {
+    val fastType=extractJsonStringFieldFast(outbound,"type")
+    if(fastType!=null) {
+        if(!showAddress) return fastType.uppercase(java.util.Locale.ROOT) to ""
+        val server=extractJsonStringFieldFast(outbound,"server")
+        val port=extractJsonIntFieldFast(outbound,"server_port")
+        if(server!=null && port!=null) {
+            return fastType.uppercase(java.util.Locale.ROOT) to "$server:$port"
+        }
+    }
+    return runCatching {
         val node=JSONObject(outbound)
         node.optString("type").uppercase(java.util.Locale.ROOT) to (if(showAddress)"${node.optString("server")}:${node.optInt("server_port")}" else "")
     }.getOrDefault("" to "")
+}
+
+@Composable private fun HomeNodeLatencyCell(node:Node,vm:AppViewModel,enabled:Boolean,minColWidth:androidx.compose.ui.unit.Dp) {
+    val testingNodes by vm.service.testingNodes.collectAsStateWithLifecycle()
+    val isTesting=node.id in testingNodes
+    HomeNodeLatencyText(node=node,isTesting=isTesting,vm=vm,enabled=enabled,minColWidth=minColWidth)
+}
 
 @Composable private fun HomeNodeLatencyText(node:Node,isTesting:Boolean,vm:AppViewModel,enabled:Boolean,minColWidth:androidx.compose.ui.unit.Dp) {
     val color=latencyColor(node.ping,testing=isTesting,failed=node.status==1)

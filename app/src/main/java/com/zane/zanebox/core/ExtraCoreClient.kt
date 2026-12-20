@@ -155,11 +155,25 @@ class ExtraCoreClient(
         runCatching { svc.stop() }
     }
 
+    /**
+     * Explicitly binds to the target extra-core service process, requests synchronous stop+exit,
+     * unbinds, and verifies process death so no stale `.so` mapping survives an in-app update.
+     * Throws `IllegalStateException` if the process fails to exit within the timeout.
+     */
+    @Synchronized
+    fun forceStopAndAwaitExit(timeoutMs: Long = 5_000L) {
+        try {
+            ensureBound()
+        } finally {
+            requireProcessExited(closeAndAwaitExit(timeoutMs), "附加内核进程退出超时")
+        }
+    }
+
     @Synchronized
     fun version(kind: String): String = runCatching { ensureBound().version(kind) }.getOrDefault("")
 
     @Synchronized
-    override fun close() {
+    fun closeAndAwaitExit(timeoutMs: Long = 5_000L): Boolean {
         val svc: IExtraCore?
         val waitDeath: CountDownLatch?
         val conn: ServiceConnection?
@@ -186,11 +200,27 @@ class ExtraCoreClient(
             if (conn != null) {
                 runCatching { context.unbindService(conn) }
             }
-            if (svc != null && waitDeath != null) {
-                if (!waitDeath.await(5, TimeUnit.SECONDS)) {
-                    Log.w("LinksExtraCore", "附加内核进程退出等待超时")
-                }
+        }
+        if (svc != null && waitDeath != null) {
+            if (!awaitProcessDeath(waitDeath, timeoutMs)) {
+                Log.w("LinksExtraCore", "附加内核进程退出等待超时")
+                return false
             }
+        }
+        return true
+    }
+
+    @Synchronized
+    override fun close() {
+        closeAndAwaitExit(5_000L)
+    }
+
+    companion object {
+        internal fun awaitProcessDeath(latch: CountDownLatch, timeoutMs: Long): Boolean =
+            latch.await(timeoutMs, TimeUnit.MILLISECONDS)
+
+        internal fun requireProcessExited(exited: Boolean, label: String = "附加内核进程退出超时") {
+            if (!exited) throw IllegalStateException(label)
         }
     }
 }

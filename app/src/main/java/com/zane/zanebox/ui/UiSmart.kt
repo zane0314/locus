@@ -70,28 +70,20 @@ private data class RuleCatalogEntry(val name:String,val url:String,val page:Stri
     val runtime by vm.service.snapshot.collectAsStateWithLifecycle()
     val reload=LocalUiReload.current
     val bundledAssetCache=remember{java.util.concurrent.ConcurrentHashMap<String,String>()}
-    val warningsKey=remember(data.groups,data.merges,data.settings,data.nodes){
-        val smartSettings=data.settings.filterKeys{
+    val storeSnap by vm.snapshotState.collectAsStateWithLifecycle()
+    val snapData=storeSnap.data
+    val structRev=storeSnap.structuralRevision
+    val warningsKey=remember(structRev,snapData.settings){
+        val smartSettings=snapData.settings.filterKeys{
             it.startsWith("smart.") || it.startsWith("smartRules.") || it.startsWith("smartUrl.") || it.startsWith("smartCustom.") || it=="smartPolicyOrder"
         }
-        // Allocation-free structural fingerprint: ignores dynamic ping/status/tx/rx updates during testing.
-        var h1=1125899906842597L
-        var h2=0x9e3779b97f4a7c15uL.toLong()
-        for(n in data.nodes) {
-            h1=h1*31L+n.id
-            h1=h1*31L+n.groupId
-            h1=h1*31L+n.name.hashCode()
-            h1=h1*31L+n.outbound.hashCode()
-            h1=h1*31L+n.metadata.hashCode()
-            h2=(h2 xor (n.id*0x517cc1b727220a95L))
-            h2=java.lang.Long.rotateLeft(h2,13)*5L+n.outbound.length
-        }
-        listOf(data.groups,data.merges,smartSettings,data.nodes.size,h1,h2)
+        Pair(structRev,smartSettings)
     }
     val configWarnings by produceState<List<String>>(emptyList(),warningsKey){
+        val snapshotForWarnings=snapData
         value=kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO){
             val assets=vm.getApplication<android.app.Application>().assets
-            val effective=com.zane.zanebox.config.withBuiltinSmartRules(data){path->
+            val effective=com.zane.zanebox.config.withBuiltinSmartRules(snapshotForWarnings){path->
                 bundledAssetCache.getOrPut(path){assets.open(path).bufferedReader().use{it.readText()}}
             }
             com.zane.zanebox.config.ConfigBuilder.warnings(effective)
@@ -104,7 +96,7 @@ private data class RuleCatalogEntry(val name:String,val url:String,val page:Stri
     val policies=remember(builtIn,custom,data.settings){(builtIn+(if(data.settings.containsKey("smartRules.custom") || data.settings.containsKey("smart.custom.target"))listOf("custom" to "自定义规则")else emptyList())+custom).toMap()}
     val ruleCounts=remember(data.rules){data.rules.count{it.prioritize} to data.rules.count{!it.prioritize}}
     val language=LocalUiLanguage.current
-    val targetIndex=remember(data.nodes,data.groups,data.merges){TargetNameIndex(data)}
+    val targetIndex=remember(structRev){TargetNameIndex(snapData)}
     val targetLabels=remember(summary.policies,targetIndex,language) {
         summary.policies.mapValues{(_,row)->targetIndex.resolve(row.target,language)}
     }
