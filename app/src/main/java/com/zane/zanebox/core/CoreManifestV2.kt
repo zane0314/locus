@@ -51,6 +51,12 @@ data class SignedCoreManifestV2(
     val cores: Map<String, CoreReleaseSpec>,
 )
 
+data class VerifiedManifestBundle(
+    val manifest: SignedCoreManifestV2,
+    val rawManifestBytes: ByteArray,
+    val signature: String,
+)
+
 object CoreManifestV2 {
     const val SCHEMA_VERSION = 2
     const val APP_SUPPORTED_ABI_VERSION = 1
@@ -238,7 +244,23 @@ object CoreManifestV2 {
         forceReinstall: Boolean = false,
         publicKeys: Map<String, String> = BUILTIN_PUBLIC_KEYS,
         httpClientFactory: (Int?) -> OkHttpClient = ExtraCoreManager::defaultHttpClient,
-    ): SignedCoreManifestV2 {
+    ): SignedCoreManifestV2 = fetchSignedManifestWithRaw(
+        manifestUrls = manifestUrls,
+        proxyPort = proxyPort,
+        persistedMaxSeq = persistedMaxSeq,
+        forceReinstall = forceReinstall,
+        publicKeys = publicKeys,
+        httpClientFactory = httpClientFactory,
+    ).manifest
+
+    fun fetchSignedManifestWithRaw(
+        manifestUrls: List<String>,
+        proxyPort: Int? = null,
+        persistedMaxSeq: Long = 0L,
+        forceReinstall: Boolean = false,
+        publicKeys: Map<String, String> = BUILTIN_PUBLIC_KEYS,
+        httpClientFactory: (Int?) -> OkHttpClient = ExtraCoreManager::defaultHttpClient,
+    ): VerifiedManifestBundle {
         require(manifestUrls.isNotEmpty()) { "未配置内核清单地址" }
         val channels = if (proxyPort != null && proxyPort in 1..65535) listOf(proxyPort, null) else listOf(null)
         var lastError: Throwable? = null
@@ -253,12 +275,17 @@ object CoreManifestV2 {
                     val client = httpClientFactory(channelPort)
                     val manifestBytes = fetchSmallBytes(client, trimmed, MAX_MANIFEST_BYTES)
                     val sigText = fetchSmallBytes(client, sigUrl, 4096L).toString(Charsets.UTF_8).trim()
-                    return verifyAndParse(
+                    val verified = verifyAndParse(
                         rawManifestBytes = manifestBytes,
                         signature = sigText,
                         persistedMaxSeq = persistedMaxSeq,
                         forceReinstall = forceReinstall,
                         publicKeys = publicKeys,
+                    )
+                    return VerifiedManifestBundle(
+                        manifest = verified,
+                        rawManifestBytes = manifestBytes,
+                        signature = sigText,
                     )
                 } catch (sec: SecurityException) {
                     // Cryptographic/anti-downgrade failures are terminal for this source; do not mask as IO.
@@ -276,6 +303,8 @@ object CoreManifestV2 {
         val req = Request.Builder()
             .url(url)
             .header("User-Agent", "Locus-CoreUpdater/2.0")
+            .header("Cache-Control", "no-cache")
+            .header("Pragma", "no-cache")
             .build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) {

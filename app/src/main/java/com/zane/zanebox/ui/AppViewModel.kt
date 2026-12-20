@@ -42,8 +42,11 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     val extraCoreStatuses get() = extraCores.statuses
     val coreUpdater = com.zane.zanebox.core.CoreUpdateManager(app)
     val managedCoreStatuses get() = coreUpdater.statuses
+    val coreUpdateReminder get() = coreUpdater.reminderState
     val liveCoreInfo get() = service.coreInfo
     private val initialized=kotlinx.coroutines.CompletableDeferred<Unit>()
+    private val firstForeground = java.util.concurrent.atomic.AtomicBoolean(true)
+    private var autoCoreCheckJob: kotlinx.coroutines.Job? = null
     val service = ServiceClient(app)
     val data = store.data
     val snapshotState = store.snapshotState
@@ -82,7 +85,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 // Defer non-critical disk/WorkManager work off the critical first-frame path.
                 viewModelScope.launch(Dispatchers.IO) {
                     runCatching { extraCores.refreshStatuses() }
-                    runCatching { coreUpdater.refreshStatuses() }
+                    runCatching { coreUpdater.restoreCachedManifest(resolvedSingBoxVersion()) }
                     runCatching { SubscriptionScheduler.reconcile(getApplication(), initialSnapshot) }
                 }
             } catch(e:Exception) {initialized.completeExceptionally(e);message.value=e.message ?: "数据库加载失败"}
@@ -109,6 +112,60 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         viewModelScope.launch { service.events.collect { message.value = it;reloadRequests.trySend(Unit) } }
         viewModelScope.launch { service.testResults.collect { reloadRequests.trySend(Unit) } }
         viewModelScope.launch { service.nodeStatusUpdates.collect { reloadRequests.trySend(Unit) } }
+        viewModelScope.launch {
+            service.coreInfo
+                .drop(1)
+                .distinctUntilChanged()
+                .collect { raw ->
+                    if (raw.isNotBlank()) {
+                        withContext(Dispatchers.IO) {
+                            runCatching { coreUpdater.refreshStatuses(resolvedSingBoxVersion()) }
+                        }
+                    }
+                }
+        }
+    }
+
+    private fun resolvedSingBoxVersion(): String =
+        runCatching { org.json.JSONObject(service.coreInfo.value).optString("version").lineSequence().firstOrNull().orEmpty() }
+            .getOrDefault("")
+
+    private fun coreManifestUrls(snap: AppData): List<String> {
+        val customUrl = snap.setting("coreManifestUrl").trim()
+        return if (customUrl.isNotEmpty()) {
+            listOf(customUrl) + com.zane.zanebox.core.CoreManifestV2.DEFAULT_MANIFEST_URLS
+        } else {
+            com.zane.zanebox.core.CoreManifestV2.DEFAULT_MANIFEST_URLS
+        }
+    }
+
+    fun onForeground() {
+        if (autoCoreCheckJob?.isActive == true) return
+        val delayMs = if (firstForeground.compareAndSet(true, false)) 3_500L else 0L
+        autoCoreCheckJob = viewModelScope.launch {
+            try {
+                initialized.await()
+                if (delayMs > 0L) kotlinx.coroutines.delay(delayMs)
+                val snap = withContext(Dispatchers.IO) { store.snapshot() }
+                withContext(Dispatchers.IO) {
+                    coreUpdater.checkForUpdatesIfDue(
+                        manifestUrls = coreManifestUrls(snap),
+                        proxyPort = extraCoreProxyPort(),
+                        builtinSingBoxVersion = resolvedSingBoxVersion(),
+                    )
+                }
+            } catch (_: kotlinx.coroutines.CancellationException) {
+                // Ignore cancellation.
+            } catch (_: Throwable) {
+                // Automatic check fails silently without overwriting valid cache.
+            }
+        }
+    }
+
+    fun dismissHomeCoreUpdateBanner() {
+        viewModelScope.launch(Dispatchers.IO) {
+            runCatching { coreUpdater.dismissHomeReminder() }
+        }
     }
     fun task(onError:(String)->Unit={},block: suspend () -> Unit) { viewModelScope.launch {
         taskCount++; busy.value = true
@@ -206,6 +263,10 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 val mirror = store.snapshot().setting("extraCoreMirrorUrl")
                 val proxyPort = extraCoreProxyPort()
                 extraCores.download(kind, mirrorUrl = mirror, proxyPort = proxyPort)
+                withContext(Dispatchers.IO) {
+                    extraCores.refreshStatuses()
+                    coreUpdater.refreshStatuses(resolvedSingBoxVersion())
+                }
                 if (autoSelect) {
                     setting("proxyCore", kind)
                 }
@@ -248,7 +309,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
         coreUpdater.slotStore.resetToBuiltin(kind)
         val deleted = extraCores.delete(kind)
         extraCores.refreshStatuses()
-        coreUpdater.refreshStatuses()
+        coreUpdater.refreshStatuses(resolvedSingBoxVersion())
         if (!deleted) {
             message.value = "删除内核失败，请重试"
             return@task
@@ -263,10 +324,8 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
 
     fun checkCoreUpdates(forceReinstall: Boolean = false) = task {
         val snap = store.snapshot()
-        val customUrl = snap.setting("coreManifestUrl").trim()
-        val urls = if (customUrl.isNotEmpty()) listOf(customUrl) + com.zane.zanebox.core.CoreManifestV2.DEFAULT_MANIFEST_URLS
-            else com.zane.zanebox.core.CoreManifestV2.DEFAULT_MANIFEST_URLS
-        val builtinVer = runCatching { org.json.JSONObject(service.coreInfo.value).optString("version").lineSequence().firstOrNull().orEmpty() }.getOrDefault("")
+        val urls = coreManifestUrls(snap)
+        val builtinVer = resolvedSingBoxVersion()
         val manifest = coreUpdater.checkForUpdates(
             manifestUrls = urls,
             proxyPort = extraCoreProxyPort(),
@@ -303,7 +362,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                             )
                         } finally {
                             extraCores.refreshStatuses()
-                            coreUpdater.refreshStatuses()
+                            coreUpdater.refreshStatuses(resolvedSingBoxVersion())
                         }
                     }
                     val verSuffix = loadedVer.lineSequence().firstOrNull()?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
@@ -341,7 +400,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 )
             } finally {
                 extraCores.refreshStatuses()
-                coreUpdater.refreshStatuses()
+                coreUpdater.refreshStatuses(resolvedSingBoxVersion())
             }
             val verSuffix = loadedVer.lineSequence().firstOrNull()?.takeIf { it.isNotBlank() }?.let { "（$it）" }.orEmpty()
             message.value = "已回滚 ${com.zane.zanebox.core.ExtraCoreNative.displayName(kind)} 并重启外核进程$verSuffix"
@@ -362,7 +421,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 )
             } finally {
                 extraCores.refreshStatuses()
-                coreUpdater.refreshStatuses()
+                coreUpdater.refreshStatuses(resolvedSingBoxVersion())
             }
             message.value = "${com.zane.zanebox.core.ExtraCoreNative.displayName(kind)} 已清理热更槽位"
         }

@@ -3,6 +3,7 @@ package com.zane.zanebox.core
 import android.content.Context
 import com.zane.zanebox.BuildConfig
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -14,6 +15,7 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 import java.io.IOException
+import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.UUID
@@ -25,7 +27,26 @@ import java.util.concurrent.atomic.AtomicReference
 enum class CoreSourceKind {
     BUILTIN,
     EXTERNAL_SLOT,
+    LEGACY_FILE,
     NOT_INSTALLED,
+}
+
+data class CoreUpdateReminderItem(
+    val kind: String,
+    val displayName: String,
+    val currentVersion: String,
+    val targetVersion: String,
+    val incompatibleReason: String = "",
+)
+
+data class CoreUpdateReminderState(
+    val updatable: List<CoreUpdateReminderItem> = emptyList(),
+    val incompatibleInstalled: List<CoreUpdateReminderItem> = emptyList(),
+    val homeDismissed: Boolean = false,
+    val lastCheckedAtMs: Long = 0L,
+) {
+    val showHomeBanner: Boolean get() = updatable.isNotEmpty() && !homeDismissed
+    val showSettingsBanner: Boolean get() = updatable.isNotEmpty() || incompatibleInstalled.isNotEmpty()
 }
 
 data class CoreManagedStatus(
@@ -66,10 +87,27 @@ class CoreUpdateManager(
     private val requireElf16k: Boolean = true,
     private val maxCompressedBytes: Long = ExtraCoreManager.MAX_COMPRESSED_BYTES,
     private val maxUncompressedBytes: Long = ExtraCoreManager.MAX_UNCOMPRESSED_BYTES,
+    private val legacyManifestProvider: () -> Map<String, ExtraCorePackSpec> = { emptyMap() },
+    private val defaultBuiltinSingBoxVersion: String = BuildConfig.BUILTIN_SINGBOX_VERSION,
+    private val clock: () -> Long = System::currentTimeMillis,
+    private val autoCheckIntervalMs: Long = AUTO_CHECK_INTERVAL_MS,
+    private val autoCheckRetryCooldownMs: Long = AUTO_CHECK_RETRY_COOLDOWN_MS,
 ) {
-    constructor(context: Context) : this(coresDir = ExtraCoreManager.coresDir(context))
+    constructor(context: Context) : this(
+        coresDir = ExtraCoreManager.coresDir(context),
+        legacyManifestProvider = { ExtraCoreManifest.load(context.applicationContext) },
+    )
 
     val slotStore = CoreSlotStore(coresDir)
+
+    private data class InstalledCoreInfo(
+        val installed: Boolean,
+        val source: CoreSourceKind,
+        val displayVersion: String,
+        val compareVersion: String,
+        val activeSlot: String?,
+        val installedSha256: String,
+    )
 
     private class ActiveDownload(
         val token: Long,
@@ -77,52 +115,255 @@ class CoreUpdateManager(
         val call: AtomicReference<Call?> = AtomicReference(null),
     )
 
+    private data class FileDigestKey(
+        val path: String,
+        val length: Long,
+        val lastModified: Long,
+    )
+
     private val seqGen = AtomicLong(0L)
     private val kindLocks = ConcurrentHashMap<String, Any>()
     private val activeDownloads = ConcurrentHashMap<String, ActiveDownload>()
+    private val verifiedLegacyShaCache = ConcurrentHashMap<FileDigestKey, String>()
+    private val checkLock = Any()
+    @Volatile
+    private var inflightCheck: CompletableDeferred<SignedCoreManifestV2>? = null
     @Volatile
     private var latestManifest: SignedCoreManifestV2? = null
+    @Volatile
+    private var lastCheckedAtMs: Long = 0L
+    @Volatile
+    private var lastAttemptAtMs: Long = 0L
+    @Volatile
+    private var lastKnownBuiltinSingBoxVersion: String = ""
+    @Volatile
+    private var dismissedHomeTargets: Map<String, String> = emptyMap()
+    @Volatile
+    private var reminderStateLoaded: Boolean = false
 
     private val _statuses = MutableStateFlow<Map<String, CoreManagedStatus>>(emptyMap())
     val statuses: StateFlow<Map<String, CoreManagedStatus>> = _statuses.asStateFlow()
+
+    private val _reminderState = MutableStateFlow(CoreUpdateReminderState())
+    val reminderState: StateFlow<CoreUpdateReminderState> = _reminderState.asStateFlow()
 
     private fun kindLock(kind: String): Any = kindLocks.computeIfAbsent(kind) { Any() }
 
     fun currentManifest(): SignedCoreManifestV2? = latestManifest
 
+    private fun ensureReminderPrefsLoaded() {
+        if (!reminderStateLoaded) {
+            synchronized(checkLock) {
+                if (!reminderStateLoaded) {
+                    dismissedHomeTargets = slotStore.readDismissedHomeTargets()
+                    val cache = slotStore.readManifestCache()
+                    if (cache != null) {
+                        if (lastCheckedAtMs <= 0L) lastCheckedAtMs = cache.checkedAtMs
+                        if (lastAttemptAtMs <= 0L) lastAttemptAtMs = cache.lastAttemptAtMs
+                    }
+                    reminderStateLoaded = true
+                }
+            }
+        }
+    }
+
+    private fun resolveInstalledCore(
+        kind: String,
+        slotState: CoreSlotState,
+        builtinSingBoxVersion: String,
+        legacySpecs: Map<String, ExtraCorePackSpec>,
+    ): InstalledCoreInfo {
+        val activeFile = slotStore.activeSlotFile(kind, verifyHash = false)
+        if (activeFile != null && slotState.activeSlot != null && slotState.activeVersion.isNotBlank()) {
+            return InstalledCoreInfo(
+                installed = true,
+                source = CoreSourceKind.EXTERNAL_SLOT,
+                displayVersion = slotState.activeVersion,
+                compareVersion = slotState.activeVersion,
+                activeSlot = slotState.activeSlot,
+                installedSha256 = slotState.activeSha256,
+            )
+        }
+        if (kind == MultiCorePlanner.CORE_SING_BOX) {
+            val ver = builtinSingBoxVersion.ifBlank { lastKnownBuiltinSingBoxVersion }.ifBlank { defaultBuiltinSingBoxVersion }
+            return InstalledCoreInfo(
+                installed = true,
+                source = CoreSourceKind.BUILTIN,
+                displayVersion = ver.ifBlank { "内置保底" },
+                compareVersion = ver,
+                activeSlot = null,
+                installedSha256 = "",
+            )
+        }
+        val legacySpec = legacySpecs[kind]
+        if (legacySpec != null) {
+            val legacyFile = File(coresDir, legacySpec.soName)
+            val basicValid = legacyFile.isFile &&
+                !Files.isSymbolicLink(legacyFile.toPath()) &&
+                ExtraCoreNative.isReadOnly0444(legacyFile) &&
+                (legacySpec.soBytes <= 0L || legacyFile.length() == legacySpec.soBytes)
+            if (basicValid) {
+                val actualSha = cachedFileSha256(legacyFile)
+                val shaValid = actualSha != null && actualSha.equals(legacySpec.soSha256, ignoreCase = true)
+                if (shaValid) {
+                    val resolvedVer = legacySpec.coreVersion.ifBlank { defaultLegacyCoreVersion(kind) }
+                    return InstalledCoreInfo(
+                        installed = true,
+                        source = CoreSourceKind.LEGACY_FILE,
+                        displayVersion = resolvedVer.ifBlank { "已安装" },
+                        compareVersion = resolvedVer,
+                        activeSlot = null,
+                        installedSha256 = legacySpec.soSha256,
+                    )
+                }
+            }
+        }
+        return InstalledCoreInfo(
+            installed = false,
+            source = CoreSourceKind.NOT_INSTALLED,
+            displayVersion = "",
+            compareVersion = "",
+            activeSlot = null,
+            installedSha256 = "",
+        )
+    }
+
+    private fun cachedFileSha256(file: File): String? {
+        val key = FileDigestKey(file.absolutePath, file.length(), file.lastModified())
+        return verifiedLegacyShaCache[key] ?: runCatching { sha256FileHex(file) }.getOrNull()?.also { digest ->
+            if (verifiedLegacyShaCache.size > 16) verifiedLegacyShaCache.clear()
+            verifiedLegacyShaCache[key] = digest
+        }
+    }
+
+    private fun defaultLegacyCoreVersion(kind: String): String = when (kind) {
+        MultiCorePlanner.CORE_XRAY -> "26.11.09-676eaf66f8f0"
+        MultiCorePlanner.CORE_MIHOMO -> "1.19.34"
+        else -> ""
+    }
+
+    private fun isRemoteVersionNewer(remote: CoreReleaseSpec, installed: InstalledCoreInfo): Boolean {
+        if (!installed.installed) return false
+        if (installed.installedSha256.isNotEmpty() && installed.installedSha256.equals(remote.soSha256, ignoreCase = true)) {
+            return false
+        }
+        if (installed.compareVersion.isNotBlank()) {
+            return compareCoreVersions(remote.coreVersion, installed.compareVersion) > 0
+        }
+        return false
+    }
+
+    private fun coreDisplayName(kind: String): String = when (kind) {
+        MultiCorePlanner.CORE_SING_BOX -> "sing-box"
+        MultiCorePlanner.CORE_XRAY -> "Xray"
+        MultiCorePlanner.CORE_MIHOMO -> "mihomo"
+        else -> kind
+    }
+
+    fun restoreCachedManifest(builtinSingBoxVersion: String = ""): SignedCoreManifestV2? {
+        synchronized(checkLock) {
+            dismissedHomeTargets = slotStore.readDismissedHomeTargets()
+            reminderStateLoaded = true
+        }
+        if (builtinSingBoxVersion.isNotBlank()) {
+            lastKnownBuiltinSingBoxVersion = builtinSingBoxVersion
+        }
+        val cache = slotStore.readManifestCache()
+        if (cache != null) {
+            lastAttemptAtMs = maxOf(lastAttemptAtMs, cache.lastAttemptAtMs)
+            if (cache.manifestBytes.isNotEmpty() && cache.signature.isNotEmpty()) {
+                val persistedSeq = slotStore.readMaxManifestSeq()
+                val verified = runCatching {
+                    CoreManifestV2.verifyAndParse(
+                        rawManifestBytes = cache.manifestBytes,
+                        signature = cache.signature,
+                        persistedMaxSeq = persistedSeq,
+                        forceReinstall = false,
+                        publicKeys = publicKeys,
+                    )
+                }.getOrNull()
+                if (verified != null) {
+                    latestManifest = verified
+                    lastCheckedAtMs = cache.checkedAtMs
+                }
+            }
+        } else {
+            latestManifest = null
+            lastCheckedAtMs = 0L
+            lastAttemptAtMs = 0L
+        }
+        refreshStatuses(builtinSingBoxVersion)
+        return latestManifest
+    }
+
+    fun dismissHomeReminder() {
+        ensureReminderPrefsLoaded()
+        val currentUpdatable = _reminderState.value.updatable
+        if (currentUpdatable.isEmpty()) return
+        val updated = LinkedHashMap(dismissedHomeTargets)
+        currentUpdatable.forEach { item ->
+            updated[item.kind] = item.targetVersion
+        }
+        dismissedHomeTargets = updated
+        slotStore.writeDismissedHomeTargets(updated)
+        refreshStatuses()
+    }
+
     fun refreshStatuses(builtinSingBoxVersion: String = ""): Map<String, CoreManagedStatus> {
+        ensureReminderPrefsLoaded()
+        if (builtinSingBoxVersion.isNotBlank()) {
+            lastKnownBuiltinSingBoxVersion = builtinSingBoxVersion
+        }
+        val effectiveBuiltinVer = builtinSingBoxVersion.ifBlank { lastKnownBuiltinSingBoxVersion }
         val manifest = latestManifest
         val existing = _statuses.value
+        val legacySpecs = runCatching { legacyManifestProvider() }.getOrDefault(emptyMap())
         val next = linkedMapOf<String, CoreManagedStatus>()
+        val updatableItems = mutableListOf<CoreUpdateReminderItem>()
+        val incompatibleItems = mutableListOf<CoreUpdateReminderItem>()
+
         for (kind in CoreManifestV2.ALL_KINDS) {
+            val slotState = slotStore.readState(kind)
+            val installed = resolveInstalledCore(kind, slotState, effectiveBuiltinVer, legacySpecs)
+            val remote = manifest?.cores?.get(kind)
+            val incompat = remote?.compatibilityError(supportedAbiVersion, appVersionCode).orEmpty()
+            val newer = remote != null && isRemoteVersionNewer(remote, installed)
+            val notBlocked = remote != null && remote.coreVersion !in slotState.blockedVersions
+            val updateAvailable = installed.installed && newer && notBlocked && incompat.isEmpty()
+
+            if (remote != null) {
+                if (updateAvailable) {
+                    updatableItems.add(
+                        CoreUpdateReminderItem(
+                            kind = kind,
+                            displayName = coreDisplayName(kind),
+                            currentVersion = installed.displayVersion,
+                            targetVersion = remote.coreVersion,
+                        ),
+                    )
+                } else if (installed.installed && newer && notBlocked && incompat.isNotEmpty()) {
+                    incompatibleItems.add(
+                        CoreUpdateReminderItem(
+                            kind = kind,
+                            displayName = coreDisplayName(kind),
+                            currentVersion = installed.displayVersion,
+                            targetVersion = remote.coreVersion,
+                            incompatibleReason = incompat,
+                        ),
+                    )
+                }
+            }
+
             val prev = existing[kind]
             if (prev != null && prev.downloading && activeDownloads.containsKey(kind)) {
                 next[kind] = prev
                 continue
             }
-            val slotState = slotStore.readState(kind)
-            val remote = manifest?.cores?.get(kind)
-            val incompat = remote?.compatibilityError(supportedAbiVersion, appVersionCode).orEmpty()
-            val hasActiveExternal = slotState.activeSlot != null && slotState.activeVersion.isNotEmpty()
-            val source = when {
-                hasActiveExternal -> CoreSourceKind.EXTERNAL_SLOT
-                kind == MultiCorePlanner.CORE_SING_BOX -> CoreSourceKind.BUILTIN
-                else -> CoreSourceKind.NOT_INSTALLED
-            }
-            val installedVer = when (source) {
-                CoreSourceKind.EXTERNAL_SLOT -> slotState.activeVersion
-                CoreSourceKind.BUILTIN -> builtinSingBoxVersion.ifBlank { "内置保底" }
-                CoreSourceKind.NOT_INSTALLED -> ""
-            }
-            val updateAvailable = remote != null &&
-                incompat.isEmpty() &&
-                remote.coreVersion != installedVer &&
-                remote.coreVersion !in slotState.blockedVersions
             next[kind] = CoreManagedStatus(
                 kind = kind,
-                source = source,
-                installedVersion = installedVer,
-                activeSlot = slotState.activeSlot,
+                source = installed.source,
+                installedVersion = installed.displayVersion,
+                activeSlot = installed.activeSlot,
                 previousVersion = slotState.previousVersion,
                 canRollbackPrevious = slotState.previousSlot != null,
                 remoteVersion = remote?.coreVersion.orEmpty(),
@@ -132,8 +373,57 @@ class CoreUpdateManager(
                 lastRollbackReason = slotState.lastRollbackReason,
             )
         }
+        val dismissed = dismissedHomeTargets
+        val homeDismissed = updatableItems.isNotEmpty() && updatableItems.all { item ->
+            dismissed[item.kind] == item.targetVersion
+        }
         _statuses.value = next
+        _reminderState.value = CoreUpdateReminderState(
+            updatable = updatableItems,
+            incompatibleInstalled = incompatibleItems,
+            homeDismissed = homeDismissed,
+            lastCheckedAtMs = lastCheckedAtMs,
+        )
         return next
+    }
+
+    fun isAutoCheckDue(nowMs: Long = clock()): Boolean {
+        ensureReminderPrefsLoaded()
+        if (lastCheckedAtMs > 0L && nowMs - lastCheckedAtMs < autoCheckIntervalMs) {
+            return false
+        }
+        if (lastAttemptAtMs > lastCheckedAtMs && nowMs - lastAttemptAtMs < autoCheckRetryCooldownMs) {
+            return false
+        }
+        return true
+    }
+
+    suspend fun checkForUpdatesIfDue(
+        manifestUrls: List<String> = CoreManifestV2.DEFAULT_MANIFEST_URLS,
+        proxyPort: Int? = null,
+        builtinSingBoxVersion: String = "",
+    ): SignedCoreManifestV2? = withContext(Dispatchers.IO) {
+        ensureReminderPrefsLoaded()
+        val now = clock()
+        if (!isAutoCheckDue(now)) {
+            refreshStatuses(builtinSingBoxVersion)
+            return@withContext latestManifest
+        }
+        try {
+            runDedupedCheck(
+                manifestUrls = manifestUrls,
+                proxyPort = proxyPort,
+                forceReinstall = false,
+                builtinSingBoxVersion = builtinSingBoxVersion,
+                recordAttemptOnFailure = true,
+            )
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (_: Throwable) {
+            // Silent failure on automatic check; preserve existing valid cache.
+            refreshStatuses(builtinSingBoxVersion)
+            null
+        }
     }
 
     suspend fun checkForUpdates(
@@ -141,20 +431,75 @@ class CoreUpdateManager(
         proxyPort: Int? = null,
         forceReinstall: Boolean = false,
         builtinSingBoxVersion: String = "",
-    ): SignedCoreManifestV2 = withContext(Dispatchers.IO) {
-        val persistedSeq = slotStore.readMaxManifestSeq()
-        val verified = CoreManifestV2.fetchSignedManifest(
-            manifestUrls = manifestUrls,
-            proxyPort = proxyPort,
-            persistedMaxSeq = persistedSeq,
-            forceReinstall = forceReinstall,
-            publicKeys = publicKeys,
-            httpClientFactory = httpClientFactory,
-        )
-        slotStore.recordManifestSeq(verified.manifestSeq)
-        latestManifest = verified
-        refreshStatuses(builtinSingBoxVersion)
-        verified
+    ): SignedCoreManifestV2 = runDedupedCheck(
+        manifestUrls = manifestUrls,
+        proxyPort = proxyPort,
+        forceReinstall = forceReinstall,
+        builtinSingBoxVersion = builtinSingBoxVersion,
+        recordAttemptOnFailure = false,
+    )
+
+    private suspend fun runDedupedCheck(
+        manifestUrls: List<String>,
+        proxyPort: Int?,
+        forceReinstall: Boolean,
+        builtinSingBoxVersion: String,
+        recordAttemptOnFailure: Boolean,
+    ): SignedCoreManifestV2 {
+        ensureReminderPrefsLoaded()
+        if (builtinSingBoxVersion.isNotBlank()) {
+            lastKnownBuiltinSingBoxVersion = builtinSingBoxVersion
+        }
+        var owner = false
+        val deferred = synchronized(checkLock) {
+            val existing = inflightCheck
+            if (existing != null && !existing.isCompleted) {
+                existing
+            } else {
+                owner = true
+                CompletableDeferred<SignedCoreManifestV2>().also { inflightCheck = it }
+            }
+        }
+        if (!owner) {
+            return deferred.await()
+        }
+        return try {
+            val result = withContext(Dispatchers.IO) {
+                val now = clock()
+                val persistedSeq = slotStore.readMaxManifestSeq()
+                val bundle = CoreManifestV2.fetchSignedManifestWithRaw(
+                    manifestUrls = manifestUrls,
+                    proxyPort = proxyPort,
+                    persistedMaxSeq = persistedSeq,
+                    forceReinstall = forceReinstall,
+                    publicKeys = publicKeys,
+                    httpClientFactory = httpClientFactory,
+                )
+                slotStore.recordManifestSeq(bundle.manifest.manifestSeq)
+                slotStore.writeManifestCache(bundle.rawManifestBytes, bundle.signature, now)
+                latestManifest = bundle.manifest
+                lastCheckedAtMs = now
+                lastAttemptAtMs = now
+                refreshStatuses(builtinSingBoxVersion)
+                bundle.manifest
+            }
+            deferred.complete(result)
+            result
+        } catch (t: Throwable) {
+            if (recordAttemptOnFailure && t !is CancellationException) {
+                val now = clock()
+                lastAttemptAtMs = now
+                runCatching { slotStore.recordAutoCheckAttempt(now) }
+            }
+            deferred.completeExceptionally(t)
+            throw t
+        } finally {
+            synchronized(checkLock) {
+                if (inflightCheck === deferred) {
+                    inflightCheck = null
+                }
+            }
+        }
     }
 
     fun cancelDownload(kind: String) {
@@ -375,6 +720,11 @@ class CoreUpdateManager(
     }
 
     companion object {
+        const val AUTO_CHECK_INTERVAL_MS: Long = 24L * 60L * 60L * 1000L
+        const val AUTO_CHECK_RETRY_COOLDOWN_MS: Long = 30L * 60L * 1000L
+        private val LOCUS_REV_REGEX = Regex("-locus\\.(\\d+)$", RegexOption.IGNORE_CASE)
+        private val NUMERIC_PREFIX_REGEX = Regex("^(\\d+(?:\\.\\d+)*)")
+
         /**
          * Normalizes a runtime or manifest version string (first non-blank line, strips known core
          * prefixes like `Xray `, `mihomo `, `sing-box: `, takes the version token, strips leading `v`).
@@ -390,6 +740,39 @@ class CoreUpdateManager(
             }
             val token = line.split(Regex("\\s+")).firstOrNull().orEmpty().trim()
             return token.removePrefix("v").removePrefix("V")
+        }
+
+        private fun parseComparableVersion(raw: String): Pair<List<Long>, Int>? {
+            val norm = normalizeVersionToken(raw)
+            if (norm.isEmpty()) return null
+            val locusRev = LOCUS_REV_REGEX.find(norm)?.groupValues?.get(1)?.toIntOrNull() ?: 0
+            val numericMatch = NUMERIC_PREFIX_REGEX.find(norm) ?: return null
+            val parts = numericMatch.groupValues[1].split('.').mapNotNull { it.toLongOrNull() }
+            if (parts.isEmpty()) return null
+            return parts to locusRev
+        }
+
+        /**
+         * Compares [remoteVersion] against [installedVersion].
+         * Returns `> 0` only when [remoteVersion] is strictly newer than [installedVersion],
+         * `0` when equal or incomparable, and `< 0` when older.
+         */
+        fun compareCoreVersions(remoteVersion: String, installedVersion: String): Int {
+            val normRemote = normalizeVersionToken(remoteVersion)
+            val normInstalled = normalizeVersionToken(installedVersion)
+            if (normRemote.isEmpty() || normInstalled.isEmpty()) return 0
+            if (normRemote.equals(normInstalled, ignoreCase = true)) return 0
+            val parsedRemote = parseComparableVersion(normRemote) ?: return 0
+            val parsedInstalled = parseComparableVersion(normInstalled) ?: return 0
+            val (rParts, rRev) = parsedRemote
+            val (iParts, iRev) = parsedInstalled
+            val maxLen = maxOf(rParts.size, iParts.size)
+            for (idx in 0 until maxLen) {
+                val rv = rParts.getOrElse(idx) { 0L }
+                val iv = iParts.getOrElse(idx) { 0L }
+                if (rv != iv) return rv.compareTo(iv)
+            }
+            return rRev.compareTo(iRev)
         }
 
         /**

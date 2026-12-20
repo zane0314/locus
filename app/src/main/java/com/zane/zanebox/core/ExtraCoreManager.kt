@@ -41,6 +41,7 @@ data class ExtraCorePackSpec(
     val soBytes: Long,
     val releaseTag: String,
     val url: String,
+    val coreVersion: String = "",
 )
 
 enum class ExtraCoreInstallState {
@@ -88,6 +89,7 @@ object ExtraCoreManifest {
             val compressedBytes = item.getLong("compressedBytes")
             val soBytes = item.getLong("soBytes")
             val releaseTag = item.optString("releaseTag", root.optString("releaseTag", "")).trim()
+            val coreVersion = item.optString("coreVersion", "").trim()
             val url = item.getString("url").trim()
             require(assetName.isNotEmpty() && !assetName.contains('/') && !assetName.contains('\\')) { "清单 assetName 无效" }
             require(soName.isNotEmpty() && !soName.contains('/') && !soName.contains('\\')) { "清单 soName 无效" }
@@ -105,6 +107,7 @@ object ExtraCoreManifest {
                 soBytes = soBytes,
                 releaseTag = releaseTag,
                 url = url,
+                coreVersion = coreVersion,
             )
         }
         return out

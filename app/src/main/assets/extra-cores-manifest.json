@@ -6,6 +6,7 @@
     "xray": {
       "assetName": "locus-core-xray-arm64-v8a.so.xz",
       "soName": "libextra_xray.so",
+      "coreVersion": "26.11.09-676eaf66f8f0",
       "compressedSha256": "be6bd4893bdabe4071e6d4c42e666935f12842953b1bbd10cf435b7eeabc3811",
       "soSha256": "94ef60cceb27602c9afc1f13260afbe639d61b1d92ed3484ac6663c6b4771512",
       "compressedBytes": 8069452,
@@ -16,6 +17,7 @@
     "mihomo": {
       "assetName": "locus-core-mihomo-arm64-v8a.so.xz",
       "soName": "libextra_mihomo.so",
+      "coreVersion": "1.19.34",
       "compressedSha256": "9886d65571edf71c056573096d9a1d90b21060cb075dd425bcd22d3fe0a0775b",
       "soSha256": "30e7e4e6f8dd301aa4da0609d4d43901ffcc7e2389773d09bdbcc30175968a2f",
       "compressedBytes": 11856368,

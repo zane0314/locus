@@ -30,7 +30,193 @@ import com.zane.zanebox.R
 import com.zane.zanebox.data.*
 import org.json.JSONObject
 
-@Composable internal fun SettingsHub(onOpen:(String)->Unit,clashApi:Boolean=false) {
+@Composable internal fun HomeCoreUpdateBanner(
+    reminder: com.zane.zanebox.core.CoreUpdateReminderState,
+    onView: () -> Unit,
+    onDismiss: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!reminder.showHomeBanner) return
+    val accent = skinPrimaryDark
+    val bg = when (skinPalette.name) {
+        "miro" -> skinSelectedSurface
+        else -> accent.copy(alpha = if (skinPalette.dark) 0.14f else 0.10f)
+    }
+    val border = when (skinPalette.name) {
+        "miro" -> Color(0xFFE2CE7A)
+        else -> accent.copy(alpha = 0.30f)
+    }
+    val summary = if (reminder.updatable.size == 1) {
+        uiText("%s 有新版本", reminder.updatable.first().displayName)
+    } else {
+        uiText("%s 个内核有新版本", reminder.updatable.size)
+    }
+    Surface(
+        color = bg,
+        shape = MaterialTheme.shapes.medium,
+        border = androidx.compose.foundation.BorderStroke(1.dp, border),
+        modifier = modifier
+            .fillMaxWidth()
+            .heightIn(min = 40.dp, max = 44.dp)
+            .testTag("home_core_update_banner"),
+    ) {
+        Row(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(start = 12.dp, end = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Icon(
+                imageVector = Icons.Outlined.SystemUpdateAlt,
+                contentDescription = null,
+                modifier = Modifier.size(16.dp),
+                tint = accent,
+            )
+            Spacer(Modifier.width(8.dp))
+            Text(
+                text = summary,
+                modifier = Modifier.weight(1f),
+                fontSize = 12.sp,
+                lineHeight = 16.sp,
+                maxLines = 1,
+                overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis,
+                color = skinOnSurface,
+            )
+            TextButton(
+                onClick = onView,
+                contentPadding = PaddingValues(horizontal = 8.dp, vertical = 0.dp),
+                modifier = Modifier
+                    .height(32.dp)
+                    .testTag("home_core_update_view"),
+            ) {
+                Text(
+                    text = uiText("查看"),
+                    fontSize = 12.sp,
+                    color = accent,
+                )
+            }
+            IconButton(
+                onClick = onDismiss,
+                modifier = Modifier
+                    .size(32.dp)
+                    .testTag("home_core_update_dismiss"),
+            ) {
+                Icon(
+                    imageVector = Icons.Outlined.Close,
+                    contentDescription = uiText("忽略内核更新提醒"),
+                    modifier = Modifier.size(16.dp),
+                    tint = skinSecondaryText,
+                )
+            }
+        }
+    }
+}
+
+@Composable internal fun SettingsCoreUpdateBanner(
+    reminder: com.zane.zanebox.core.CoreUpdateReminderState,
+    onOpenCores: () -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    if (!reminder.showSettingsBanner) return
+    val hasUpdatable = reminder.updatable.isNotEmpty()
+    val accent = if (hasUpdatable) skinPrimaryDark else skinWarning
+    val bg = when {
+        hasUpdatable && skinPalette.name == "miro" -> skinSelectedSurface
+        else -> accent.copy(alpha = if (skinPalette.dark) 0.14f else 0.10f)
+    }
+    val border = when {
+        hasUpdatable && skinPalette.name == "miro" -> Color(0xFFE2CE7A)
+        else -> accent.copy(alpha = 0.30f)
+    }
+    Surface(
+        color = bg,
+        shape = MaterialTheme.shapes.medium,
+        border = androidx.compose.foundation.BorderStroke(1.dp, border),
+        modifier = modifier
+            .fillMaxWidth()
+            .testTag("settings_core_update_banner"),
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Icon(
+                    imageVector = if (hasUpdatable) Icons.Outlined.SystemUpdateAlt else Icons.Outlined.WarningAmber,
+                    contentDescription = null,
+                    modifier = Modifier.size(18.dp),
+                    tint = accent,
+                )
+                Spacer(Modifier.width(8.dp))
+                Text(
+                    text = if (hasUpdatable) {
+                        uiText("%s 个内核可更新", reminder.updatable.size)
+                    } else {
+                        uiText("内核更新需升级主程序")
+                    },
+                    modifier = Modifier.weight(1f),
+                    fontSize = 13.sp,
+                    lineHeight = 18.sp,
+                    color = skinOnSurface,
+                )
+                if (hasUpdatable) {
+                    Spacer(Modifier.width(8.dp))
+                    Button(
+                        onClick = onOpenCores,
+                        contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
+                        modifier = Modifier
+                            .heightIn(min = 34.dp)
+                            .testTag("settings_core_update_action"),
+                    ) {
+                        Text(
+                            text = uiText("前往更新"),
+                            fontSize = 12.sp,
+                        )
+                    }
+                }
+            }
+            reminder.updatable.forEach { item ->
+                Text(
+                    text = "${item.displayName} · ${item.currentVersion} → ${item.targetVersion}",
+                    fontSize = 12.sp,
+                    lineHeight = 17.sp,
+                    fontFamily = if (skinPalette.monoNumbers) androidx.compose.ui.text.font.FontFamily.Monospace else androidx.compose.ui.text.font.FontFamily.Default,
+                    color = skinSecondaryText,
+                    modifier = Modifier.testTag("settings_core_update_item_${item.kind}"),
+                )
+            }
+            if (reminder.incompatibleInstalled.isNotEmpty()) {
+                reminder.incompatibleInstalled.forEach { item ->
+                    Text(
+                        text = uiText("%s (%s → %s) 需要升级 Locus 主程序", item.displayName, item.currentVersion, item.targetVersion),
+                        fontSize = 12.sp,
+                        lineHeight = 17.sp,
+                        color = skinWarning,
+                        modifier = Modifier.testTag("settings_core_incompat_item_${item.kind}"),
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable internal fun SettingsHub(
+    onOpen:(String)->Unit,
+    clashApi:Boolean=false,
+    coreReminder: com.zane.zanebox.core.CoreUpdateReminderState = com.zane.zanebox.core.CoreUpdateReminderState(),
+) {
+    if (coreReminder.showSettingsBanner) {
+        SettingsCoreUpdateBanner(
+            reminder = coreReminder,
+            onOpenCores = { onOpen("general-cores") },
+        )
+        Spacer(Modifier.height(10.dp))
+    }
     UiSection("全部设置")
     val rows=buildList {
         add(listOf("groups","订阅管理","订阅与节点分组",R.drawable.zb_ref_ic_mingcute_group_24,"settings_groups"))
@@ -69,7 +255,8 @@ import org.json.JSONObject
         else confirmation=(t("删除 %s 个节点？",ids.size)+if(chains>0)t("同时删除依赖它们的 %s 个代理链。",chains) else "") to action
     }
     when(page) {
-        "general"->PreferencesPage(data,vm,onDismiss,open,form)
+        "general"->PreferencesPage(data,vm,onDismiss,open,form,focusCoreManagement=false)
+        "general-cores"->PreferencesPage(data,vm,onDismiss,open,form,focusCoreManagement=true)
         "apps"->AppsEditor(com.zane.zanebox.config.appPackages(data.setting("perAppPackages")),onDismiss,
             modeValue=data.setting("perAppMode","exclude"),enabledValue=data.bool("perAppEnabled"),
             onMode={mode->vm.edit(autoApply=false){it.copy(settings=it.settings+("perAppMode" to mode))}},
@@ -264,21 +451,30 @@ import org.json.JSONObject
     confirmation?.let{(title,action)->UiAlertDialog(onDismissRequest={confirmation=null},title={Text(uiText("确认操作"))},text={Text(uiText(title))},confirmButton={TextButton(onClick={action();confirmation=null}){Text(uiText("确认"))}},dismissButton={TextButton(onClick={confirmation=null}){Text(uiText("取消"))}})}
 }
 
-@Composable private fun PreferencesPage(data:AppData,vm:AppViewModel,onDismiss:()->Unit,open:(String)->Unit,form:(String,List<Pair<String,String>>,(List<String>)->Unit)->Unit) {
+@Composable private fun PreferencesPage(data:AppData,vm:AppViewModel,onDismiss:()->Unit,open:(String)->Unit,form:(String,List<Pair<String,String>>,(List<String>)->Unit)->Unit,focusCoreManagement:Boolean=false) {
     var selecting by remember{mutableStateOf<Preference?>(null)}
     var confirmation by remember{mutableStateOf<Pair<String,()->Unit>?>(null)}
     var downloadCoreKind by remember{mutableStateOf<String?>(null)}
     val coreStatuses by vm.extraCoreStatuses.collectAsStateWithLifecycle()
     val managedCores by vm.managedCoreStatuses.collectAsStateWithLifecycle()
     val liveCoreInfoRaw by vm.liveCoreInfo.collectAsStateWithLifecycle()
+    val listState = LocalUiListState.current ?: androidx.compose.foundation.lazy.rememberLazyListState()
     LaunchedEffect(Unit) { vm.service.queryCoreInfo() }
     val liveSingBoxInfo = remember(liveCoreInfoRaw) {
         runCatching { org.json.JSONObject(liveCoreInfoRaw) }.getOrNull()
     }
     val context=LocalContext.current
     val sections=preferenceSections(data)
+    LaunchedEffect(focusCoreManagement, sections) {
+        if (focusCoreManagement) {
+            val softIdx = sections.indexOfFirst { it.first == "软件设置" }
+            if (softIdx >= 0) {
+                listState.scrollToItem(softIdx * 2 + 2)
+            }
+        }
+    }
     fun resolvedIpv6Mode():String = data.resolvedIpv6Mode()
-    UiPageList("设置",onDismiss) {
+    UiPageList("设置",onDismiss,state=listState) {
         sections.forEach{(title,prefs)->
             item{UiSection(title)}
             item{UiCard {
@@ -300,17 +496,15 @@ import org.json.JSONObject
             }}
             if(title=="软件设置") {
                 item{
-                    Row(
-                        Modifier.fillMaxWidth().padding(top=6.dp),
-                        verticalAlignment=androidx.compose.ui.Alignment.CenterVertically,
-                        horizontalArrangement=Arrangement.SpaceBetween,
-                    ) {
-                        UiSection("内核管理")
-                        TextButton(
-                            onClick={ vm.checkCoreUpdates() },
-                            modifier=Modifier.heightIn(min=48.dp).testTag("core_check_updates"),
-                        ) { Text(uiText("检查更新")) }
-                    }
+                    UiSection(
+                        title="内核管理",
+                        action={
+                            TextButton(
+                                onClick={ vm.checkCoreUpdates() },
+                                modifier=Modifier.heightIn(min=48.dp).testTag("core_check_updates"),
+                            ) { Text(uiText("检查更新")) }
+                        },
+                    )
                 }
                 item{UiCard {
                     val sbManaged = managedCores[com.zane.zanebox.core.MultiCorePlanner.CORE_SING_BOX]

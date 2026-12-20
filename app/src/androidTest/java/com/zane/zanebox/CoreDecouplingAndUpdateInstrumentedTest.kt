@@ -203,97 +203,95 @@ class CoreDecouplingAndUpdateInstrumentedTest {
                 return try { conn.inputStream.bufferedReader().readText().trim() } finally { conn.disconnect() }
             }
             assertEquals("EXIT_A", fetchExit())
-            client.stop()
-            waitFor("proxy stopped", 15_000) { client.snapshot.value.state == 0 }
 
-            // 9. REAL health-probe failure rollback (P1-02): stage pending slot_b, inject real probe failure
-            //    in :bg -> :bg MUST reject slot_b, kill itself (PID changes), auto-reconnect on slot_a,
-            //    and serve live EXIT_A traffic!
+            // 8b. STRICT CONNECTED-STATE normal hot-swap (NO client.stop(), NO client.start()!):
+            //     While CONNECTED on slot_a, stage slot_b, call ONLY client.restartBgProcess(),
+            //     and verify new :bg PID, slot_b committed, automatic CONNECTED recovery, and EXIT_A!
+            val connectedOkSpec = spec.copy(coreVersion = "1.14.10-locus.connected-ok")
+            val stagedConnectedOk = updater.downloadAndStage(connectedOkSpec, forceReinstall = true)
+            assertEquals(CoreSlotStore.SLOT_B, stagedConnectedOk.pendingSlot)
+            client.restartBgProcess()
+            waitFor("connected-state hot-swap auto-commit & auto-reconnect", 35_000) {
+                val s = updater.slotStore.readState(MultiCorePlanner.CORE_SING_BOX)
+                val raw = client.coreInfo.value
+                val pid = if (raw.isNotBlank()) JSONObject(raw).optInt("pid", 0) else 0
+                client.snapshot.value.state == 2 &&
+                    s.pendingSlot == null &&
+                    s.activeSlot == CoreSlotStore.SLOT_B &&
+                    s.activeVersion == "1.14.10-locus.connected-ok" &&
+                    pid > 0 && pid != bgPidSlotA
+            }
+            val bgPidSlotB = JSONObject(client.coreInfo.value).optInt("pid", 0)
+            assertTrue("Expected :bg PID to change on connected hot-swap ($bgPidSlotA -> $bgPidSlotB)", bgPidSlotB > 0 && bgPidSlotB != bgPidSlotA)
+            assertEquals("Live proxy must auto-recover EXIT_A after connected hot-swap", "EXIT_A", fetchExit())
+
+            // 9. STRICT CONNECTED-STATE health-probe failure rollback (NO client.stop(), NO client.start()!):
+            //    While CONNECTED on slot_b, stage pending slot_a, inject real probe failure in :bg,
+            //    call ONLY client.restartBgProcess() -> :bg MUST reject slot_a, kill itself,
+            //    auto-rollback to slot_b, auto-reconnect CONNECTED, and serve live EXIT_A traffic!
             val probeFailSpec = spec.copy(coreVersion = "1.14.10-locus.probe-fail")
             val stagedProbeFail = updater.downloadAndStage(probeFailSpec, forceReinstall = true)
-            assertEquals(CoreSlotStore.SLOT_B, stagedProbeFail.pendingSlot)
+            assertEquals(CoreSlotStore.SLOT_A, stagedProbeFail.pendingSlot)
             val faultMarker = File(coresDir, "${MultiCorePlanner.CORE_SING_BOX}/force_probe_fail_once")
             faultMarker.writeText("1")
             client.restartBgProcess()
-            Thread.sleep(1500)
-            client.start()
-            waitFor("real probe-failure process-level rollback & reconnect", 35_000) {
+            waitFor("connected-state probe-failure auto-rollback & auto-reconnect", 35_000) {
                 val s = updater.slotStore.readState(MultiCorePlanner.CORE_SING_BOX)
                 client.snapshot.value.state == 2 &&
                     s.pendingSlot == null &&
+                    s.activeSlot == CoreSlotStore.SLOT_B &&
                     "1.14.10-locus.probe-fail" in s.blockedVersions
             }
-            client.queryCoreInfo()
-            waitFor("coreInfo after real probe rollback", 20_000) {
+            waitFor("coreInfo after connected probe rollback", 20_000) {
                 val raw = client.coreInfo.value
                 raw.isNotBlank() &&
-                    JSONObject(raw).optString("slot") == CoreSlotStore.SLOT_A &&
+                    JSONObject(raw).optString("slot") == CoreSlotStore.SLOT_B &&
                     JSONObject(raw).optString("lastRollbackReason").contains("健康探针失败")
             }
             val afterProbeRollback = JSONObject(client.coreInfo.value)
             val bgPidAfterProbeRollback = afterProbeRollback.optInt("pid", 0)
             assertTrue(
-                "Expected new :bg PID after health-probe failure rollback ($bgPidSlotA -> $bgPidAfterProbeRollback)",
-                bgPidAfterProbeRollback > 0 && bgPidAfterProbeRollback != bgPidSlotA,
+                "Expected new :bg PID after health-probe failure rollback ($bgPidSlotB -> $bgPidAfterProbeRollback)",
+                bgPidAfterProbeRollback > 0 && bgPidAfterProbeRollback != bgPidSlotB,
             )
             assertTrue(afterProbeRollback.optString("version").contains(expectedNewVer))
-            assertEquals("Live proxy must still forward EXIT_A after real probe rollback", "EXIT_A", fetchExit())
+            assertEquals("Live proxy must auto-recover EXIT_A after connected probe rollback", "EXIT_A", fetchExit())
             client.stop()
             waitFor("proxy stopped after probe rollback", 15_000) { client.snapshot.value.state == 0 }
 
-            // 9b. P1-06 DISCONNECTED-STATE health-probe failure: trigger VALIDATE while STOPPED ->
-            //     first sample the freshly restarted :bg PID BEFORE validate, then verify probe failure
-            //     triggers a SECOND :bg PID change while proxy remains strictly STOPPED!
+            // 9b. P1-06 DISCONNECTED-STATE health-probe failure: restart while STOPPED ->
+            //     probe failure triggers rollback and proxy MUST remain strictly STOPPED (state == 0)!
             val discSpec = spec.copy(coreVersion = "1.14.10-locus.probe-disconnected")
             updater.downloadAndStage(discSpec, forceReinstall = true)
             faultMarker.writeText("1")
             client.restartBgProcess()
             val amBg = context.getSystemService(android.content.Context.ACTIVITY_SERVICE) as android.app.ActivityManager
             val bgProcName = "${context.packageName}:bg"
-            var bgPidBeforeDiscValidate = 0
-            waitFor("fresh :bg PID after restart and before disconnected validate", 20_000) {
-                val p = amBg.runningAppProcesses.orEmpty().firstOrNull { it.processName == bgProcName }?.pid ?: 0
-                if (p > 0 && p != bgPidAfterProbeRollback) {
-                    bgPidBeforeDiscValidate = p
-                    true
-                } else false
-            }
-            val minimalValid = """{"outbounds":[{"type":"direct","tag":"direct"}],"route":{"final":"direct"}}"""
-            val valErr = runCatching { client.checkConfig(minimalValid) }.exceptionOrNull()
-            assertNotNull("Disconnected validate during probe failure must fail cleanly", valErr)
             waitFor("disconnected probe rollback recorded", 25_000) {
                 val s = updater.slotStore.readState(MultiCorePlanner.CORE_SING_BOX)
-                s.pendingSlot == null && "1.14.10-locus.probe-disconnected" in s.blockedVersions
+                s.pendingSlot == null &&
+                    "1.14.10-locus.probe-disconnected" in s.blockedVersions &&
+                    s.lastRollbackReason.contains("健康探针失败")
             }
-            // Wait 2.5s and verify via ActivityManager directly that a brand-new :bg PID exists
-            // (!= bgPidBeforeDiscValidate AND != bgPidAfterProbeRollback), and confirm fresh coreInfo matches it!
-            Thread.sleep(2500)
-            var bgPidAfterDiscRollback = 0
-            waitFor("ActivityManager fresh :bg PID after disconnected probe rollback", 20_000) {
-                val p = amBg.runningAppProcesses.orEmpty().firstOrNull { it.processName == bgProcName }?.pid ?: 0
-                if (p > 0 && p != bgPidBeforeDiscValidate && p != bgPidAfterProbeRollback) {
-                    bgPidAfterDiscRollback = p
-                    true
-                } else false
-            }
-            var lastDiscQuery = 0L
-            waitFor("fresh coreInfo matches ActivityManager :bg PID after disconnected probe rollback", 20_000) {
-                val now = SystemClock.elapsedRealtime()
-                if (now - lastDiscQuery >= 1500L) {
-                    lastDiscQuery = now
-                    client.queryCoreInfo()
-                }
+            waitFor("rebound :bg after disconnected probe rollback", 20_000) {
                 val raw = client.coreInfo.value
-                raw.isNotBlank() && JSONObject(raw).optInt("pid", 0) == bgPidAfterDiscRollback
+                val livePid = amBg.runningAppProcesses.orEmpty().firstOrNull { it.processName == bgProcName }?.pid ?: 0
+                raw.isNotBlank() &&
+                    livePid > 0 &&
+                    livePid != bgPidAfterProbeRollback &&
+                    JSONObject(raw).optInt("pid", 0) == livePid
             }
+            Thread.sleep(1000)
             assertEquals("Disconnected probe rollback must NEVER auto-start proxy", 0, client.snapshot.value.state)
 
-            // 10. Crash-loop counter rollback (pendingBootAttempts >= 1 -> auto-rollback to slot_a)
+            // 10. Crash-loop counter rollback (pendingBootAttempts >= 1 -> auto-rollback to current activeSlot)
             val curState = updater.slotStore.readState(MultiCorePlanner.CORE_SING_BOX)
+            val expectedActiveAfterCrash = requireNotNull(curState.activeSlot)
+            val crashPendingSlot = CoreSlotStore.inactiveSlot(expectedActiveAfterCrash)
             updater.slotStore.writeState(
                 MultiCorePlanner.CORE_SING_BOX,
                 curState.copy(
-                    pendingSlot = CoreSlotStore.SLOT_B,
+                    pendingSlot = crashPendingSlot,
                     pendingVersion = "1.14.99-crash",
                     pendingSha256 = "0".repeat(64),
                     pendingSoName = "liblocus_singbox.so",
@@ -302,16 +300,14 @@ class CoreDecouplingAndUpdateInstrumentedTest {
                 ),
             )
             client.restartBgProcess()
-            Thread.sleep(1500)
-            client.queryCoreInfo()
-            waitFor("auto-rollback back to slot_a", 25_000) {
+            waitFor("auto-rollback back to $expectedActiveAfterCrash", 25_000) {
                 val s = updater.slotStore.readState(MultiCorePlanner.CORE_SING_BOX)
                 val infoRaw = client.coreInfo.value
                 val reason = if (infoRaw.isNotBlank()) JSONObject(infoRaw).optString("lastRollbackReason") else ""
                 s.pendingSlot == null && "1.14.99-crash" in s.blockedVersions && reason.contains("1.14.99-crash")
             }
             val afterRollback = JSONObject(client.coreInfo.value)
-            assertEquals(CoreSlotStore.SLOT_A, afterRollback.optString("slot"))
+            assertEquals(expectedActiveAfterCrash, afterRollback.optString("slot"))
             assertTrue(afterRollback.optString("lastRollbackReason").contains("1.14.99-crash"))
 
             // 11. Reset back to builtin fallback and verify!

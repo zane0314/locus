@@ -27,7 +27,7 @@ class MainActivity : ComponentActivity() {
             android.os.Trace.endSection()
         }
     }
-    override fun onStart() {super.onStart();model.service.setUiVisible(true)}
+    override fun onStart() {super.onStart();model.service.setUiVisible(true);model.onForeground()}
     override fun onStop() {model.service.setUiVisible(false);super.onStop()}
     override fun onNewIntent(intent:Intent) { super.onNewIntent(intent);setIntent(intent);importIntent(intent) }
     // Any app can fire VIEW/SEND at us; nothing is written until the user confirms in ZaneApp.

@@ -69,6 +69,7 @@ android {
         versionCode = identity.getProperty("versionCode").toInt()
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
         buildConfigField("String", "CORE_MANIFEST_PUBKEY_V1", "\"$coreManifestPubKeyV1\"")
+        buildConfigField("String", "BUILTIN_SINGBOX_VERSION", "\"1.14.10\"")
         ndk { abiFilters += "arm64-v8a" }
     }
     signingConfigs { create("linksRelease") {

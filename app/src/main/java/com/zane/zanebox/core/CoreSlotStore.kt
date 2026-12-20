@@ -106,6 +106,13 @@ data class ResolvedCoreLoadCandidate(
     val expectedRuntimeVersion: String = version,
 )
 
+data class PersistedManifestCache(
+    val manifestBytes: ByteArray,
+    val signature: String,
+    val checkedAtMs: Long,
+    val lastAttemptAtMs: Long,
+)
+
 /**
  * Manages A/B dual-slot storage (`filesDir/cores/<kind>/{slot_a,slot_b,state.json}`),
  * `manifestSeq` persistence, ELF AArch64 + 16 KiB PT_LOAD verification, crash-loop
@@ -189,6 +196,8 @@ class CoreSlotStore(private val rootDir: File) {
     private fun kindDir(kind: String): File = File(rootDir, kind.lowercase(Locale.ROOT))
     private fun stateFile(kind: String): File = File(kindDir(kind), "state.json")
     private fun manifestStateFile(): File = File(rootDir, "manifest_state.json")
+    private fun manifestCacheFile(): File = File(rootDir, "manifest_cache.json")
+    private fun reminderStateFile(): File = File(rootDir, "update_reminder_state.json")
 
     fun slotFile(kind: String, slot: String, soName: String): File =
         File(File(kindDir(kind), slot), soName)
@@ -223,6 +232,85 @@ class CoreSlotStore(private val rootDir: File) {
         if (seq > current) {
             writeAtomicJson(manifestStateFile(), JSONObject().put("maxManifestSeq", seq))
         }
+    }
+
+    @Synchronized
+    fun readManifestCache(): PersistedManifestCache? {
+        val f = manifestCacheFile()
+        if (!f.isFile) return null
+        return runCatching {
+            val obj = JSONObject(f.readText(Charsets.UTF_8))
+            val b64 = obj.optString("manifestBase64", "").trim()
+            val sig = obj.optString("signature", "").trim()
+            val checkedAtMs = obj.optLong("checkedAtMs", 0L)
+            val lastAttemptAtMs = obj.optLong("lastAttemptAtMs", checkedAtMs)
+            val bytes = if (b64.isNotEmpty()) java.util.Base64.getDecoder().decode(b64) else ByteArray(0)
+            PersistedManifestCache(
+                manifestBytes = bytes,
+                signature = sig,
+                checkedAtMs = checkedAtMs,
+                lastAttemptAtMs = lastAttemptAtMs,
+            )
+        }.getOrNull()
+    }
+
+    @Synchronized
+    fun writeManifestCache(rawManifestBytes: ByteArray, signature: String, checkedAtMs: Long) {
+        if (!rootDir.exists()) check(rootDir.mkdirs() || rootDir.isDirectory) { "无法创建内核目录" }
+        val b64 = java.util.Base64.getEncoder().encodeToString(rawManifestBytes)
+        val obj = JSONObject()
+            .put("manifestBase64", b64)
+            .put("signature", signature.trim())
+            .put("checkedAtMs", checkedAtMs)
+            .put("lastAttemptAtMs", checkedAtMs)
+        writeAtomicJson(manifestCacheFile(), obj)
+    }
+
+    /**
+     * Records an automatic check attempt timestamp WITHOUT overwriting any existing valid
+     * manifest payload, signature, or `checkedAtMs`.
+     */
+    @Synchronized
+    fun recordAutoCheckAttempt(attemptAtMs: Long) {
+        if (!rootDir.exists()) check(rootDir.mkdirs() || rootDir.isDirectory) { "无法创建内核目录" }
+        val f = manifestCacheFile()
+        val existing = if (f.isFile) {
+            runCatching { JSONObject(f.readText(Charsets.UTF_8)) }.getOrDefault(JSONObject())
+        } else {
+            JSONObject()
+        }
+        existing.put("lastAttemptAtMs", attemptAtMs)
+        writeAtomicJson(f, existing)
+    }
+
+    @Synchronized
+    fun readDismissedHomeTargets(): Map<String, String> {
+        val f = reminderStateFile()
+        if (!f.isFile) return emptyMap()
+        return runCatching {
+            val root = JSONObject(f.readText(Charsets.UTF_8))
+            val dismissed = root.optJSONObject("dismissedHomeTargets") ?: return@runCatching emptyMap()
+            val out = linkedMapOf<String, String>()
+            val keys = dismissed.keys()
+            while (keys.hasNext()) {
+                val k = keys.next().lowercase(Locale.ROOT)
+                val v = dismissed.optString(k, "").trim()
+                if (k.isNotEmpty() && v.isNotEmpty()) out[k] = v
+            }
+            out
+        }.getOrDefault(emptyMap())
+    }
+
+    @Synchronized
+    fun writeDismissedHomeTargets(targets: Map<String, String>) {
+        if (!rootDir.exists()) check(rootDir.mkdirs() || rootDir.isDirectory) { "无法创建内核目录" }
+        val mapObj = JSONObject()
+        targets.forEach { (k, v) ->
+            val nk = k.lowercase(Locale.ROOT).trim()
+            val nv = v.trim()
+            if (nk.isNotEmpty() && nv.isNotEmpty()) mapObj.put(nk, nv)
+        }
+        writeAtomicJson(reminderStateFile(), JSONObject().put("dismissedHomeTargets", mapObj))
     }
 
     /**
@@ -499,6 +587,29 @@ class CoreSlotStore(private val rootDir: File) {
         )
         writeState(normalized, next)
         return true
+    }
+
+    /**
+     * Returns the currently active (committed) A/B slot `.so` file if intact on disk.
+     * Deliberately excludes unactivated `pendingSlot` candidates so unfinished or unactivated
+     * installs are never treated as installed for update reminders.
+     */
+    @Synchronized
+    fun activeSlotFile(kind: String, verifyHash: Boolean = false): File? {
+        val normalized = kind.lowercase(Locale.ROOT)
+        val state = readState(normalized)
+        val slot = state.activeSlot ?: return null
+        if (state.activeVersion.isBlank() || state.activeSoName.isBlank()) return null
+        val file = slotFile(normalized, slot, state.activeSoName)
+        if (!file.isFile || Files.isSymbolicLink(file.toPath()) || !ExtraCoreNative.isReadOnly0444(file)) {
+            return null
+        }
+        if (state.activeSoBytes > 0L && file.length() != state.activeSoBytes) return null
+        if (verifyHash && state.activeSha256.isNotEmpty()) {
+            val actualSha = runCatching { sha256FileHex(file) }.getOrNull() ?: return null
+            if (!actualSha.equals(state.activeSha256, ignoreCase = true)) return null
+        }
+        return file
     }
 
     /**

@@ -398,8 +398,14 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
                     event("subDnsResult",out.toString())
                 }
                 RuntimeCommand.QUERY_CORE_INFO -> {
+                    val slotStore=CoreSlotStore(ExtraCoreManager.coresDir(this))
+                    if(slotStore.readState(MultiCorePlanner.CORE_SING_BOX).pendingSlot != null) {
+                        val reconnectOnRollback = payload.trim() == "reconnect" ||
+                            current.get().connectionState in listOf(RuntimeState.STARTING, RuntimeState.CONNECTED)
+                        ensurePlatformInitialized(reconnectOnProbeRollback = reconnectOnRollback)
+                    }
                     val info=SingBoxNative.ensureLoaded(this)
-                    val slotState=CoreSlotStore(ExtraCoreManager.coresDir(this)).readState(MultiCorePlanner.CORE_SING_BOX)
+                    val slotState=slotStore.readState(MultiCorePlanner.CORE_SING_BOX)
                     event("coreInfo",JSONObject()
                         .put("version",info.version)
                         .put("source",info.source.name)

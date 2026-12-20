@@ -77,6 +77,7 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
     val autoNodeId by vm.service.autoNodeId.collectAsStateWithLifecycle()
     val busy by vm.busy.collectAsStateWithLifecycle()
     val coreStatuses by vm.extraCoreStatuses.collectAsStateWithLifecycle()
+    val coreUpdateReminder by vm.coreUpdateReminder.collectAsStateWithLifecycle()
     var downloadCoreKind by remember { mutableStateOf<String?>(null) }
     val pending by vm.pendingImport.collectAsStateWithLifecycle()
     val importing by vm.importing.collectAsStateWithLifecycle()
@@ -419,6 +420,14 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                                 Spacer(Modifier.height(10.dp))
                             }
                         }
+                        if(coreUpdateReminder.showHomeBanner) {
+                            HomeCoreUpdateBanner(
+                                reminder=coreUpdateReminder,
+                                onView={ subpage="general-cores" },
+                                onDismiss={ vm.dismissHomeCoreUpdateBanner() },
+                            )
+                            Spacer(Modifier.height(8.dp))
+                        }
                         if(data.groups.isNotEmpty()) {
                             LazyRow(modifier=Modifier.testTag("home_groups"),state=chipState,horizontalArrangement=Arrangement.spacedBy(8.dp)) {
                                 item{HomeGroupChip(uiText("全部"),homeGroupId==0L,{pageScope.launch{pager.animateScrollToPage(0)}},modifier=Modifier.testTag("group_all"))}
@@ -535,7 +544,7 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                             }
                             if(runtime.error.isNotBlank())item{UiNotice(kind=NoticeKind.ERROR,text=runtime.error)}
                         }
-                        2->{item{SettingsHub(onOpen={subpage=it},clashApi=data.bool("clashApi"))}}
+                        2->{item{SettingsHub(onOpen={subpage=it},clashApi=data.bool("clashApi"),coreReminder=coreUpdateReminder)}}
                     }
                 }
                 }

@@ -76,6 +76,7 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
     private val extraCoreRecycleResults=MutableStateFlow<Map<String,JSONObject>>(emptyMap())
     @Volatile private var pendingReconnectAfterBgRestart=false
     @Volatile private var pendingBgRestartRebind=false
+    @Volatile private var pendingCoreInfoRefreshAfterBgRestart=false
     @Volatile private var remote:IRuntime?=null
     @Volatile private var closed=false
     @Volatile private var pendingStop=false
@@ -139,7 +140,7 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
             "coreInfo" -> coreInfoState.value=payload
             "subDnsResult" -> { val o=JSONObject(payload);subDnsResults.update { it+(o.getString("request") to o) } }
             "extraCoreRecycled" -> { val o=JSONObject(payload);extraCoreRecycleResults.update { it+(o.getString("request") to o) } }
-            "bgRestarting" -> { val o=JSONObject(payload);pendingReconnectAfterBgRestart=o.optBoolean("wasConnected",false);pendingBgRestartRebind=true }
+            "bgRestarting" -> { val o=JSONObject(payload);pendingReconnectAfterBgRestart=o.optBoolean("wasConnected",false);pendingBgRestartRebind=true;pendingCoreInfoRefreshAfterBgRestart=true }
             "restored" -> { event.tryEmit("备份已恢复");val o=JSONObject(payload);if(o.optBoolean("modeChanged"))submit { ensureMode();if(o.optBoolean("running"))startRemote() } }
             else -> event.tryEmit(payload)
         } } } }
@@ -160,8 +161,13 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
                     }
                     if(!connected) {runCatching {runtime.unregisterCallback(nextCallback)};return@launch}
                     runtime.command("uiVisible","$visibilityToken|$uiVisible");runtime.command("refreshNotification","")
-                    if(pendingReconnectAfterBgRestart) {
-                        pendingReconnectAfterBgRestart=false
+                    val shouldReconnect=pendingReconnectAfterBgRestart
+                    pendingReconnectAfterBgRestart=false
+                    if(pendingCoreInfoRefreshAfterBgRestart) {
+                        pendingCoreInfoRefreshAfterBgRestart=false
+                        runCatching { runtime.command("queryCoreInfo", if(shouldReconnect) "reconnect" else "") }
+                    }
+                    if(shouldReconnect) {
                         submit { startRemote() }
                     }
                 } catch(e:Exception) {
@@ -314,7 +320,7 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
     fun stun(server:String)=command("stun",server)
     fun cancelStun()=command("cancelStun")
     fun queryCoreInfo()=command("queryCoreInfo")
-    fun restartBgProcess()=command("restartBgProcess")
+    fun restartBgProcess() { pendingCoreInfoRefreshAfterBgRestart=true;command("restartBgProcess") }
     suspend fun recycleExtraCores(
         kind:String,
         expectedVersion:String="",

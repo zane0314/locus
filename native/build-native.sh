@@ -347,7 +347,7 @@ def sha256_xz_decompressed(path: str) -> str:
             h.update(chunk)
     return h.hexdigest()
 
-def pack_entry(so_path: str, xz_path: str, so_name: str, asset_name: str) -> dict:
+def pack_entry(so_path: str, xz_path: str, so_name: str, asset_name: str, core_version: str) -> dict:
     so_sha = sha256_file(so_path)
     xz_decompressed_sha = sha256_xz_decompressed(xz_path)
     if xz_decompressed_sha != so_sha:
@@ -355,6 +355,7 @@ def pack_entry(so_path: str, xz_path: str, so_name: str, asset_name: str) -> dic
     return {
         "assetName": asset_name,
         "soName": so_name,
+        "coreVersion": core_version,
         "compressedSha256": sha256_file(xz_path),
         "soSha256": so_sha,
         "compressedBytes": os.path.getsize(xz_path),
@@ -368,8 +369,8 @@ manifest = {
     "abi": "arm64-v8a",
     "releaseTag": release_tag,
     "cores": {
-        "xray": pack_entry(xray_so, xray_xz, "libextra_xray.so", "locus-core-xray-arm64-v8a.so.xz"),
-        "mihomo": pack_entry(mihomo_so, mihomo_xz, "libextra_mihomo.so", "locus-core-mihomo-arm64-v8a.so.xz"),
+        "xray": pack_entry(xray_so, xray_xz, "libextra_xray.so", "locus-core-xray-arm64-v8a.so.xz", "26.11.09-676eaf66f8f0"),
+        "mihomo": pack_entry(mihomo_so, mihomo_xz, "libextra_mihomo.so", "locus-core-mihomo-arm64-v8a.so.xz", "1.19.34"),
     },
 }
 
