@@ -272,6 +272,17 @@ def check_patch_clean(repo_root: Path, patch_file: Path | None) -> None:
         raise RuntimeError(f"FAIL-CLOSED: patch conflict detected in {patch_file}; refusing to build/sign")
 
 
+def ensure_libcore_go_sum(repo_root: Path) -> None:
+    """Populates libcore/go.sum on clean CI checkouts (libcore/.gitignore ignores go.sum)."""
+    libcore_dir = repo_root / "native" / "OwnBoxForAndroid" / "libcore"
+    go_sum = libcore_dir / "go.sum"
+    if go_sum.is_file() and go_sum.stat().st_size > 0:
+        return
+    env = os.environ.copy()
+    env["GOFLAGS"] = ""
+    subprocess.check_call(["go", "mod", "tidy"], cwd=libcore_dir, env=env)
+
+
 def run_go_race_tests(repo_root: Path) -> None:
     """Fail-closed Go race test gate."""
     libcore_dir = repo_root / "native" / "OwnBoxForAndroid" / "libcore"
@@ -515,8 +526,9 @@ def main() -> int:
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
 
-    # 1. Fail-closed gVisor overlay, optional patch check, and Go race test gates
+    # 1. Fail-closed gVisor overlay, go.sum bootstrap, optional patch check, and Go race test gates
     prepare_gvisor_overlay(repo_root)
+    ensure_libcore_go_sum(repo_root)
     if args.patch_check:
         check_patch_clean(repo_root, Path(args.patch_check))
     if not args.skip_tests:
