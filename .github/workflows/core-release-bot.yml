@@ -1,27 +1,98 @@
-# Locus Automated Core Release Bot (Template — not auto-enabled until secrets are configured)
 name: Locus Core Release Bot
 
 on:
   schedule:
-    - cron: '0 */6 * * *'
+    # Daily at 09:30 Asia/Shanghai (01:30 UTC)
+    - cron: '30 1 * * *'
   workflow_dispatch:
     inputs:
-      singbox_version:
-        description: 'Target sing-box version (e.g. 1.14.11-locus.1)'
-        required: true
+      force:
+        description: 'Force rebuild and republish even if upstream version is unchanged'
+        type: boolean
+        required: false
+        default: false
       upstream_version:
-        description: 'Upstream sing-box tag (e.g. 1.14.11)'
-        required: true
+        description: 'Optional upstream sing-box stable version override (e.g. 1.14.10)'
+        type: string
+        required: false
+        default: ''
+      singbox_version:
+        description: 'Optional target Locus sing-box version override (e.g. 1.14.10-locus.1)'
+        type: string
+        required: false
+        default: ''
       release_notes:
-        description: 'Short changelog'
+        description: 'Short changelog for cores-manifest.json'
+        type: string
         required: false
         default: 'Automated sing-box core update'
 
 permissions:
   contents: write
 
+concurrency:
+  group: locus-core-release-bot
+  cancel-in-progress: false
+
 jobs:
-  build-verify-sign:
+  check-upstream:
+    runs-on: ubuntu-latest
+    outputs:
+      should_build: ${{ steps.check.outputs.should_build }}
+      upstream_version: ${{ steps.check.outputs.upstream_version }}
+      singbox_version: ${{ steps.check.outputs.singbox_version }}
+      manifest_seq: ${{ steps.check.outputs.manifest_seq }}
+      latest_release_tag: ${{ steps.latest.outputs.tag }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Resolve current latest APK GitHub Release tag
+        id: latest
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="$(gh release view --repo "${{ github.repository }}" --json tagName -q .tagName)"
+          if [ -z "$TAG" ]; then
+            echo "No latest GitHub Release found; refusing to publish without APK release" >&2
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "Resolved latest APK release tag: $TAG"
+
+      - name: Check upstream SagerNet/sing-box stable tag vs live manifest
+        id: check
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          FORCE_FLAG=""
+          if [ "${{ inputs.force }}" = "true" ]; then
+            FORCE_FLAG="--force"
+          fi
+          UPSTREAM_FLAG=""
+          if [ -n "${{ inputs.upstream_version }}" ]; then
+            UPSTREAM_FLAG="--upstream-version ${{ inputs.upstream_version }}"
+          fi
+          SINGBOX_FLAG=""
+          if [ -n "${{ inputs.singbox_version }}" ]; then
+            SINGBOX_FLAG="--singbox-version ${{ inputs.singbox_version }}"
+          fi
+          JSON_OUT="$(python3 scripts/core-release/build_and_sign_cores.py \
+            --check-upstream \
+            --existing-manifest-url "https://github.com/${{ github.repository }}/releases/latest/download/cores-manifest.json" \
+            $FORCE_FLAG $UPSTREAM_FLAG $SINGBOX_FLAG)"
+          echo "$JSON_OUT"
+          SHOULD_BUILD="$(printf '%s' "$JSON_OUT" | python3 -c 'import sys,json; print(str(json.load(sys.stdin)["shouldBuild"]).lower())')"
+          UPSTREAM_VER="$(printf '%s' "$JSON_OUT" | python3 -c 'import sys,json; print(json.load(sys.stdin)["upstreamVersion"])')"
+          SINGBOX_VER="$(printf '%s' "$JSON_OUT" | python3 -c 'import sys,json; print(json.load(sys.stdin)["singboxVersion"])')"
+          MANIFEST_SEQ="$(printf '%s' "$JSON_OUT" | python3 -c 'import sys,json; print(json.load(sys.stdin)["manifestSeq"])')"
+          echo "should_build=$SHOULD_BUILD" >> "$GITHUB_OUTPUT"
+          echo "upstream_version=$UPSTREAM_VER" >> "$GITHUB_OUTPUT"
+          echo "singbox_version=$SINGBOX_VER" >> "$GITHUB_OUTPUT"
+          echo "manifest_seq=$MANIFEST_SEQ" >> "$GITHUB_OUTPUT"
+
+  build-verify-sign-publish:
+    needs: check-upstream
+    if: needs.check-upstream.outputs.should_build == 'true'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -29,26 +100,75 @@ jobs:
       - name: Validate stable upstream release tag (fail-closed)
         run: |
           python3 scripts/core-release/build_and_sign_cores.py \
-            --check-tag "${{ github.event.inputs.upstream_version }}"
+            --check-tag "${{ needs.check-upstream.outputs.upstream_version }}"
 
-      - name: Setup Go & Android NDK
+      - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.26.2'
+          go-version: '1.26.x'
+          cache-dependency-path: native/OwnBoxForAndroid/libcore/go.sum
+
+      - name: Install Android NDK r28 and xz-utils
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y xz-utils patch openssl
+          NDK_VER="28.0.13004108"
+          SDK_ROOT="${ANDROID_HOME:-/usr/local/lib/android/sdk}"
+          NDK_DIR="$SDK_ROOT/ndk/$NDK_VER"
+          if [ ! -d "$NDK_DIR" ]; then
+            SDKMGR="$(find "$SDK_ROOT/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1)"
+            if [ -z "$SDKMGR" ]; then
+              echo "sdkmanager not found under $SDK_ROOT/cmdline-tools" >&2
+              exit 1
+            fi
+            yes | "$SDKMGR" --licenses >/dev/null 2>&1 || true
+            "$SDKMGR" "ndk;$NDK_VER"
+          fi
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "Using NDK: $NDK_DIR"
 
       - name: Build, verify 16 KiB ELF + JNI ABI, run go test -race, and sign manifest v2
         env:
           LOCUS_CORE_SIGNING_KEY_PEM: ${{ secrets.LOCUS_CORE_SIGNING_KEY_PEM }}
         run: |
+          LATEST_TAG="${{ needs.check-upstream.outputs.latest_release_tag }}"
+          RELEASE_BASE="https://github.com/${{ github.repository }}/releases/download/${LATEST_TAG}"
+          NOTES="${{ inputs.release_notes }}"
+          if [ -z "$NOTES" ]; then
+            NOTES="Automated sing-box ${{ needs.check-upstream.outputs.singbox_version }} core update"
+          fi
           python3 scripts/core-release/build_and_sign_cores.py \
             --out-dir .build/core-release-out \
-            --singbox-version "${{ github.event.inputs.singbox_version }}" \
-            --upstream-version "${{ github.event.inputs.upstream_version }}" \
+            --singbox-version "${{ needs.check-upstream.outputs.singbox_version }}" \
+            --upstream-version "${{ needs.check-upstream.outputs.upstream_version }}" \
+            --manifest-seq "${{ needs.check-upstream.outputs.manifest_seq }}" \
+            --existing-manifest-url "https://github.com/${{ github.repository }}/releases/latest/download/cores-manifest.json" \
             --primary-base-url "${{ vars.LOCUS_CORES_R2_BASE_URL }}" \
-            --backup-base-url "https://github.com/${{ github.repository }}/releases/download/cores-${{ github.event.inputs.singbox_version }}" \
-            --release-notes "${{ github.event.inputs.release_notes }}"
+            --backup-base-url "$RELEASE_BASE" \
+            --release-notes "$NOTES"
 
-      - name: Upload artifacts (R2 primary + GitHub Release backup)
-        if: env.LOCUS_CORES_R2_BUCKET != ''
+      - name: Upload signed core assets to latest APK Release (preserve APK latest)
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
-          echo "Configure rclone/wrangler R2 upload and gh release upload here once R2 secrets are provisioned."
+          LATEST_TAG="${{ needs.check-upstream.outputs.latest_release_tag }}"
+          SINGBOX_VER="${{ needs.check-upstream.outputs.singbox_version }}"
+          ARCHIVE=".build/core-release-out/locus-core-singbox-${SINGBOX_VER}-arm64-v8a.so.xz"
+          gh release upload "$LATEST_TAG" \
+            "$ARCHIVE" \
+            ".build/core-release-out/cores-manifest.json" \
+            ".build/core-release-out/cores-manifest.json.sig" \
+            --repo "${{ github.repository }}" \
+            --clobber
+
+      - name: Post-publish smoke verification
+        run: |
+          curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/cores-manifest.json" -o /tmp/live-manifest.json
+          curl -fsSL "https://github.com/${{ github.repository }}/releases/latest/download/cores-manifest.json.sig" -o /tmp/live-manifest.json.sig
+          python3 - <<'PY'
+          import json
+          m = json.load(open("/tmp/live-manifest.json", encoding="utf-8"))
+          assert m["schema"] == 2, f"unexpected schema: {m.get('schema')}"
+          assert "sing-box" in m["cores"], "missing sing-box entry"
+          print("Published manifest verified: schema=2, seq=", m["manifestSeq"], "cores=", list(m["cores"].keys()))
+          PY
