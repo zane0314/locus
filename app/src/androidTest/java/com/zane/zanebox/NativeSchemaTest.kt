@@ -89,4 +89,108 @@ class NativeSchemaTest {
             assertEquals("混合多内核与 Ninja 配置校验失败",emptyMap<String,String>(),results.filterValues { it.isNotEmpty() })
         } finally { client.close() }
     }
+    @Test fun wireGuardWarpChainedSubscriptionsValidateInRealSingBoxRuntime() {
+        val context=InstrumentationRegistry.getInstrumentation().targetContext
+        assertTrue(
+            "默认订阅 User-Agent 必须包含 sing-box 以便 Sub-Store 返回原生链式配置",
+            com.zane.zanebox.subscription.SubscriptionClient.subscriptionUserAgent.contains("sing-box"),
+        )
+        assertFalse(
+            "通用请求默认 User-Agent 不应包含 sing-box",
+            com.zane.zanebox.subscription.SubscriptionClient.defaultUserAgent.contains("sing-box"),
+        )
+        val client=ServiceClient(context);client.connect()
+        try {
+            val substoreSingBoxJson="""{
+              "outbounds":[
+                {"tag":"HK22","type":"socks","server":"203.0.113.10","server_port":10801,"version":"5","username":"u","password":"p","detour":"WARP-1"},
+                {"tag":"Tokyo","type":"vless","server":"203.0.113.20","server_port":14443,"uuid":"11111111-1111-4111-8111-111111111111","flow":"xtls-rprx-vision","tls":{"enabled":true,"server_name":"example.test","utls":{"enabled":true,"fingerprint":"chrome"},"reality":{"enabled":true,"public_key":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI","short_id":"0123456789abcdef"}},"detour":"WARP-1"}
+              ],
+              "endpoints":[
+                {"system":false,"mtu":1280,"tag":"WARP-1","type":"wireguard","address":["172.16.0.2/32"],"private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","peers":[{"address":"198.51.100.10","port":500,"public_key":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=","allowed_ips":["0.0.0.0/0"],"reserved":[1,2,3]}]}
+              ]
+            }"""
+            val warpYamlSingBoxJson="""{
+              "outbounds":[
+                {"tag":"HK22","type":"socks","server":"203.0.113.10","server_port":10801,"version":"5","username":"u","password":"p","detour":"HK-WARP-GROUP"},
+                {"tag":"HK-WARP-GROUP","type":"urltest","outbounds":["HK-WARP-1","HK-WARP-2"]},
+                {"tag":"direct","type":"direct"}
+              ],
+              "endpoints":[
+                {"type":"wireguard","tag":"HK-WARP-1","address":["172.16.0.2/32"],"private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","mtu":1280,"peers":[{"address":"198.51.100.11","port":500,"public_key":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=","allowed_ips":["0.0.0.0/0","::/0"]}]},
+                {"type":"wireguard","tag":"HK-WARP-2","address":["172.16.0.2/32"],"private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","mtu":1280,"peers":[{"address":"198.51.100.12","port":2408,"public_key":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=","allowed_ips":["0.0.0.0/0","::/0"]}]}
+              ]
+            }"""
+            val clashYaml="""
+proxies:
+  - name: "WARP-1"
+    type: wireguard
+    server: 198.51.100.10
+    port: 500
+    ip: 172.16.0.2/32
+    private-key: "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="
+    public-key: "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+    reserved: [1, 2, 3]
+    allowed-ips: ['0.0.0.0/0']
+    mtu: 1280
+  - name: "HK22"
+    type: socks5
+    server: 203.0.113.10
+    port: 10801
+    username: u
+    password: p
+    dialer-proxy: "HK-WARP-GROUP"
+proxy-groups:
+  - name: "HK-WARP-GROUP"
+    type: url-test
+    proxies: ["WARP-1"]
+            """.trimIndent()
+            val wgUri="wireguard://AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA%3D@198.51.100.10:500/?publickey=AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI%3D&reserved=1%2C2%2C3&allowed-ips=0.0.0.0%2F0&mtu=1280&address=172.16.0.2%2F32#WARP-URI"
+
+            val cases=listOf(
+                Triple("wg-substore-sb", substoreSingBoxJson, true),
+                Triple("wg-warpyaml-sb", warpYamlSingBoxJson, true),
+                Triple("wg-clash-yaml", clashYaml, true),
+                Triple("wg-uri", wgUri, false),
+            )
+            val names=mutableListOf<String>()
+            for((caseName, raw, expectLanding) in cases) {
+                val parsed=com.zane.zanebox.subscription.SubscriptionParser.parse(raw)
+                assertTrue("$caseName 解析节点为空", parsed.isNotEmpty())
+                val nodes=parsed.mapIndexed { idx, p ->
+                    com.zane.zanebox.data.Node(idx+1L, 1L, p.name, p.outbound, p.shareLink, metadata=p.metadata)
+                }
+                val hkNode=nodes.firstOrNull { it.name=="HK22" }
+                if(expectLanding) assertNotNull("$caseName 缺少预期落地节点 HK22", hkNode)
+                val targetId=(hkNode ?: nodes.first()).id
+                val data=com.zane.zanebox.data.AppData(
+                    nodes=nodes,
+                    groups=listOf(com.zane.zanebox.data.Group(1L, caseName)),
+                    settings=mapOf("selectedNodeId" to targetId.toString(), "selectedGroupId" to "1"),
+                )
+                val mainCfg=com.zane.zanebox.config.ConfigBuilder.build(data, com.zane.zanebox.config.Purpose.MAIN)
+                val testCfg=com.zane.zanebox.config.ConfigBuilder.build(data, com.zane.zanebox.config.Purpose.TEST, testNodeId=targetId)
+                val testJson=JSONObject(testCfg)
+                val eps=testJson.getJSONArray("endpoints")
+                assertTrue("$caseName 缺少 wireguard endpoint", eps.length() >= 1)
+                if(expectLanding) {
+                    val outs=testJson.getJSONArray("outbounds")
+                    val hkOut=(0 until outs.length()).map { outs.getJSONObject(it) }.first { it.getString("tag")=="node-$targetId" }
+                    assertEquals("$caseName 落地节点不应降级为 block", "socks", hkOut.getString("type"))
+                    assertEquals("$caseName 落地 detour 须指向 WireGuard endpoint", eps.getJSONObject(0).getString("tag"), hkOut.getString("detour"))
+                }
+                client.validateConfig("$caseName-main", mainCfg)
+                client.validateConfig("$caseName-test", testCfg)
+                names += "$caseName-main"
+                names += "$caseName-test"
+            }
+            val until=SystemClock.elapsedRealtime()+60000
+            while(!names.all { it in client.validationResults.value } && SystemClock.elapsedRealtime()<until)Thread.sleep(100)
+            val missing=names.filter { it !in client.validationResults.value }
+            assertEquals("原生校验超时缺失结果", emptyList<String>(), missing)
+            val results=names.associateWith { client.validationResults.value.getValue(it) }
+            File(context.getExternalFilesDir(null),"wireguard-warp-validation.json").writeText(JSONObject(results).toString(2))
+            assertEquals("WireGuard / WARP 链式配置原生校验失败",emptyMap<String,String>(),results.filterValues { it.isNotEmpty() })
+        } finally { client.close() }
+    }
 }

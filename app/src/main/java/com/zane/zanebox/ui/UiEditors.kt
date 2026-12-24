@@ -167,6 +167,28 @@ internal fun updateNodeField(text:String,path:String,value:String,kind:String):S
         else if(root.optJSONObject("transport")?.optString("type")!=value)root.put("transport",JSONObject().put("type",value))
         return root.toString()
     }
+    if(root.optString("type")=="wireguard") {
+        val peer=root.optJSONArray("peers")?.optJSONObject(0)
+        if(peer!=null) {
+            val mapped:Pair<JSONObject,String>? = when(path) {
+                "local_address" -> root to "address"
+                "server" -> peer to "address"
+                "server_port" -> peer to "port"
+                "peer_public_key" -> peer to "public_key"
+                "pre_shared_key" -> peer to "pre_shared_key"
+                "reserved" -> peer to "reserved"
+                else -> null
+            }
+            if(mapped!=null) {
+                val (dst, dstKey)=mapped
+                if(value.isBlank() && kind!="bool") dst.remove(dstKey)
+                else dst.put(dstKey,when(kind){"number"->value.toInt();"bool"->value.toBooleanStrict();"list"->JSONArray(value.split('\n',',').map{it.trim()}.filter{it.isNotEmpty()});"json"->JSONObject(value);
+                    "reserved"->if(value.trim().startsWith('['))JSONArray(value).also{a->require(a.length()==3 && (0 until a.length()).all{a.getInt(it) in 0..255}){"保留字节须为 3 个 0–255 整数"}} else value.trim().removeSurrounding("\"").also{require(it.matches(Regex("[A-Za-z0-9+/]{4}"))){"保留字节须为 3 字节 Base64 或整数数组"}};
+                    else->value})
+                return root.toString()
+            }
+        }
+    }
     val keys=path.split('.')
     keys.dropLast(1).forEach{key->target=target.optJSONObject(key) ?: JSONObject().also{target.put(key,it)}}
     val key=keys.last()
@@ -176,8 +198,30 @@ internal fun updateNodeField(text:String,path:String,value:String,kind:String):S
         else->value})
     return root.toString()
 }
-private fun nodeField(text:String,path:String):String {
-    var value:Any=JSONObject(text)
+internal fun nodeField(text:String,path:String):String {
+    val root=JSONObject(text)
+    if(root.optString("type")=="wireguard") {
+        val peer=root.optJSONArray("peers")?.optJSONObject(0)
+        if(peer!=null) {
+            val mapped:Any? = when(path) {
+                "local_address" -> root.opt("address") ?: root.opt("local_address")
+                "server" -> peer.opt("address") ?: root.opt("server")
+                "server_port" -> peer.opt("port") ?: root.opt("server_port")
+                "peer_public_key" -> peer.opt("public_key") ?: root.opt("peer_public_key")
+                "pre_shared_key" -> peer.opt("pre_shared_key") ?: root.opt("pre_shared_key")
+                "reserved" -> peer.opt("reserved") ?: root.opt("reserved")
+                else -> null
+            }
+            if(path in listOf("local_address","server","server_port","peer_public_key","pre_shared_key","reserved")) {
+                return when(mapped) {
+                    null,JSONObject.NULL -> ""
+                    is JSONArray -> if(path=="reserved") mapped.toString() else (0 until mapped.length()).joinToString("\n"){mapped.opt(it).toString()}
+                    else -> mapped.toString()
+                }
+            }
+        }
+    }
+    var value:Any=root
     path.split('.').forEach{key->value=(value as? JSONObject)?.opt(key) ?: return ""}
     return if(value is JSONArray) {if(path=="reserved")value.toString() else (0 until value.length()).joinToString("\n"){value.opt(it).toString()}} else value.toString()
 }
@@ -200,7 +244,15 @@ internal fun updateRuleField(text:String,key:String,value:String):String=JSONObj
     val newChainName=uiText("新链路")
     var name by remember{mutableStateOf(node?.name ?: if(initialProtocol=="chain")newChainName else "")}
     var nameEdited by remember{mutableStateOf(false)}
-    var outbound by remember{mutableStateOf(node?.outbound?.let{raw->JSONObject(raw).apply{if(optString("type")=="ssh" && has("username")){if(!has("user"))put("user",get("username"));remove("username")};com.zane.zanebox.config.ConfigBuilder.normalizeTransportHost(this)}.toString()} ?: (if(initialProtocol=="chain")"{\"type\":\"chain\",\"node_ids\":[]}" else "{\"type\":\"vless\",\"server_port\":443}"))}
+    var outbound by remember{mutableStateOf(node?.outbound?.let{raw->
+        val parsed=JSONObject(raw)
+        val before=parsed.toString()
+        val needsSshNormalize=parsed.optString("type")=="ssh" && parsed.has("username")
+        if(needsSshNormalize){if(!parsed.has("user"))parsed.put("user",parsed.get("username"));parsed.remove("username")}
+        com.zane.zanebox.config.ConfigBuilder.normalizeTransportHost(parsed)
+        val after=parsed.toString()
+        if(!needsSshNormalize && after==before) raw else after
+    } ?: (if(initialProtocol=="chain")"{\"type\":\"chain\",\"node_ids\":[]}" else "{\"type\":\"vless\",\"server_port\":443}"))}
     var group by remember{mutableLongStateOf(node?.groupId ?: data.browseGroupId.takeIf{id->data.groups.any{it.id==id}} ?: data.groups.firstOrNull{it.enabled}?.id ?:0L)}
     var editing by remember{mutableStateOf<NodeField?>(null)}
     var trojanGo by remember{mutableStateOf(node?.metadata?.let{JSONObject(it).optString("editorProtocol")=="trojan-go"} ?:false)}
@@ -283,6 +335,13 @@ internal fun updateRuleField(text:String,key:String,value:String):String=JSONObj
         runCatching{val o=JSONObject(outbound);require(name.isNotBlank()){ "请输入节点名称" };when(type) {
             "chain"->require((o.optJSONArray("node_ids")?.length() ?:0)>0){"请选择链式节点"}
             "custom"->com.zane.zanebox.config.ConfigBuilder.validate(o.getJSONObject("config").toString())
+            "wireguard"->{
+                val peer=o.optJSONArray("peers")?.optJSONObject(0)
+                val serverAddr=o.optString("server").ifBlank { peer?.optString("address").orEmpty() }
+                val serverPort=o.optInt("server_port").takeIf { it>0 } ?: peer?.optInt("port") ?: 0
+                require(serverAddr.isNotBlank()){ "请输入服务器地址" }
+                require(serverPort in 1..65535){ "端口须为 1–65535" }
+            }
             else->{require(o.optString("server").isNotBlank()){ "请输入服务器地址" };if(type=="hysteria2") {
                 val obfs=o.optJSONObject("obfs")
                 if(obfs!=null) {
@@ -305,8 +364,13 @@ internal fun updateRuleField(text:String,key:String,value:String):String=JSONObj
                 val ports=o.getJSONArray("server_ports");com.zane.zanebox.subscription.SubscriptionParser.applyHysteriaPorts(o,(0 until ports.length()).joinToString(","){ports.getString(it)})
             } else require(o.optInt("server_port") in 1..65535){"端口须为 1–65535"}}
         }
-        val link=if(node?.outbound==outbound)node.shareLink.takeIf{it.isNotBlank()}?.substringBefore('#')?.plus("#"+java.net.URLEncoder.encode(name,"UTF-8").replace("+","%20")) ?: "" else ""
-        val metadata=JSONObject(node?.metadata ?: "{}").apply{if(trojanGo)put("editorProtocol","trojan-go")else remove("editorProtocol")};val result=(node ?:Node(0,group,name,outbound)).copy(name=name,groupId=group,outbound=o.toString(),shareLink=link,metadata=metadata.toString());onSave(if(type=="chain")result.withChainTargets(chainTargets)else result)}.onFailure{error=it.message ?: "字段无效"}
+        val unchangedOutbound=node?.outbound==outbound
+        val link=if(unchangedOutbound) {
+            if(name==node?.name) node.shareLink
+            else node?.shareLink?.takeIf{it.isNotBlank()}?.substringBefore('#')?.plus("#"+java.net.URLEncoder.encode(name,"UTF-8").replace("+","%20")) ?: ""
+        } else ""
+        val savedOutbound=if(unchangedOutbound) node!!.outbound else o.toString()
+        val metadata=JSONObject(node?.metadata ?: "{}").apply{if(trojanGo)put("editorProtocol","trojan-go")else remove("editorProtocol")};val result=(node ?:Node(0,group,name,savedOutbound)).copy(name=name,groupId=group,outbound=savedOutbound,shareLink=link,metadata=metadata.toString());onSave(if(type=="chain")result.withChainTargets(chainTargets)else result)}.onFailure{error=it.message ?: "字段无效"}
     },modifier=Modifier.testTag("node_save")){Text(uiText("保存"))}}) {
         item{if(error.isNotBlank() || saveError.isNotBlank())Text(uiText(error.ifBlank{saveError}),color=MaterialTheme.colorScheme.error,modifier=Modifier.testTag("node_error"))}
         item{OutlinedTextField(name,{name=it;nameEdited=true;error=""},label={Text(uiText("节点名称"))},singleLine=true,modifier=Modifier.fillMaxWidth().testTag("node_name"))}
@@ -532,9 +596,22 @@ internal fun updateRuleField(text:String,key:String,value:String):String=JSONObj
     val testing by vm.service.testingNodes.collectAsStateWithLifecycle()
     val current=data.nodes.firstOrNull { it.id==node.id } ?: node
     val o=JSONObject(current.outbound)
+    val peer=if(o.optString("type")=="wireguard") o.optJSONArray("peers")?.optJSONObject(0) else null
+    val serverAddr=o.optString("server").ifBlank { peer?.optString("address").orEmpty() }
+    val serverPort=(o.optInt("server_port").takeIf{it>0} ?: peer?.optInt("port")?.takeIf{it>0})?.toString().orEmpty()
+    val detour=o.optString("detour").trim()
+    val rows=buildList {
+        add("名称" to current.name)
+        add("协议" to o.optString("type"))
+        add("地址" to serverAddr)
+        add("端口" to serverPort)
+        if(detour.isNotEmpty() && detour!="direct") add("前置" to detour)
+        add("分组" to (data.groups.firstOrNull{it.id==current.groupId}?.name ?:""))
+        add("最近测试" to if(node.id in testing)"测试中" else nodeTestLabel(current))
+    }
     UiAlertDialog(onDismissRequest=onDismiss,title={Text(uiText("节点详情"))},text={
         androidx.compose.foundation.lazy.LazyColumn(Modifier.heightIn(max=420.dp).testTag("node_info_list")) {
-            items(listOf("名称" to current.name,"协议" to o.optString("type"),"地址" to o.optString("server"),"端口" to o.optInt("server_port").takeIf{it>0}?.toString().orEmpty(),"分组" to (data.groups.firstOrNull{it.id==current.groupId}?.name ?:""),"最近测试" to if(node.id in testing)"测试中" else nodeTestLabel(current))){(key,value)->UiRow(key,if(key=="最近测试")uiText(value)else value,translateSubtitle=false)}
+            items(rows){(key,value)->UiRow(key,if(key=="最近测试")uiText(value)else value,translateSubtitle=false)}
         }
     },confirmButton={TextButton(onClick=onDismiss){Text(uiText("关闭"))}},dismissButton={TextButton(onClick={vm.service.testNodes(listOf(node.id))},enabled=data.groups.any{it.id==node.groupId && it.enabled}){Text(uiText("测试延迟"))}})
 }

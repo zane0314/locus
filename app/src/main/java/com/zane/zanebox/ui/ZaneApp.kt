@@ -678,12 +678,24 @@ internal fun extractNodeMetaFast(outbound:String,showAddress:Boolean):Pair<Strin
         val server=extractJsonStringFieldFast(outbound,"server")
         val port=extractJsonIntFieldFast(outbound,"server_port")
         if(server!=null && port!=null) {
-            return fastType.uppercase(java.util.Locale.ROOT) to "$server:$port"
+            val host=if(server.contains(':') && !server.startsWith('[')) "[$server]" else server
+            return fastType.uppercase(java.util.Locale.ROOT) to "$host:$port"
         }
     }
     return runCatching {
         val node=JSONObject(outbound)
-        node.optString("type").uppercase(java.util.Locale.ROOT) to (if(showAddress)"${node.optString("server")}:${node.optInt("server_port")}" else "")
+        val type=node.optString("type").uppercase(java.util.Locale.ROOT)
+        if(!showAddress) return type to ""
+        var server=node.optString("server")
+        var port=node.optInt("server_port")
+        if(server.isBlank() && type=="WIREGUARD") {
+            node.optJSONArray("peers")?.optJSONObject(0)?.let { peer ->
+                server=peer.optString("address")
+                if(port<=0) port=peer.optInt("port")
+            }
+        }
+        val host=if(server.contains(':') && !server.startsWith('[')) "[$server]" else server
+        type to (if(host.isNotBlank() && port>0)"$host:$port" else server)
     }.getOrDefault("" to "")
 }
 

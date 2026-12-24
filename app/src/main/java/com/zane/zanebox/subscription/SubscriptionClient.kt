@@ -51,9 +51,11 @@ object SubscriptionClient {
         }
         return builder.build()
     }
+    internal val defaultUserAgent: String = "Locus/${com.zane.zanebox.BuildConfig.VERSION_NAME}"
+    internal val subscriptionUserAgent: String = "Locus/${com.zane.zanebox.BuildConfig.VERSION_NAME} (sing-box)"
     private data class HttpResult(val code:Int, val location:String?, val body:ByteArray, val userInfo:String)
     private suspend fun request(url: String,userAgent:String,client:OkHttpClient,limit:Int): HttpResult = suspendCancellableCoroutine { continuation ->
-        val call=client.newCall(Request.Builder().url(url).header("User-Agent",userAgent.ifBlank { "zanebox/1.0.0" }).build())
+        val call=client.newCall(Request.Builder().url(url).header("User-Agent",userAgent.ifBlank { defaultUserAgent }).build())
         continuation.invokeOnCancellation { call.cancel() }
         call.enqueue(object : Callback {
             override fun onFailure(call: Call, e: IOException) { if(continuation.isActive) continuation.resumeWithException(e) }

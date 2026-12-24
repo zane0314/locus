@@ -2,9 +2,12 @@ use crate::json_depth::parse_lenient_json;
 use crate::share_uri::{
     decode_base64_utf8, hysteria_hop_interval, percent_decode, socks_user_info, ShareUri,
 };
+use base64::Engine;
 use indexmap::IndexMap;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
+use std::collections::HashSet;
+use std::net::IpAddr;
 
 const LIMIT: usize = 8 * 1024 * 1024;
 
@@ -110,12 +113,72 @@ fn parse_internal(text: &str, depth: usize, skips: &mut Skips) -> Result<Vec<Par
             _ => return Err("JSON 根格式无效".to_string()),
         };
         let mut nodes = Vec::new();
+        let mut detour_groups: IndexMap<String, DetourGroup> = IndexMap::new();
+        let mut policy_outbounds: IndexMap<String, GroupDetourResolution> = IndexMap::new();
         for (index, item) in items.into_iter().enumerate() {
+            if let Value::Object(ref obj) = item {
+                let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+                if matches!(kind, "direct" | "block") {
+                    if let Some(tag) = obj
+                        .get("tag")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    {
+                        policy_outbounds.insert(
+                            tag.to_string(),
+                            if kind == "direct" {
+                                GroupDetourResolution::Direct
+                            } else {
+                                GroupDetourResolution::Blocked
+                            },
+                        );
+                    }
+                }
+                if matches!(kind, "urltest" | "selector") {
+                    if let (Some(tag), Some(members)) = (
+                        obj.get("tag")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty()),
+                        obj.get("outbounds").and_then(Value::as_array),
+                    ) {
+                        let list: Vec<String> = members
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let default_member = if kind == "selector" {
+                            obj.get("default")
+                                .and_then(Value::as_str)
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                        } else {
+                            None
+                        };
+                        if !list.is_empty() || default_member.is_some() {
+                            detour_groups.insert(
+                                tag.to_string(),
+                                DetourGroup {
+                                    is_selector: kind == "selector",
+                                    default: default_member,
+                                    members: list,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
             match parse_json_entry(item, index) {
                 Ok(Some(n)) => nodes.push(n),
                 Ok(None) => {}
                 Err(e) => skips.record(e),
             }
+        }
+        if !nodes.is_empty() {
+            resolve_group_detours(&mut nodes, &detour_groups, &policy_outbounds);
         }
         return Ok(nodes);
     }
@@ -142,6 +205,49 @@ fn parse_internal(text: &str, depth: usize, skips: &mut Skips) -> Result<Vec<Par
                 Err(e) => skips.record(e),
             }
         }
+        let mut detour_groups: IndexMap<String, DetourGroup> = IndexMap::new();
+        if let Some(groups_seq) = mapping
+            .get(serde_yaml::Value::String("proxy-groups".to_string()))
+            .and_then(serde_yaml::Value::as_sequence)
+        {
+            for item in groups_seq {
+                if let Ok(Value::Object(gm)) = yaml_to_json(item) {
+                    if let (Some(gname), Some(members)) = (
+                        gm.get("name")
+                            .map(value_as_string)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty()),
+                        gm.get("proxies").and_then(Value::as_array),
+                    ) {
+                        let list: Vec<String> = members
+                            .iter()
+                            .map(value_as_string)
+                            .map(|s| s.trim().to_string())
+                            .filter(|s| !s.is_empty())
+                            .collect();
+                        let gtype = gm
+                            .get("type")
+                            .map(value_as_string)
+                            .unwrap_or_default()
+                            .to_ascii_lowercase();
+                        if !list.is_empty() {
+                            detour_groups.insert(
+                                gname,
+                                DetourGroup {
+                                    is_selector: gtype == "select",
+                                    default: None,
+                                    members: list,
+                                },
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        if !nodes.is_empty() {
+            let empty_policies = IndexMap::new();
+            resolve_group_detours(&mut nodes, &detour_groups, &empty_policies);
+        }
         return Ok(nodes);
     }
 
@@ -159,6 +265,11 @@ fn parse_internal(text: &str, depth: usize, skips: &mut Skips) -> Result<Vec<Par
             Ok(n) => nodes.push(n),
             Err(e) => skips.record(e),
         }
+    }
+    if !nodes.is_empty() {
+        let empty_groups = IndexMap::new();
+        let empty_policies = IndexMap::new();
+        resolve_group_detours(&mut nodes, &empty_groups, &empty_policies);
     }
     Ok(nodes)
 }
@@ -424,6 +535,10 @@ fn parse_link(raw: &str) -> Result<ParsedNode, String> {
 
     if scheme == "ss" {
         return parse_shadowsocks(raw);
+    }
+
+    if matches!(scheme.as_str(), "wireguard" | "wg") {
+        return parse_wireguard_link(raw);
     }
 
     let uri = ShareUri::parse(raw)?;
@@ -1638,36 +1753,51 @@ fn clash_map(m: &Map<String, Value>) -> Result<ParsedNode, String> {
 
     if kind == "wireguard" {
         let mut addrs = Vec::new();
-        if let Some(ip) = m.get("ip").filter(|v| !v.is_null()) {
-            addrs.push(Value::String(format!("{}/32", value_as_string(ip))));
-        }
-        if let Some(ip6) = m.get("ipv6").filter(|v| !v.is_null()) {
-            addrs.push(Value::String(format!("{}/128", value_as_string(ip6))));
-        }
+        push_wg_cidrs(&mut addrs, m.get("ip"), false)?;
+        push_wg_cidrs(&mut addrs, m.get("ipv6"), true)?;
         if addrs.is_empty() {
             return Err("WireGuard 缺少本地地址".to_string());
         }
+        let private_key = validate_wg_key(&s("private-key", ""), "私钥")?;
+        let public_key = validate_wg_key(&s("public-key", ""), "公钥")?;
         o.insert("address".into(), Value::Array(addrs));
-        o.insert("private_key".into(), s("private-key", "").into());
+        o.insert("private_key".into(), Value::String(private_key));
         let mut peer = Map::new();
         peer.insert("address".into(), s("server", "").into());
         peer.insert("port".into(), port.into());
-        peer.insert("public_key".into(), s("public-key", "").into());
-        peer.insert(
-            "allowed_ips".into(),
-            Value::Array(vec!["0.0.0.0/0".into(), "::/0".into()]),
-        );
-        if let Some(psk) = m.get("pre-shared-key").filter(|v| !v.is_null()) {
-            peer.insert("pre_shared_key".into(), psk.clone());
+        peer.insert("public_key".into(), Value::String(public_key));
+        let allowed_ips =
+            parse_wg_allowed_ips(m.get("allowed-ips").or_else(|| m.get("allowed_ips")))?;
+        peer.insert("allowed_ips".into(), Value::Array(allowed_ips));
+        if let Some(psk) = m
+            .get("pre-shared-key")
+            .or_else(|| m.get("preshared-key"))
+            .filter(|v| !v.is_null())
+        {
+            let psk_s = value_as_string(psk);
+            if !psk_s.trim().is_empty() {
+                peer.insert(
+                    "pre_shared_key".into(),
+                    Value::String(validate_wg_key(&psk_s, "预共享密钥")?),
+                );
+            }
         }
-        if let Some(Value::Array(res)) = m.get("reserved") {
-            peer.insert("reserved".into(), Value::Array(res.clone()));
+        if let Some(res) = parse_wg_reserved_value(m.get("reserved"))? {
+            peer.insert("reserved".into(), res);
         }
         o.insert("peers".into(), Value::Array(vec![Value::Object(peer)]));
         o.shift_remove("server");
         o.shift_remove("server_port");
-        if let Some(mtu) = m.get("mtu").filter(|v| !v.is_null()) {
-            o.insert("mtu".into(), mtu.clone());
+        if let Some(mtu_val) = m.get("mtu").filter(|v| !v.is_null()) {
+            let raw_mtu = value_as_string(mtu_val);
+            if !raw_mtu.trim().is_empty() {
+                let mtu = mtu_val
+                    .as_i64()
+                    .or_else(|| raw_mtu.trim().parse::<i64>().ok())
+                    .filter(|&n| (576..=65535).contains(&n))
+                    .ok_or_else(|| "WireGuard MTU 无效".to_string())?;
+                o.insert("mtu".into(), mtu.into());
+            }
         }
     }
 
@@ -1813,8 +1943,625 @@ fn clash_map(m: &Map<String, Value>) -> Result<ParsedNode, String> {
         }
     }
 
+    if let Some(detour) = m
+        .get("dialer-proxy")
+        .or_else(|| m.get("detour"))
+        .filter(|v| !v.is_null())
+        .map(value_as_string)
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        if matches!(detour.to_ascii_lowercase().as_str(), "block" | "reject") {
+            return Err("不支持将 reject/block 作为前置代理".to_string());
+        }
+        o.insert("detour".into(), Value::String(detour));
+    }
+
     let name = s("name", &s("server", ""));
+    if !name.trim().is_empty() {
+        o.insert("tag".into(), Value::String(name.clone()));
+    }
     canonical(o, &name, "")
+}
+
+struct DetourGroup {
+    is_selector: bool,
+    default: Option<String>,
+    members: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum GroupDetourResolution {
+    Concrete(String),
+    Direct,
+    Blocked,
+    Unresolved,
+}
+
+fn validate_wg_key(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(format!("WireGuard 缺少{label}"));
+    }
+    if trimmed.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return Err(format!("WireGuard {label}无效"));
+    }
+    let normalized = trimmed.replace('-', "+").replace('_', "/");
+    let no_pad = normalized.trim_end_matches('=');
+    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(no_pad)
+        .map_err(|_| format!("WireGuard {label}无效"))?;
+    if bytes.len() != 32 {
+        return Err(format!("WireGuard {label}须为 32 字节 Base64"));
+    }
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+fn normalize_wg_cidr(raw: &str, prefer_ipv6: bool) -> Result<Option<String>, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    if let Some((ip_part, prefix_part)) = trimmed.split_once('/') {
+        let addr: IpAddr = ip_part
+            .trim()
+            .parse()
+            .map_err(|_| "WireGuard CIDR 地址无效".to_string())?;
+        let max_prefix: u8 = if addr.is_ipv6() { 128 } else { 32 };
+        let prefix: u8 = prefix_part
+            .trim()
+            .parse()
+            .map_err(|_| "WireGuard CIDR 掩码无效".to_string())?;
+        if prefix > max_prefix {
+            return Err("WireGuard CIDR 掩码超出范围".to_string());
+        }
+        Ok(Some(format!("{addr}/{prefix}")))
+    } else {
+        let addr: IpAddr = trimmed
+            .parse()
+            .map_err(|_| "WireGuard 本地地址无效".to_string())?;
+        if prefer_ipv6 && !addr.is_ipv6() {
+            return Err("WireGuard IPv6 地址无效".to_string());
+        }
+        let prefix = if addr.is_ipv6() { 128 } else { 32 };
+        Ok(Some(format!("{addr}/{prefix}")))
+    }
+}
+
+fn push_wg_cidrs(
+    dest: &mut Vec<Value>,
+    val: Option<&Value>,
+    prefer_ipv6: bool,
+) -> Result<(), String> {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return Ok(());
+    };
+    match v {
+        Value::Array(arr) => {
+            for item in arr {
+                for part in value_as_string(item).split(',') {
+                    if let Some(cidr) = normalize_wg_cidr(part, prefer_ipv6)? {
+                        dest.push(Value::String(cidr));
+                    }
+                }
+            }
+        }
+        other => {
+            for part in value_as_string(other).split(',') {
+                if let Some(cidr) = normalize_wg_cidr(part, prefer_ipv6)? {
+                    dest.push(Value::String(cidr));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn parse_wg_allowed_ips(val: Option<&Value>) -> Result<Vec<Value>, String> {
+    let Some(v) = val else {
+        return Ok(vec!["0.0.0.0/0".into(), "::/0".into()]);
+    };
+    if v.is_null() {
+        return Err("WireGuard allowed_ips 不能为空".to_string());
+    }
+    let mut out = Vec::new();
+    match v {
+        Value::Array(arr) => {
+            for item in arr {
+                for part in value_as_string(item).split(',') {
+                    if let Some(cidr) = normalize_wg_cidr(part, false)? {
+                        out.push(Value::String(cidr));
+                    }
+                }
+            }
+        }
+        other => {
+            for part in value_as_string(other).split(',') {
+                if let Some(cidr) = normalize_wg_cidr(part, false)? {
+                    out.push(Value::String(cidr));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        return Err("WireGuard allowed_ips 不能为空".to_string());
+    }
+    Ok(out)
+}
+
+fn parse_wg_reserved_str(raw: &str) -> Result<Value, String> {
+    let cleaned = raw
+        .trim()
+        .trim_matches('"')
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .trim();
+    if cleaned.is_empty() {
+        return Err("WireGuard reserved 无效".to_string());
+    }
+    if cleaned.contains(',') {
+        let mut nums = Vec::new();
+        for part in cleaned.split(',') {
+            let n: u8 = part
+                .trim()
+                .parse()
+                .map_err(|_| "WireGuard reserved 无效".to_string())?;
+            nums.push(Value::Number((n as i64).into()));
+        }
+        if nums.len() != 3 {
+            return Err("WireGuard reserved 须为 3 个字节".to_string());
+        }
+        return Ok(Value::Array(nums));
+    }
+    let normalized = cleaned.replace('-', "+").replace('_', "/");
+    let no_pad = normalized.trim_end_matches('=');
+    let bytes = base64::engine::general_purpose::STANDARD_NO_PAD
+        .decode(no_pad)
+        .map_err(|_| "WireGuard reserved 无效".to_string())?;
+    if bytes.len() != 3 {
+        return Err("WireGuard reserved 须为 3 个字节".to_string());
+    }
+    Ok(Value::Array(
+        bytes
+            .into_iter()
+            .map(|b| Value::Number((b as i64).into()))
+            .collect(),
+    ))
+}
+
+fn parse_wg_reserved_value(val: Option<&Value>) -> Result<Option<Value>, String> {
+    let Some(v) = val.filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    match v {
+        Value::Array(arr) => {
+            if arr.is_empty() {
+                return Ok(None);
+            }
+            if arr.len() != 3 {
+                return Err("WireGuard reserved 须为 3 个字节".to_string());
+            }
+            let mut nums = Vec::with_capacity(3);
+            for item in arr {
+                let n = item
+                    .as_i64()
+                    .or_else(|| value_as_string(item).trim().parse::<i64>().ok())
+                    .filter(|&x| (0..=255).contains(&x))
+                    .ok_or_else(|| "WireGuard reserved 无效".to_string())?;
+                nums.push(Value::Number(n.into()));
+            }
+            Ok(Some(Value::Array(nums)))
+        }
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                parse_wg_reserved_str(s).map(Some)
+            }
+        }
+        _ => Err("WireGuard reserved 无效".to_string()),
+    }
+}
+
+fn query_any<'a>(q: &'a IndexMap<String, String>, keys: &[&str]) -> Option<&'a str> {
+    for &wanted in keys {
+        if let Some(v) = q.get(wanted).map(String::as_str).filter(|s| !s.trim().is_empty()) {
+            return Some(v);
+        }
+    }
+    for (k, v) in q {
+        if v.trim().is_empty() {
+            continue;
+        }
+        if keys.iter().any(|wanted| k.eq_ignore_ascii_case(wanted)) {
+            return Some(v.as_str());
+        }
+    }
+    None
+}
+
+fn parse_wireguard_link(raw: &str) -> Result<ParsedNode, String> {
+    let uri = ShareUri::parse(raw)?;
+    let q = uri.query();
+    let user_key = percent_decode(uri.raw_user_info.as_deref().unwrap_or(""));
+    let raw_private_key = if !user_key.trim().is_empty() {
+        user_key
+    } else {
+        query_any(&q, &["privatekey", "private_key", "private-key"])
+            .unwrap_or("")
+            .to_string()
+    };
+    let private_key = validate_wg_key(&raw_private_key, "私钥")?;
+    let raw_public_key = query_any(
+        &q,
+        &[
+            "publickey",
+            "public_key",
+            "public-key",
+            "peer_public_key",
+            "peerpublickey",
+        ],
+    )
+    .unwrap_or("");
+    let public_key = validate_wg_key(raw_public_key, "公钥")?;
+
+    let mut addrs = Vec::new();
+    if let Some(addr_str) = query_any(&q, &["address", "ip", "local_address", "local-address"]) {
+        for part in addr_str.split(',') {
+            if let Some(cidr) = normalize_wg_cidr(part, false)? {
+                addrs.push(Value::String(cidr));
+            }
+        }
+    }
+    if let Some(ip6_str) = query_any(&q, &["ipv6"]) {
+        for part in ip6_str.split(',') {
+            if let Some(cidr) = normalize_wg_cidr(part, true)? {
+                addrs.push(Value::String(cidr));
+            }
+        }
+    }
+    if addrs.is_empty() {
+        return Err("WireGuard 缺少本地地址".to_string());
+    }
+
+    let port = if uri.port > 0 { uri.port } else { 51820 };
+    let mut peer = Map::new();
+    peer.insert("address".into(), Value::String(uri.host.clone()));
+    peer.insert("port".into(), port.into());
+    peer.insert("public_key".into(), Value::String(public_key));
+    let allowed_ips: Vec<Value> = if let Some((_, raw_ips)) = q.iter().find(|(k, _)| {
+        ["allowed-ips", "allowed_ips", "allowedips"]
+            .iter()
+            .any(|wanted| k.eq_ignore_ascii_case(wanted))
+    }) {
+        let mut list = Vec::new();
+        for part in raw_ips.split(',') {
+            if let Some(cidr) = normalize_wg_cidr(part, false)? {
+                list.push(Value::String(cidr));
+            }
+        }
+        if list.is_empty() {
+            return Err("WireGuard allowed_ips 不能为空".to_string());
+        }
+        list
+    } else {
+        vec!["0.0.0.0/0".into(), "::/0".into()]
+    };
+    peer.insert("allowed_ips".into(), Value::Array(allowed_ips));
+    if let Some(psk) = query_any(&q, &["presharedkey", "pre_shared_key", "pre-shared-key", "psk"]) {
+        peer.insert(
+            "pre_shared_key".into(),
+            Value::String(validate_wg_key(psk, "预共享密钥")?),
+        );
+    }
+    if let Some(res_raw) = query_any(&q, &["reserved"]) {
+        peer.insert("reserved".into(), parse_wg_reserved_str(res_raw)?);
+    }
+
+    let mut o = Map::new();
+    o.insert("type".into(), Value::String("wireguard".to_string()));
+    o.insert("address".into(), Value::Array(addrs));
+    o.insert("private_key".into(), Value::String(private_key));
+    o.insert("peers".into(), Value::Array(vec![Value::Object(peer)]));
+    if let Some(mtu_str) = query_any(&q, &["mtu"]) {
+        let mtu = mtu_str
+            .trim()
+            .parse::<i32>()
+            .ok()
+            .filter(|&n| (576..=65535).contains(&n))
+            .ok_or_else(|| "WireGuard MTU 无效".to_string())?;
+        o.insert("mtu".into(), mtu.into());
+    }
+    if let Some(detour) = query_any(&q, &["detour", "dialer-proxy", "dialer_proxy"])
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        if matches!(detour.to_ascii_lowercase().as_str(), "block" | "reject") {
+            return Err("不支持将 reject/block 作为前置代理".to_string());
+        }
+        o.insert("detour".into(), Value::String(detour.to_string()));
+    }
+    let fragment_name = uri
+        .raw_fragment
+        .as_deref()
+        .map(percent_decode)
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let name = fragment_name.clone().unwrap_or_else(|| uri.host.clone());
+    if let Some(tag) = fragment_name {
+        o.insert("tag".into(), Value::String(tag));
+    }
+    canonical(o, &name, raw)
+}
+
+const MAX_DETOUR_GROUP_DEPTH: usize = 32;
+
+fn detour_reaches_tag(
+    start: &str,
+    forbidden: &str,
+    node_detours: &IndexMap<String, String>,
+) -> bool {
+    let mut cur = start;
+    let mut seen = HashSet::new();
+    while seen.len() < MAX_DETOUR_GROUP_DEPTH && seen.insert(cur) {
+        if cur == forbidden {
+            return true;
+        }
+        match node_detours.get(cur) {
+            Some(next) => cur = next.as_str(),
+            None => return false,
+        }
+    }
+    false
+}
+
+struct DetourResolveCtx<'a> {
+    groups: &'a IndexMap<String, DetourGroup>,
+    policy_outbounds: &'a IndexMap<String, GroupDetourResolution>,
+    concrete_tags: &'a HashSet<String>,
+    node_detours: &'a IndexMap<String, String>,
+}
+
+fn resolve_detour_candidate(
+    ctx: &DetourResolveCtx<'_>,
+    member: &str,
+    self_tag: Option<&str>,
+    visited: &mut HashSet<String>,
+    depth: usize,
+) -> GroupDetourResolution {
+    if ctx.concrete_tags.contains(member) {
+        if let Some(st) = self_tag {
+            if st == member || detour_reaches_tag(member, st, ctx.node_detours) {
+                return GroupDetourResolution::Unresolved;
+            }
+        }
+        return GroupDetourResolution::Concrete(member.to_string());
+    }
+    if let Some(policy) = ctx.policy_outbounds.get(member) {
+        return policy.clone();
+    }
+    if ctx.groups.contains_key(member) {
+        return resolve_group_detour(ctx, member, self_tag, visited, depth + 1);
+    }
+    match member.to_ascii_lowercase().as_str() {
+        "direct" => GroupDetourResolution::Direct,
+        "block" | "reject" => GroupDetourResolution::Blocked,
+        _ => GroupDetourResolution::Unresolved,
+    }
+}
+
+fn resolve_group_detour(
+    ctx: &DetourResolveCtx<'_>,
+    target: &str,
+    self_tag: Option<&str>,
+    visited: &mut HashSet<String>,
+    depth: usize,
+) -> GroupDetourResolution {
+    if depth >= MAX_DETOUR_GROUP_DEPTH || !visited.insert(target.to_string()) {
+        return GroupDetourResolution::Unresolved;
+    }
+    let Some(group) = ctx.groups.get(target) else {
+        return GroupDetourResolution::Unresolved;
+    };
+    if let Some(ref def) = group.default {
+        if group.members.iter().any(|m| m == def) {
+            let res = resolve_detour_candidate(ctx, def, self_tag, visited, depth);
+            if res != GroupDetourResolution::Unresolved {
+                return res;
+            }
+        }
+    }
+    for (idx, member) in group.members.iter().enumerate() {
+        if group.default.as_ref() == Some(member) {
+            continue;
+        }
+        let res = resolve_detour_candidate(ctx, member, self_tag, visited, depth);
+        match res {
+            GroupDetourResolution::Concrete(tag) => return GroupDetourResolution::Concrete(tag),
+            GroupDetourResolution::Direct | GroupDetourResolution::Blocked => {
+                if group.is_selector && idx == 0 && group.default.is_none() {
+                    return res;
+                }
+            }
+            GroupDetourResolution::Unresolved => {}
+        }
+    }
+    GroupDetourResolution::Unresolved
+}
+
+fn unique_internal_tag(
+    base: &str,
+    concrete_tags: &HashSet<String>,
+    groups: &IndexMap<String, DetourGroup>,
+    policy_outbounds: &IndexMap<String, GroupDetourResolution>,
+) -> String {
+    if !concrete_tags.contains(base)
+        && !groups.contains_key(base)
+        && !policy_outbounds.contains_key(base)
+    {
+        return base.to_string();
+    }
+    let mut suffix = 1usize;
+    loop {
+        let candidate = format!("{base}_{suffix}");
+        if !concrete_tags.contains(&candidate)
+            && !groups.contains_key(&candidate)
+            && !policy_outbounds.contains_key(&candidate)
+        {
+            return candidate;
+        }
+        suffix += 1;
+    }
+}
+
+fn resolve_group_detours(
+    nodes: &mut [ParsedNode],
+    groups: &IndexMap<String, DetourGroup>,
+    policy_outbounds: &IndexMap<String, GroupDetourResolution>,
+) {
+    let mut concrete_tags = HashSet::with_capacity(nodes.len());
+    let mut node_detours: IndexMap<String, String> = IndexMap::new();
+    for node in nodes.iter() {
+        let tag = serde_json::from_str::<Value>(&node.metadata)
+            .ok()
+            .and_then(|v| {
+                v.get("sourceTag")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            });
+        if let Some(t) = tag {
+            concrete_tags.insert(t.clone());
+            if let Ok(Value::Object(obj)) = serde_json::from_str::<Value>(&node.outbound) {
+                if let Some(d) = obj
+                    .get("detour")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    node_detours.insert(t, d.to_string());
+                }
+            }
+        }
+    }
+
+    // `config_builder` and `chain_routing` treat literal `"direct"` as built-in direct.
+    // Remap any concrete node occupying `"direct"` to a non-colliding internal sourceTag,
+    // and ensure blocked `"direct"` policies never stay as literal `"direct"`.
+    let concrete_direct_alias = if concrete_tags.contains("direct") {
+        Some(unique_internal_tag(
+            "__locus_tag_direct",
+            &concrete_tags,
+            groups,
+            policy_outbounds,
+        ))
+    } else {
+        None
+    };
+    let blocked_direct_alias = unique_internal_tag(
+        "__locus_blocked_direct",
+        &concrete_tags,
+        groups,
+        policy_outbounds,
+    );
+
+    if let Some(ref alias) = concrete_direct_alias {
+        for node in nodes.iter_mut() {
+            if let Ok(Value::Object(mut meta)) = serde_json::from_str::<Value>(&node.metadata) {
+                if meta.get("sourceTag").and_then(Value::as_str) == Some("direct") {
+                    meta.insert("sourceTag".into(), Value::String(alias.clone()));
+                    node.metadata = Value::Object(meta).to_string();
+                }
+            }
+        }
+    }
+
+    for node in nodes.iter_mut() {
+        let raw_self_tag = serde_json::from_str::<Value>(&node.metadata)
+            .ok()
+            .and_then(|v| {
+                v.get("sourceTag")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .map(str::to_string)
+            });
+        let self_tag = match (&raw_self_tag, &concrete_direct_alias) {
+            (Some(t), Some(alias)) if t == alias => Some("direct".to_string()),
+            _ => raw_self_tag,
+        };
+        let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&node.outbound) else {
+            continue;
+        };
+        let Some(target) = obj
+            .get("detour")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+        else {
+            continue;
+        };
+        if concrete_tags.contains(&target) {
+            if target == "direct" {
+                if let Some(ref alias) = concrete_direct_alias {
+                    obj.insert("detour".into(), Value::String(alias.clone()));
+                    node.outbound = Value::Object(obj).to_string();
+                }
+            }
+            continue;
+        }
+        let resolution = if let Some(policy) = policy_outbounds.get(&target) {
+            policy.clone()
+        } else if groups.contains_key(&target) {
+            let ctx = DetourResolveCtx {
+                groups,
+                policy_outbounds,
+                concrete_tags: &concrete_tags,
+                node_detours: &node_detours,
+            };
+            let mut visited = HashSet::new();
+            resolve_group_detour(&ctx, &target, self_tag.as_deref(), &mut visited, 0)
+        } else if target.eq_ignore_ascii_case("direct") {
+            GroupDetourResolution::Direct
+        } else {
+            GroupDetourResolution::Unresolved
+        };
+        match resolution {
+            GroupDetourResolution::Concrete(resolved) => {
+                let emitted = if resolved == "direct" {
+                    concrete_direct_alias
+                        .clone()
+                        .unwrap_or_else(|| resolved.clone())
+                } else {
+                    resolved.clone()
+                };
+                obj.insert("detour".into(), Value::String(emitted));
+                node.outbound = Value::Object(obj).to_string();
+                if let Some(st) = self_tag {
+                    node_detours.insert(st, resolved);
+                }
+            }
+            GroupDetourResolution::Direct => {
+                obj.shift_remove("detour");
+                node.outbound = Value::Object(obj).to_string();
+                if let Some(st) = self_tag {
+                    node_detours.shift_remove(&st);
+                }
+            }
+            GroupDetourResolution::Blocked => {
+                if target == "direct" {
+                    obj.insert("detour".into(), Value::String(blocked_direct_alias.clone()));
+                    node.outbound = Value::Object(obj).to_string();
+                }
+            }
+            GroupDetourResolution::Unresolved => {
+                if target == "direct" {
+                    obj.insert("detour".into(), Value::String(blocked_direct_alias.clone()));
+                    node.outbound = Value::Object(obj).to_string();
+                }
+            }
+        }
+    }
 }
 
 fn opt_str(m: &Map<String, Value>, key: &str) -> String {
@@ -1982,5 +2729,504 @@ proxies:
         assert_eq!(y0["obfs"]["password"], "gpass3");
         assert_eq!(y0["obfs"]["min_packet_size"], 512);
         assert_eq!(y0["obfs"]["max_packet_size"], 1200);
+    }
+
+    #[test]
+    fn parses_wireguard_uri_clash_dialer_proxy_and_singbox_urltest_detour() {
+        let priv_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let pub_key = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        let priv_enc = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE%3D";
+        let pub_enc = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI%3D";
+
+        // 1. Sub-Store style wireguard:// URI with percent-encoded synthetic keys, reserved, CIDR & sourceTag
+        let wg_uri = format!(
+            "wireguard://{priv_enc}@198.51.100.10:500/?publickey={pub_enc}&reserved=1%2C2%2C3&allowed-ips=0.0.0.0%2F0&mtu=1280&address=172.16.0.2%2F32#WARP-1"
+        );
+        let uri_report = parse_report(&wg_uri).unwrap();
+        assert_eq!(uri_report.nodes.len(), 1);
+        assert_eq!(uri_report.skipped, 0);
+        assert_eq!(uri_report.nodes[0].name, "WARP-1");
+        let uri_meta: Value = serde_json::from_str(&uri_report.nodes[0].metadata).unwrap();
+        assert_eq!(uri_meta["sourceTag"], "WARP-1");
+        let wg_json: Value = serde_json::from_str(&uri_report.nodes[0].outbound).unwrap();
+        assert_eq!(wg_json["type"], "wireguard");
+        assert_eq!(wg_json["address"], serde_json::json!(["172.16.0.2/32"]));
+        assert_eq!(wg_json["mtu"], 1280);
+        assert_eq!(wg_json["peers"][0]["address"], "198.51.100.10");
+        assert_eq!(wg_json["peers"][0]["port"], 500);
+        assert_eq!(wg_json["peers"][0]["reserved"], serde_json::json!([1, 2, 3]));
+        assert_eq!(wg_json["peers"][0]["allowed_ips"], serde_json::json!(["0.0.0.0/0"]));
+
+        // 2. Clash/Mihomo YAML with CIDR ip ("172.16.0.2/32"), dialer-proxy -> proxy-groups url-test
+        let clash_yaml = format!(
+            r#"
+proxies:
+  - name: "HK-WARP-1"
+    type: wireguard
+    server: 198.51.100.10
+    port: 500
+    ip: 172.16.0.2/32
+    private-key: "{priv_key}"
+    public-key: "{pub_key}"
+    reserved: [1, 2, 3]
+    allowed-ips: ['0.0.0.0/0']
+    mtu: 1280
+  - name: "🇭🇰 香港22"
+    type: socks5
+    server: 203.0.113.10
+    port: 10801
+    username: u
+    password: p
+    dialer-proxy: "🇭🇰 香港-WARP"
+proxy-groups:
+  - name: "🇭🇰 香港-WARP"
+    type: url-test
+    proxies: ["🇭🇰 香港22", "HK-WARP-1"]
+"#
+        );
+        let clash_report = parse_report(&clash_yaml).unwrap();
+        assert_eq!(clash_report.nodes.len(), 2);
+        let cw: Value = serde_json::from_str(&clash_report.nodes[0].outbound).unwrap();
+        assert_eq!(cw["address"], serde_json::json!(["172.16.0.2/32"]));
+        let cw_meta: Value = serde_json::from_str(&clash_report.nodes[0].metadata).unwrap();
+        assert_eq!(cw_meta["sourceTag"], "HK-WARP-1");
+        let cs: Value = serde_json::from_str(&clash_report.nodes[1].outbound).unwrap();
+        assert_eq!(cs["type"], "socks");
+        // Must skip self ("🇭🇰 香港22") and pick "HK-WARP-1"
+        assert_eq!(cs["detour"], "HK-WARP-1");
+
+        // 3. sing-box JSON selector honors `default` before `outbounds[0]`
+        let sb_json = format!(
+            r#"{{
+          "outbounds": [
+            {{"type":"socks","tag":"🇭🇰 香港22","server":"203.0.113.10","server_port":10801,"version":"5","detour":"🇭🇰 香港-WARP"}},
+            {{"type":"selector","tag":"🇭🇰 香港-WARP","default":"HK-WARP-2","outbounds":["HK-WARP-1","HK-WARP-2"]}},
+            {{"type":"direct","tag":"direct"}}
+          ],
+          "endpoints": [
+            {{"type":"wireguard","tag":"HK-WARP-1","address":["172.16.0.2/32"],"private_key":"{priv_key}","mtu":1280,"peers":[{{"address":"198.51.100.11","port":500,"public_key":"{pub_key}","allowed_ips":["0.0.0.0/0"]}}]}},
+            {{"type":"wireguard","tag":"HK-WARP-2","address":["172.16.0.2/32"],"private_key":"{priv_key}","mtu":1280,"peers":[{{"address":"198.51.100.12","port":2408,"public_key":"{pub_key}","allowed_ips":["0.0.0.0/0"]}}]}}
+          ]
+        }}"#
+        );
+        let sb_report = parse_report(&sb_json).unwrap();
+        assert_eq!(sb_report.nodes.len(), 3);
+        let landing: Value = serde_json::from_str(&sb_report.nodes[0].outbound).unwrap();
+        assert_eq!(landing["detour"], "HK-WARP-2");
+
+        // 4. Negative & edge cases: URL-safe (-/_) unpadded key normalization, nested selector policies (block & direct), 2-hop cycle A->G[B,W] with B->A, bad CIDR/MTU/key, explicit empty/null allowed-ips, reject dialer-proxy
+        let raw_url_bytes = [0xfbu8; 32];
+        let urlsafe_unpadded_priv =
+            base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(raw_url_bytes);
+        let expected_std_priv = base64::engine::general_purpose::STANDARD.encode(raw_url_bytes);
+        assert!(urlsafe_unpadded_priv.contains('-') || urlsafe_unpadded_priv.contains('_'));
+        let norm_report = parse_report(&format!(
+            "wireguard://{urlsafe_unpadded_priv}@198.51.100.10:500/?publickey={pub_enc}&address=172.16.0.2/32#Norm"
+        ))
+        .unwrap();
+        let norm_json: Value = serde_json::from_str(&norm_report.nodes[0].outbound).unwrap();
+        assert_eq!(norm_json["private_key"], expected_std_priv);
+
+        let cycle_and_policy_sb = format!(
+            r#"{{
+          "outbounds": [
+            {{"type":"socks","tag":"A","server":"1.1.1.1","server_port":1080,"detour":"G"}},
+            {{"type":"socks","tag":"B","server":"2.2.2.2","server_port":1080,"detour":"A"}},
+            {{"type":"socks","tag":"C","server":"3.3.3.3","server_port":1080,"detour":"OUTER-BLK"}},
+            {{"type":"socks","tag":"D","server":"4.4.4.4","server_port":1080,"detour":"TOP-DIRECT"}},
+            {{"type":"socks","tag":"E","server":"5.5.5.5","server_port":1080,"detour":"REAL-DIRECT-SEL"}},
+            {{"type":"block","tag":"deny"}},
+            {{"type":"direct","tag":"go-direct"}},
+            {{"type":"selector","tag":"G","outbounds":["B","W"]}},
+            {{"type":"selector","tag":"OUTER-BLK","default":"INNER-BLK","outbounds":["INNER-BLK","W"]}},
+            {{"type":"selector","tag":"INNER-BLK","default":"deny","outbounds":["deny","W"]}},
+            {{"type":"selector","tag":"TOP-DIRECT","default":"go-direct","outbounds":["go-direct","W"]}},
+            {{"type":"selector","tag":"REAL-DIRECT-SEL","default":"DIRECT","outbounds":["DIRECT","W"]}}
+          ],
+          "endpoints": [
+            {{"type":"wireguard","tag":"W","address":["172.16.0.2/32"],"private_key":"{priv_key}","peers":[{{"address":"198.51.100.11","port":500,"public_key":"{pub_key}","allowed_ips":["0.0.0.0/0"]}}]}},
+            {{"type":"wireguard","tag":"DIRECT","address":["172.16.0.2/32"],"private_key":"{priv_key}","peers":[{{"address":"198.51.100.12","port":2408,"public_key":"{pub_key}","allowed_ips":["0.0.0.0/0"]}}]}}
+          ]
+        }}"#
+        );
+        let cb_report = parse_report(&cycle_and_policy_sb).unwrap();
+        let node_a: Value = serde_json::from_str(&cb_report.nodes[0].outbound).unwrap();
+        let node_c: Value = serde_json::from_str(&cb_report.nodes[2].outbound).unwrap();
+        let node_d: Value = serde_json::from_str(&cb_report.nodes[3].outbound).unwrap();
+        let node_e: Value = serde_json::from_str(&cb_report.nodes[4].outbound).unwrap();
+        assert_eq!(node_a["detour"], "W");
+        // Nested selector default=deny (type=block) must propagate Blocked and NOT fall back to W
+        assert_eq!(node_c["detour"], "OUTER-BLK");
+        // Top-level selector default=go-direct (type=direct) strips detour so config_builder builds clean direct outbound
+        assert!(node_d.get("detour").is_none());
+        // Concrete WireGuard endpoint literally tagged "DIRECT" must NOT be misclassified as direct policy
+        assert_eq!(node_e["detour"], "DIRECT");
+
+        // Verify config_builder honors Blocked (degrades C to block), Direct (keeps D as socks), and real "DIRECT" WireGuard endpoint (keeps E detouring to endpoint)
+        let cb_nodes: Vec<crate::models::Node> = cb_report
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| crate::models::Node {
+                id: (i + 1) as i64,
+                group_id: 1,
+                name: p.name.clone(),
+                outbound: p.outbound.clone(),
+                share_link: p.share_link.clone(),
+                ping: -1,
+                tx: 0,
+                rx: 0,
+                order: i as i32,
+                status: 0,
+                metadata: p.metadata.clone(),
+            })
+            .collect();
+        let mut settings = indexmap::IndexMap::new();
+        settings.insert("selectedNodeId".into(), "4".into());
+        settings.insert("selectedGroupId".into(), "1".into());
+        let app_data = crate::models::AppData {
+            nodes: cb_nodes,
+            groups: vec![crate::models::Group {
+                id: 1,
+                name: "g".into(),
+                subscription_url: String::new(),
+                enabled: true,
+                front_proxy: 0,
+                landing_proxy: 0,
+                order: 0,
+                user_info: String::new(),
+                updated_at: 0,
+                options: "{}".into(),
+            }],
+            rules: Vec::new(),
+            merges: Vec::new(),
+            settings,
+        };
+        let cfg_c: Value = serde_json::from_str(
+            &crate::config_builder::build_config(
+                &app_data,
+                crate::config_builder::Purpose::Test,
+                3,
+                "",
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(cfg_c["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == "node-3" && o["type"] == "block"));
+        let cfg_d: Value = serde_json::from_str(
+            &crate::config_builder::build_config(
+                &app_data,
+                crate::config_builder::Purpose::Test,
+                4,
+                "",
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(cfg_d["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == "node-4" && o["type"] == "socks" && o.get("detour").is_none()));
+        let cfg_e: Value = serde_json::from_str(
+            &crate::config_builder::build_config(
+                &app_data,
+                crate::config_builder::Purpose::Test,
+                5,
+                "",
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let ep_e = cfg_e["endpoints"].as_array().unwrap();
+        assert_eq!(ep_e.len(), 1);
+        assert_eq!(ep_e[0]["peers"][0]["address"], "198.51.100.12");
+        assert!(cfg_e["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == "node-5"
+                && o["type"] == "socks"
+                && o["detour"] == ep_e[0]["tag"]));
+
+        // Lowercase "direct" WireGuard endpoint and lowercase "direct" block policy must never bypass into built-in direct
+        let lower_direct_wg_sb = format!(
+            r#"{{
+          "outbounds": [
+            {{"type":"socks","tag":"L1","server":"6.6.6.6","server_port":1080,"detour":"SEL-LOWER"}},
+            {{"type":"selector","tag":"SEL-LOWER","default":"direct","outbounds":["direct","W"]}}
+          ],
+          "endpoints": [
+            {{"type":"wireguard","tag":"direct","address":["172.16.0.2/32"],"private_key":"{priv_key}","peers":[{{"address":"198.51.100.13","port":2408,"public_key":"{pub_key}","allowed_ips":["0.0.0.0/0"]}}]}},
+            {{"type":"wireguard","tag":"W","address":["172.16.0.2/32"],"private_key":"{priv_key}","peers":[{{"address":"198.51.100.11","port":500,"public_key":"{pub_key}","allowed_ips":["0.0.0.0/0"]}}]}}
+          ]
+        }}"#
+        );
+        let ld_report = parse_report(&lower_direct_wg_sb).unwrap();
+        let ld_nodes: Vec<crate::models::Node> = ld_report
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| crate::models::Node {
+                id: (i + 1) as i64,
+                group_id: 1,
+                name: p.name.clone(),
+                outbound: p.outbound.clone(),
+                share_link: p.share_link.clone(),
+                ping: -1,
+                tx: 0,
+                rx: 0,
+                order: i as i32,
+                status: 0,
+                metadata: p.metadata.clone(),
+            })
+            .collect();
+        let ld_data = crate::models::AppData {
+            nodes: ld_nodes,
+            groups: app_data.groups.clone(),
+            rules: Vec::new(),
+            merges: Vec::new(),
+            settings: app_data.settings.clone(),
+        };
+        let cfg_ld: Value = serde_json::from_str(
+            &crate::config_builder::build_config(
+                &ld_data,
+                crate::config_builder::Purpose::Test,
+                1,
+                "",
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let ep_ld = cfg_ld["endpoints"].as_array().unwrap();
+        assert_eq!(ep_ld.len(), 1);
+        assert_eq!(ep_ld[0]["peers"][0]["address"], "198.51.100.13");
+        assert!(cfg_ld["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == "node-1"
+                && o["type"] == "socks"
+                && o["detour"] == ep_ld[0]["tag"]));
+
+        let lower_direct_block_sb = r#"{
+          "outbounds": [
+            {"type":"socks","tag":"L2","server":"7.7.7.7","server_port":1080,"detour":"direct"},
+            {"type":"block","tag":"direct"}
+          ]
+        }"#;
+        let ldb_report = parse_report(lower_direct_block_sb).unwrap();
+        let ldb_nodes: Vec<crate::models::Node> = ldb_report
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| crate::models::Node {
+                id: (i + 1) as i64,
+                group_id: 1,
+                name: p.name.clone(),
+                outbound: p.outbound.clone(),
+                share_link: p.share_link.clone(),
+                ping: -1,
+                tx: 0,
+                rx: 0,
+                order: i as i32,
+                status: 0,
+                metadata: p.metadata.clone(),
+            })
+            .collect();
+        let ldb_data = crate::models::AppData {
+            nodes: ldb_nodes,
+            groups: app_data.groups.clone(),
+            rules: Vec::new(),
+            merges: Vec::new(),
+            settings: app_data.settings.clone(),
+        };
+        let cfg_ldb: Value = serde_json::from_str(
+            &crate::config_builder::build_config(
+                &ldb_data,
+                crate::config_builder::Purpose::Test,
+                1,
+                "",
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(cfg_ldb["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == "node-1" && o["type"] == "block"));
+
+        // Groupless Clash YAML: concrete WG named "direct" referenced by dialer-proxy: direct, plus undeclared dialer-proxy: DIRECT
+        let groupless_yaml = format!(
+            r#"
+proxies:
+  - name: "direct"
+    type: wireguard
+    server: 198.51.100.14
+    port: 500
+    ip: 172.16.0.2/32
+    private-key: "{priv_key}"
+    public-key: "{pub_key}"
+  - name: "Y1"
+    type: socks5
+    server: 203.0.113.10
+    port: 10801
+    dialer-proxy: "direct"
+  - name: "Y2"
+    type: socks5
+    server: 203.0.113.11
+    port: 10802
+    dialer-proxy: "DIRECT"
+"#
+        );
+        let gy_report = parse_report(&groupless_yaml).unwrap();
+        let gy_nodes: Vec<crate::models::Node> = gy_report
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| crate::models::Node {
+                id: (i + 1) as i64,
+                group_id: 1,
+                name: p.name.clone(),
+                outbound: p.outbound.clone(),
+                share_link: p.share_link.clone(),
+                ping: -1,
+                tx: 0,
+                rx: 0,
+                order: i as i32,
+                status: 0,
+                metadata: p.metadata.clone(),
+            })
+            .collect();
+        let gy_data = crate::models::AppData {
+            nodes: gy_nodes,
+            groups: app_data.groups.clone(),
+            rules: Vec::new(),
+            merges: Vec::new(),
+            settings: app_data.settings.clone(),
+        };
+        let cfg_y1: Value = serde_json::from_str(
+            &crate::config_builder::build_config(
+                &gy_data,
+                crate::config_builder::Purpose::Test,
+                2,
+                "",
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let ep_y1 = cfg_y1["endpoints"].as_array().unwrap();
+        assert_eq!(ep_y1.len(), 1);
+        assert_eq!(ep_y1[0]["peers"][0]["address"], "198.51.100.14");
+        assert!(cfg_y1["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == "node-2"
+                && o["type"] == "socks"
+                && o["detour"] == ep_y1[0]["tag"]));
+        let cfg_y2: Value = serde_json::from_str(
+            &crate::config_builder::build_config(
+                &gy_data,
+                crate::config_builder::Purpose::Test,
+                3,
+                "",
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        assert!(cfg_y2["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == "node-3" && o["type"] == "socks" && o.get("detour").is_none()));
+
+        // URI list: WG #direct referenced by WG ?detour=direct
+        let uri_list = format!(
+            "wireguard://{priv_enc}@198.51.100.15:500/?publickey={pub_enc}&address=172.16.0.2/32#direct\n\
+             wireguard://{priv_enc}@198.51.100.16:2408/?publickey={pub_enc}&address=172.16.0.3/32&detour=direct#hop2"
+        );
+        let ul_report = parse_report(&uri_list).unwrap();
+        let ul_nodes: Vec<crate::models::Node> = ul_report
+            .nodes
+            .iter()
+            .enumerate()
+            .map(|(i, p)| crate::models::Node {
+                id: (i + 1) as i64,
+                group_id: 1,
+                name: p.name.clone(),
+                outbound: p.outbound.clone(),
+                share_link: p.share_link.clone(),
+                ping: -1,
+                tx: 0,
+                rx: 0,
+                order: i as i32,
+                status: 0,
+                metadata: p.metadata.clone(),
+            })
+            .collect();
+        let ul_data = crate::models::AppData {
+            nodes: ul_nodes,
+            groups: app_data.groups.clone(),
+            rules: Vec::new(),
+            merges: Vec::new(),
+            settings: app_data.settings.clone(),
+        };
+        let cfg_hop2: Value = serde_json::from_str(
+            &crate::config_builder::build_config(
+                &ul_data,
+                crate::config_builder::Purpose::Test,
+                2,
+                "",
+                None,
+            )
+            .unwrap(),
+        )
+        .unwrap();
+        let eps_ul = cfg_hop2["endpoints"].as_array().unwrap();
+        assert_eq!(eps_ul.len(), 2);
+        let hop2_ep = eps_ul.iter().find(|e| e["tag"] == "node-2").unwrap();
+        let front_ep = eps_ul
+            .iter()
+            .find(|e| e["tag"] == hop2_ep["detour"])
+            .unwrap();
+        assert_eq!(front_ep["peers"][0]["address"], "198.51.100.15");
+
+        assert!(parse_report(&format!(
+            "wireguard://{priv_enc}@198.51.100.10:500/?publickey={pub_enc}&address=172.16.0.2/99#bad-cidr"
+        ))
+        .is_err());
+        assert!(parse_report(&format!(
+            "wireguard://{priv_enc}@198.51.100.10:500/?publickey={pub_enc}&address=172.16.0.2/32&mtu=99999#bad-mtu"
+        ))
+        .is_err());
+        assert!(parse_report(&format!(
+            "wireguard://{priv_enc}@198.51.100.10:500/?publickey={pub_enc}&address=172.16.0.2/32&allowed-ips=#empty-allowed"
+        ))
+        .is_err());
+        assert!(parse_report(&format!(
+            "proxies:\n  - name: null-allowed\n    type: wireguard\n    server: 198.51.100.10\n    port: 500\n    ip: 172.16.0.2/32\n    private-key: \"{priv_key}\"\n    public-key: \"{pub_key}\"\n    allowed-ips:\n"
+        ))
+        .is_err());
+        assert!(parse_report(&format!(
+            "wireguard://not-a-32b-key@198.51.100.10:500/?publickey={pub_enc}&address=172.16.0.2/32#bad-key"
+        ))
+        .is_err());
+        assert!(parse_report(
+            "proxies:\n  - name: blocked\n    type: socks5\n    server: 1.2.3.4\n    port: 1080\n    dialer-proxy: REJECT\n"
+        )
+        .is_err());
     }
 }

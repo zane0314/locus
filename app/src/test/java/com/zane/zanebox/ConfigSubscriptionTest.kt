@@ -149,4 +149,94 @@ class ConfigSubscriptionTest {
         assertEquals(1,SubscriptionParser.parse("trojan://pw@example.com:443#ok\nunsupported://x@example.com:443").size)
         try { SubscriptionParser.parse("unsupported://x@example.com:443"); fail("must reject empty result") } catch (_: IllegalArgumentException) {} catch (_: IllegalStateException) {}
     }
+
+    @Test fun wireGuardWarpChainsAndDefaultSingBoxUserAgent() = runBlocking {
+        val privKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
+        val pubKey = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI="
+        val server = MockWebServer()
+        server.enqueue(MockResponse().setBody("""{"outbounds":[{"tag":"🇭🇰 香港22","type":"socks","server":"203.0.113.10","server_port":10801,"version":"5","username":"u","password":"p","detour":"WARP-1"}],"endpoints":[{"system":false,"mtu":1280,"tag":"WARP-1","type":"wireguard","address":["172.16.0.2/32"],"private_key":"$privKey","peers":[{"address":"198.51.100.10","port":500,"public_key":"$pubKey","allowed_ips":["0.0.0.0/0"],"reserved":[1,2,3]}]}]}"""))
+        server.enqueue(MockResponse().setBody("trojan://pw@example.com:443#custom"))
+        server.enqueue(MockResponse().setBody("ok"))
+        server.start()
+        try {
+            val base = server.url("/").toString().removeSuffix("/")
+            val fetched = SubscriptionClient.fetch("$base/download/warp-std", SubscriptionClient.subscriptionUserAgent)
+            val subReq = server.takeRequest()
+            assertTrue("subscription UA should advertise sing-box: ${subReq.getHeader("User-Agent")}", subReq.getHeader("User-Agent").orEmpty().contains("sing-box"))
+            SubscriptionClient.fetch("$base/custom", userAgent = "CustomUA/1.0")
+            assertEquals("CustomUA/1.0", server.takeRequest().getHeader("User-Agent"))
+            SubscriptionClient.fetch("$base/generic")
+            val genericUa = server.takeRequest().getHeader("User-Agent").orEmpty()
+            assertTrue("generic UA should identify Locus: $genericUa", genericUa.startsWith("Locus/"))
+            assertFalse("generic UA should not leak sing-box to non-subscription requests", genericUa.contains("sing-box"))
+
+            val parsed = SubscriptionParser.parse(fetched.body)
+            assertEquals(2, parsed.size)
+            val nodes = parsed.mapIndexed { idx, p -> Node(idx + 1L, 1L, p.name, p.outbound, p.shareLink, metadata = p.metadata) }
+            val data = AppData(nodes = nodes, groups = listOf(Group(1L, "warp")), settings = mapOf("selectedNodeId" to "1", "selectedGroupId" to "1"))
+            val testCfg = JSONObject(ConfigBuilder.build(data, Purpose.TEST, 1L))
+            val outbounds = testCfg.getJSONArray("outbounds")
+            val hk = (0 until outbounds.length()).map { outbounds.getJSONObject(it) }.first { it.getString("tag") == "node-1" }
+            assertEquals("socks", hk.getString("type"))
+            val detourTag = hk.getString("detour")
+            val eps = testCfg.getJSONArray("endpoints")
+            assertEquals(1, eps.length())
+            assertEquals(detourTag, eps.getJSONObject(0).getString("tag"))
+            assertEquals("wireguard", eps.getJSONObject(0).getString("type"))
+            assertEquals("198.51.100.10", eps.getJSONObject(0).getJSONArray("peers").getJSONObject(0).getString("address"))
+        } finally {
+            server.shutdown()
+        }
+
+        // Clash YAML with CIDR ip and dialer-proxy -> proxy-group also builds valid WireGuard endpoint + detour
+        val clashYaml = """
+proxies:
+  - name: "WARP-1"
+    type: wireguard
+    server: 198.51.100.11
+    port: 500
+    ip: 172.16.0.2/32
+    private-key: "$privKey"
+    public-key: "$pubKey"
+    reserved: [1, 2, 3]
+    mtu: 1280
+  - name: "🇭🇰 香港22"
+    type: socks5
+    server: 203.0.113.10
+    port: 10801
+    username: u
+    password: p
+    dialer-proxy: "🇭🇰 香港-WARP"
+proxy-groups:
+  - name: "🇭🇰 香港-WARP"
+    type: url-test
+    proxies: ["WARP-1"]
+""".trimIndent()
+        val clashParsed = SubscriptionParser.parse(clashYaml)
+        val clashNodes = clashParsed.mapIndexed { idx, p -> Node(idx + 10L, 2L, p.name, p.outbound, p.shareLink, metadata = p.metadata) }
+        val clashData = AppData(nodes = clashNodes, groups = listOf(Group(2L, "warp-yaml")), settings = mapOf("selectedNodeId" to "11", "selectedGroupId" to "2"))
+        val clashTestCfg = JSONObject(ConfigBuilder.build(clashData, Purpose.TEST, 11L))
+        val clashEps = clashTestCfg.getJSONArray("endpoints")
+        assertEquals(1, clashEps.length())
+        assertEquals("172.16.0.2/32", clashEps.getJSONObject(0).getJSONArray("address").getString(0))
+        val clashOuts = clashTestCfg.getJSONArray("outbounds")
+        val clashLanding = (0 until clashOuts.length()).map { clashOuts.getJSONObject(it) }.first { it.getString("tag") == "node-11" }
+        assertEquals("socks", clashLanding.getString("type"))
+        assertEquals(clashEps.getJSONObject(0).getString("tag"), clashLanding.getString("detour"))
+
+        // Modern WireGuard editor in-place round-trip preserves allowed_ips, system & second peer
+        val modernWg = """{"type":"wireguard","system":false,"address":["172.16.0.2/32"],"private_key":"$privKey","mtu":1280,"peers":[{"address":"198.51.100.10","port":500,"public_key":"$pubKey","allowed_ips":["0.0.0.0/0"],"reserved":[1,2,3]},{"address":"198.51.100.12","port":2408,"public_key":"$pubKey","allowed_ips":["10.0.0.0/8"]}]}"""
+        assertEquals("198.51.100.10", com.zane.zanebox.ui.nodeField(modernWg, "server"))
+        assertEquals("500", com.zane.zanebox.ui.nodeField(modernWg, "server_port"))
+        assertEquals("172.16.0.2/32", com.zane.zanebox.ui.nodeField(modernWg, "local_address"))
+        assertEquals(pubKey, com.zane.zanebox.ui.nodeField(modernWg, "peer_public_key"))
+        assertEquals("[1,2,3]", com.zane.zanebox.ui.nodeField(modernWg, "reserved"))
+        val edited = com.zane.zanebox.ui.updateNodeField(modernWg, "server", "198.51.100.11", "text")
+        val editedJson = JSONObject(edited)
+        assertFalse(editedJson.getBoolean("system"))
+        assertEquals(2, editedJson.getJSONArray("peers").length())
+        assertEquals("198.51.100.11", editedJson.getJSONArray("peers").getJSONObject(0).getString("address"))
+        assertEquals("0.0.0.0/0", editedJson.getJSONArray("peers").getJSONObject(0).getJSONArray("allowed_ips").getString(0))
+        assertEquals("198.51.100.12", editedJson.getJSONArray("peers").getJSONObject(1).getString("address"))
+    }
 }

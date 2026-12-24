@@ -109,4 +109,43 @@ class SubscriptionUpdateTest {
         val pending=automatic.copy(options="""{"autoUpdate":true,"autoUpdateDelay":60,"subscriptionRuntime":{"state":"apply-error","nextAttempt":9000}}""")
         assertEquals(9000L,SubscriptionPlan.nextAt(pending))
     }
+    @Test fun deduplicationRemapsDetourAliasesAndDetourMigrationPreservesNodeId() {
+        val wg="""{"type":"wireguard","address":["172.16.0.2/32"],"private_key":"AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=","peers":[{"address":"198.51.100.10","port":500,"public_key":"AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=","allowed_ips":["0.0.0.0/0"]}]}"""
+        val landingWithTw="""{"type":"socks","server":"203.0.113.10","server_port":10801,"version":"5","username":"u","password":"p","detour":"TW-WARP-1"}"""
+        val deduped=SubscriptionOptions.parse("""{"deduplication":true}""").select(
+            listOf(
+                ParsedNode("HK-WARP-1",wg,metadata="""{"sourceTag":"HK-WARP-1"}"""),
+                ParsedNode("TW-WARP-1",wg,metadata="""{"sourceTag":"TW-WARP-1"}"""),
+                ParsedNode("HK22",landingWithTw,metadata="""{"sourceTag":"HK22"}"""),
+            )
+        )
+        assertEquals(2,deduped.size)
+        assertEquals("HK-WARP-1",JSONObject(deduped.last().outbound).getString("detour"))
+
+        // Tagless first duplicate receives sourceTag from dropped second duplicate so detour stays intact
+        val taglessDeduped=SubscriptionOptions.parse("""{"deduplication":true}""").select(
+            listOf(
+                ParsedNode("198.51.100.10",wg,metadata="{}"),
+                ParsedNode("TW-WARP-1",wg,metadata="""{"sourceTag":"TW-WARP-1"}"""),
+                ParsedNode("HK22",landingWithTw,metadata="""{"sourceTag":"HK22"}"""),
+            )
+        )
+        assertEquals(2,taglessDeduped.size)
+        assertEquals("TW-WARP-1",JSONObject(taglessDeduped.first().metadata).getString("sourceTag"))
+        assertEquals("TW-WARP-1",JSONObject(taglessDeduped.last().outbound).getString("detour"))
+
+        val oldLanding="""{"type":"socks","server":"203.0.113.10","server_port":10801,"version":"5","username":"u","password":"p"}"""
+        val initial=AppData(
+            nodes=listOf(Node(10,1,"HK22",oldLanding,ping=88,tx=123)),
+            groups=listOf(group),
+            settings=mapOf("selectedNodeId" to "10","smart.ai.target" to "node:10"),
+        )
+        val started=SubscriptionUpdater.begin(initial,group,"migrate-detour",1000)
+        val updated=SubscriptionUpdater.apply(started,started.groups.single(),deduped,"",2000) { 99 }
+        val hk=updated.nodes.first { it.name=="HK22" }
+        assertEquals("添加或切换 detour 时唯一落地节点应保留原 ID",10L,hk.id)
+        assertEquals(10L,updated.selectedNodeId)
+        assertEquals("node:10",updated.setting("smart.ai.target"))
+        assertEquals("HK-WARP-1",JSONObject(hk.outbound).getString("detour"))
+    }
 }

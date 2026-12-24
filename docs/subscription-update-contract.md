@@ -6,7 +6,7 @@
 
 - `autoUpdate=false`、`autoUpdateDelay=1440`，间隔为分钟。原SubscriptionBean.initializeDefault与SubscriptionUpdater.smali:575-708；原同样使用OneTimeWorkRequest。
 - `updateWhenConnectedOnly=false`；启用后当前实现要求真实代理state=2；后台断开延期5分钟，连接边沿立即补偿已到期组，普通自动更新可在代理断开、应用UI关闭时执行。
-- `customUserAgent=""` 使用默认zanebox/1.0.0，否则完整单行ASCII UA应用于请求及各跳重定向；禁止CR/LF和超过1024字符。
+- `customUserAgent=""` 使用默认 `Locus/<versionName> (sing-box)`，否则完整单行ASCII UA应用于请求及各跳重定向；禁止CR/LF和超过1024字符。
 - `filterMode=0`关闭；1保留节点显示名正则find匹配、2排除find匹配；regex空不筛选。原RawUpdater.smali:2640-2815同为Pattern.matcher(displayName).find。正则编译错误或结果为空拒绝整次节点提交，保留旧数据。
 - `deduplication=false`；启用后按canonical outbound身份去重，保留第一条，显示名不参与。
 - `forceResolve=false`；启用后在更新阶段使用非VPN底层Network.getAllByName（无可用底层网时系统DNS）解析server和WireGuard peers，保留TLS SNI。优先/限制地址族遵循ipv6及dnsStrategyServer/domainStrategy；没有允许族或解析失败保留域名并写metadata.subscriptionResolveError；用户取消则不提交。四条节点批次界限，已成功主机结果缓存。原GroupUpdater.forceResolve与rewriteAddress确为实际改写IP/SNI，不只是运行时配置标记。

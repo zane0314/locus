@@ -155,12 +155,50 @@ impl SubscriptionOptions {
             }
         }
         let selected = if self.deduplication {
-            let mut seen = HashSet::new();
-            let mut deduped = Vec::with_capacity(filtered.len());
+            let mut kept_by_key: HashMap<String, (usize, String)> = HashMap::new();
+            let mut alias_map: HashMap<String, String> = HashMap::new();
+            let mut deduped: Vec<ParsedNode> = Vec::with_capacity(filtered.len());
             for n in filtered {
                 let key = node_identity_key(&n.outbound)?;
-                if seen.insert(key) {
+                let tag = parse_obj(&n.metadata)
+                    .ok()
+                    .and_then(|m| {
+                        m.get("sourceTag")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string)
+                    });
+                if let Some((kept_idx, kept_tag)) = kept_by_key.get_mut(&key) {
+                    if let Some(dropped_tag) = tag {
+                        if kept_tag.is_empty() {
+                            if let Ok(mut meta) = parse_obj(&deduped[*kept_idx].metadata) {
+                                meta.insert("sourceTag".into(), Value::String(dropped_tag.clone()));
+                                deduped[*kept_idx].metadata = Value::Object(meta).to_string();
+                            }
+                            *kept_tag = dropped_tag;
+                        } else if dropped_tag != *kept_tag {
+                            alias_map.insert(dropped_tag, kept_tag.clone());
+                        }
+                    }
+                } else {
+                    let idx = deduped.len();
+                    kept_by_key.insert(key, (idx, tag.unwrap_or_default()));
                     deduped.push(n);
+                }
+            }
+            if !alias_map.is_empty() {
+                for n in &mut deduped {
+                    if let Ok(mut obj) = parse_obj(&n.outbound) {
+                        if let Some(target) = obj
+                            .get("detour")
+                            .and_then(Value::as_str)
+                            .and_then(|d| alias_map.get(d))
+                            .cloned()
+                        {
+                            obj.insert("detour".into(), Value::String(target));
+                            n.outbound = Value::Object(obj).to_string();
+                        }
+                    }
                 }
             }
             deduped
@@ -565,8 +603,28 @@ pub fn subscription_apply(
         node_identity_key(outbound).unwrap_or_default()
     };
 
+    let base_ident_without_detour = |outbound: &str| -> Option<String> {
+        let mut obj = parse_obj(outbound).ok()?;
+        obj.shift_remove("detour");
+        node_identity_key(&Value::Object(obj).to_string()).ok()
+    };
+
+    let mut prev_base_counts: HashMap<String, usize> = HashMap::new();
+    for n in &previous {
+        if let Some(bk) = base_ident_without_detour(&n.outbound) {
+            *prev_base_counts.entry(bk).or_insert(0) += 1;
+        }
+    }
+    let mut incoming_base_counts: HashMap<String, usize> = HashMap::new();
+    for inc in parsed {
+        if let Some(bk) = base_ident_without_detour(&inc.outbound) {
+            *incoming_base_counts.entry(bk).or_insert(0) += 1;
+        }
+    }
+
     let mut identities: HashMap<String, VecDeque<Node>> = HashMap::new();
     let mut links: HashMap<String, VecDeque<Node>> = HashMap::new();
+    let mut unique_base: HashMap<String, VecDeque<Node>> = HashMap::new();
     for n in &previous {
         identities
             .entry(node_ident(&n.outbound, &n.metadata))
@@ -577,6 +635,13 @@ pub fn subscription_apply(
                 .entry(n.share_link.clone())
                 .or_default()
                 .push_back(n.clone());
+        }
+        if let Some(bk) = base_ident_without_detour(&n.outbound) {
+            if prev_base_counts.get(&bk).copied() == Some(1)
+                && incoming_base_counts.get(&bk).copied() == Some(1)
+            {
+                unique_base.entry(bk).or_default().push_back(n.clone());
+            }
         }
     }
 
@@ -612,8 +677,14 @@ pub fn subscription_apply(
     let mut fresh = Vec::with_capacity(parsed.len());
     for incoming in parsed {
         let key = node_ident(&incoming.outbound, &incoming.metadata);
+        let base_key = base_ident_without_detour(&incoming.outbound);
         let matched = take(identities.get_mut(&key), &mut remaining)
-            .or_else(|| take(links.get_mut(&incoming.share_link), &mut remaining));
+            .or_else(|| take(links.get_mut(&incoming.share_link), &mut remaining))
+            .or_else(|| {
+                base_key
+                    .as_deref()
+                    .and_then(|bk| take(unique_base.get_mut(bk), &mut remaining))
+            });
         let mut meta = match &matched {
             Some(m) => parse_obj(&m.metadata).unwrap_or_default(),
             None => Map::new(),
