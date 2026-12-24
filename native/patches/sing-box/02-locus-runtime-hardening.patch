@@ -223,7 +223,7 @@ index 819ae49..bb13935
  		return cmp.Compare(a.offset, b.offset)
  	})
 @@ -318,7 +339,7 @@ func QUICClientHello(ctx context.Context, metadata *adapter.InboundContext, pack
- 	if domain := M.ParseSocksaddrHostPort(fingerprint.ServerName, 0).Fqdn; domain != "" && (domain != metadata.ECHPublicName || !slices.Contains(fingerprint.Extensions, extensionEncryptedClientHello)) {
+ 	if domain := M.ParseSocksaddrHostPort(fingerprint.ServerName, 0).Fqdn; domain != "" {
  		metadata.Domain = domain
  	}
 -	for metadata.Client == "" {
@@ -1380,7 +1380,7 @@ new mode 100755
 index c5f4f94..d280c06
 --- a/transport/v2raywebsocket/client.go
 +++ b/transport/v2raywebsocket/client.go
-@@ -87,6 +87,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
+@@ -94,6 +94,7 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
  }
  
  func (c *Client) upgrade(ctx context.Context, conn net.Conn, requestURL *url.URL, headers http.Header) (*WebsocketConn, error) {
