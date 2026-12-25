@@ -30,9 +30,31 @@ type ClientBind struct {
 	bindAccess          sync.Mutex
 	connAccess          sync.Mutex
 	conn                atomic.Pointer[wireConn]
+	connReady           chan struct{}
+	readFailures        atomic.Int32
 	done                chan struct{}
 	destination         M.Socksaddr
 	reserved            [3]uint8
+}
+
+const (
+	clientBindRetryBase = time.Second
+	clientBindRetryMax  = 30 * time.Second
+)
+
+func clientBindBackoff(failures int32) time.Duration {
+	if failures <= 1 {
+		return clientBindRetryBase
+	}
+	shift := failures - 1
+	if shift > 5 {
+		shift = 5
+	}
+	delay := clientBindRetryBase << shift
+	if delay > clientBindRetryMax {
+		return clientBindRetryMax
+	}
+	return delay
 }
 
 func NewClientBind(ctx context.Context, logger logger.Logger, dialer N.Dialer, destination M.Socksaddr, reserved [3]uint8) *ClientBind {
@@ -41,6 +63,7 @@ func NewClientBind(ctx context.Context, logger logger.Logger, dialer N.Dialer, d
 		logger:              logger,
 		dialer:              dialer,
 		reservedForEndpoint: make(map[netip.AddrPort][3]uint8),
+		connReady:           make(chan struct{}, 1),
 		done:                make(chan struct{}),
 		destination:         destination,
 		reserved:            reserved,
@@ -91,7 +114,43 @@ func (c *ClientBind) connect() (*wireConn, error) {
 		done:       make(chan struct{}),
 	}
 	c.conn.Store(serverConn)
+	c.notifyConnReady()
 	return serverConn, nil
+}
+
+func (c *ClientBind) currentConn() *wireConn {
+	serverConn := c.conn.Load()
+	if serverConn == nil {
+		return nil
+	}
+	select {
+	case <-serverConn.done:
+		return nil
+	default:
+		return serverConn
+	}
+}
+
+func (c *ClientBind) notifyConnReady() {
+	c.bindAccess.Lock()
+	ch := c.connReady
+	c.bindAccess.Unlock()
+	if ch == nil {
+		return
+	}
+	select {
+	case ch <- struct{}{}:
+	default:
+	}
+}
+
+func (c *ClientBind) channels() (<-chan struct{}, <-chan struct{}) {
+	c.bindAccess.Lock()
+	defer c.bindAccess.Unlock()
+	if c.connReady == nil {
+		c.connReady = make(chan struct{}, 1)
+	}
+	return c.done, c.connReady
 }
 
 func (c *ClientBind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint16, err error) {
@@ -105,37 +164,50 @@ func (c *ClientBind) Open(port uint16) (fns []conn.ReceiveFunc, actualPort uint1
 		c.done = make(chan struct{})
 	default:
 	}
+	if c.connReady == nil {
+		c.connReady = make(chan struct{}, 1)
+	}
+	c.readFailures.Store(0)
 	c.bindCtx, c.bindDone = context.WithCancel(c.ctx)
 	return []conn.ReceiveFunc{c.receive}, 0, nil
 }
 
 func (c *ClientBind) receive(packets [][]byte, sizes []int, eps []conn.Endpoint) (count int, err error) {
-	udpConn, err := c.connect()
-	if err != nil {
+	done, ready := c.channels()
+	udpConn := c.currentConn()
+	if udpConn == nil {
 		select {
-		case <-c.doneChannel():
-			return
-		default:
+		case <-done:
+			return 0, net.ErrClosed
+		case <-ready:
 		}
-		c.logger.Error(E.Cause(err, "connect to server"))
-		err = nil
-		select {
-		case <-c.done:
-		case <-time.After(time.Second):
+		udpConn = c.currentConn()
+		if udpConn == nil {
+			return 0, nil
 		}
-		return
 	}
 	n, addr, err := udpConn.ReadFrom(packets[0])
 	if err != nil {
 		udpConn.Close()
+		c.conn.CompareAndSwap(udpConn, nil)
 		select {
-		case <-c.doneChannel():
+		case <-done:
+			return 0, net.ErrClosed
 		default:
 			c.logger.Error(E.Cause(err, "read packet"))
 			err = nil
 		}
-		return
+		delay := clientBindBackoff(c.readFailures.Add(1))
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-done:
+			return 0, net.ErrClosed
+		case <-timer.C:
+		}
+		return 0, nil
 	}
+	c.readFailures.Store(0)
 	sizes[0] = n
 	if n > 3 {
 		b := packets[0]
@@ -178,7 +250,13 @@ func (c *ClientBind) SetMark(mark uint32) error {
 func (c *ClientBind) Send(bufs [][]byte, ep conn.Endpoint, offset int) error {
 	udpConn, err := c.connect()
 	if err != nil {
-		time.Sleep(time.Second)
+		done, _ := c.channels()
+		timer := time.NewTimer(clientBindRetryBase)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+		}
 		return err
 	}
 	destination := netip.AddrPort(ep.(remoteEndpoint))
@@ -198,6 +276,7 @@ func (c *ClientBind) Send(bufs [][]byte, ep conn.Endpoint, offset int) error {
 		_, err = udpConn.WriteTo(buf, M.SocksaddrFromNetIP(destination).UDPAddr())
 		if err != nil {
 			udpConn.Close()
+			c.conn.CompareAndSwap(udpConn, nil)
 			return err
 		}
 	}

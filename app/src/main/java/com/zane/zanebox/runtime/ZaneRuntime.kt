@@ -158,8 +158,11 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
     private val ready=CompletableDeferred<Unit>()
     private val visibleClients=ConcurrentHashMap<String,Long>()
     private val samplerWake=Channel<Unit>(Channel.CONFLATED)
+    private val chainTestsWake=Channel<Unit>(Channel.CONFLATED)
     private var sampler:Job?=null
     private var chainTests:Job?=null
+    @Volatile private var latestSelections:JSONObject=JSONObject()
+    private val selectionEpoch=java.util.concurrent.atomic.AtomicLong()
     private class FixedRoundSupersededException : Exception("fixed smart node test superseded")
     private class FixedNodeSchedule(val wake:Channel<Unit> = Channel(Channel.CONFLATED)) {
         @Volatile var deferred:Boolean=false
@@ -190,6 +193,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
     @Volatile private var managedUrlTestGroups:Set<String> = emptySet()
     private val lastLoggedRoundSeq=ConcurrentHashMap<String,Long>()
     private var autoTestJob:Job?=null
+    @Volatile private var deferredNetworkRefresh=false
     private val networkRefresh=NetworkRefreshCoordinator(scope,lock=testStateLock) { epoch -> refreshSmartLatencyOnNetworkChange(epoch) }
     private val subscriptionAlarm by lazy { PendingIntent.getBroadcast(this,2,Intent("$packageName.SUBSCRIPTION_UPDATE").setPackage(packageName).addFlags(Intent.FLAG_RECEIVER_FOREGROUND),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE) }
     private val autoTestAlarm by lazy { PendingIntent.getBroadcast(this,3,Intent("$packageName.AUTO_TEST").setPackage(packageName).addFlags(Intent.FLAG_RECEIVER_FOREGROUND),PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE) }
@@ -219,11 +223,25 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
             if(intent.action==Intent.ACTION_SCREEN_ON && current.get().connectionState==RuntimeState.CONNECTED) {
                 samplerWake.trySend(Unit)
                 dispatch("wakeReset","")
-                afterReady {onScreenOnAutoTest()}
+                afterReady {
+                    access.withLock {syncIdle()}
+                    onScreenOnAutoTest()
+                }
+            }
+            if(intent.action==Intent.ACTION_SCREEN_OFF) {
+                cancelAutoTestAlarm()
+                afterReady {access.withLock {syncIdle()}}
             }
             if(intent.action=="$packageName.AUTO_TEST")onAutoTestAlarm()
             if(intent.action=="$packageName.SUBSCRIPTION_UPDATE")afterReady {checkSubscriptionUpdates()}
-            if(intent.action==android.os.PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)afterReady {access.withLock {syncIdle()}}
+            if(intent.action==android.os.PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)afterReady {
+                access.withLock {syncIdle()}
+                if(SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode)) {
+                    onScreenOnAutoTest()
+                } else {
+                    cancelAutoTestAlarm()
+                }
+            }
         }
     }
     private val traffic=RuntimeTraffic({store.snapshot()}) {store.putSetting("trafficData",it)}
@@ -269,7 +287,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
                 }
             }
         })
-        androidx.core.content.ContextCompat.registerReceiver(this,wakeReceiver,IntentFilter(Intent.ACTION_SCREEN_ON).apply{addAction("$packageName.SUBSCRIPTION_UPDATE");addAction("$packageName.AUTO_TEST");addAction(android.os.PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)},androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
+        androidx.core.content.ContextCompat.registerReceiver(this,wakeReceiver,IntentFilter(Intent.ACTION_SCREEN_ON).apply{addAction(Intent.ACTION_SCREEN_OFF);addAction("$packageName.SUBSCRIPTION_UPDATE");addAction("$packageName.AUTO_TEST");addAction(android.os.PowerManager.ACTION_DEVICE_IDLE_MODE_CHANGED)},androidx.core.content.ContextCompat.RECEIVER_NOT_EXPORTED)
         val initialization=resources.initialize {
             access.withLock {
                 currentCoroutineContext().ensureActive()
@@ -626,7 +644,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
             currentCoroutineContext().ensureActive()
             val restoreWarnings=restoreTargetChoices(config)
             applyLiveSettings(data,running=true)
-            appliedData=data;appliedConfig=config;clashApiActive=hasClashController(config);prepareAutoTestState(config);syncIdle()
+            appliedData=data;appliedConfig=config;clashApiActive=hasClashController(config);selectionEpoch.incrementAndGet();latestSelections=JSONObject();prepareAutoTestState(config);syncIdle()
             lastProxySelection=engine.configuredProxyDefault;lastAutoNode=0;event("autoSelection","0")
             sessionTx=0;sessionRx=0
             val inbounds=JSONObject(config).optJSONArray("inbounds") ?: JSONArray()
@@ -640,6 +658,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
             armAutoTestAlarm()
             armSubscriptionAlarm()
             startRuleUpdates()
+            deferredNetworkRefresh=false
             networkRefresh.reset(platform.currentNetworkSignature())
             val warnings=ConfigBuilder.warnings(effectiveData)+restoreWarnings
             if(warnings.isNotEmpty()) event("message",warnings.joinToString("\n")) else event("message","已连接")
@@ -725,20 +744,20 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         } finally { stage.delete() }
     }
     private fun failed(error:Exception) {
-        releaseWakeLock();clashApiActive=false
-        cancelAutoTestAlarm();autoTestJob?.cancel();autoTestJob=null;cancelFixedSmartNodeTests();networkRefresh.cancel()
+        releaseWakeLock();clashApiActive=false;selectionEpoch.incrementAndGet();latestSelections=JSONObject();idle=false;deferredNetworkRefresh=false
+        cancelAutoTestAlarm();autoTestJob?.cancel();autoTestJob=null;cancelFixedSmartNodeTests();deferredNetworkRefresh=false;networkRefresh.cancel()
         sampler?.cancel();chainTests?.cancel();chainSelectionState="{}";event("chainSelections","{}");ruleUpdates?.cancel();runCatching { engine.close() }
         publish(RuntimeSnapshot(state=RuntimeState.FAILED.code,generation=current.get().generation,error=safeError(error)),appliedData ?: store.data.value)
         foregroundStop()
     }
     private fun stopCore(terminal:Boolean=true,syncSelection:Boolean=true) {
-        cancelAutoTestAlarm();autoTestJob?.cancel();autoTestJob=null;cancelFixedSmartNodeTests();networkRefresh.cancel()
+        cancelAutoTestAlarm();autoTestJob?.cancel();autoTestJob=null;cancelFixedSmartNodeTests();deferredNetworkRefresh=false;networkRefresh.cancel()
         if(terminal)subscriptionUpdates?.cancel()
         releaseWakeLock()
-        if(current.get().connectionState==RuntimeState.STOPPED) { clashApiActive=false;if(terminal) {appliedData=null;appliedConfig=null;activeUrlTestGroups=emptySet();managedUrlTestGroups=emptySet();lastLoggedRoundSeq.clear();cancelSubscriptionAlarm();foregroundStop();owner.stopSelf()};return }
+        if(current.get().connectionState==RuntimeState.STOPPED) { clashApiActive=false;selectionEpoch.incrementAndGet();latestSelections=JSONObject();idle=false;if(terminal) {appliedData=null;appliedConfig=null;activeUrlTestGroups=emptySet();managedUrlTestGroups=emptySet();lastLoggedRoundSeq.clear();cancelSubscriptionAlarm();foregroundStop();owner.stopSelf()};return }
         val data=store.snapshot();val selections=readSelections(data);if(syncSelection)syncDefaultSelection(data,selections)
         if(clashApiActive && data.bool("statsEnabled"))runCatching { traffic.sampleConnections(api("/connections")) }
-        clashApiActive=false
+        clashApiActive=false;selectionEpoch.incrementAndGet();latestSelections=JSONObject();idle=false
         val old=current.get();publish(old.copy(state=RuntimeState.STOPPING.code));sampler?.cancel();sampler=null;chainTests?.cancel();chainTests=null;chainSelectionState="{}";event("chainSelections","{}");ruleUpdates?.cancel();ruleUpdates=null
         try { recordTraffic(data,engine.close(),selections);traffic.persistTraffic();connectionBytes.clear() } finally { publish(RuntimeSnapshot(generation=old.generation+1,txTotal=sessionTx,rxTotal=sessionRx));if(terminal) {appliedData=null;appliedConfig=null;activeUrlTestGroups=emptySet();managedUrlTestGroups=emptySet();lastLoggedRoundSeq.clear();cancelSubscriptionAlarm();foregroundStop();owner.stopSelf()};event("message","已断开") }
     }
@@ -754,7 +773,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         val selectionData=selectionBase.copy(settings=selectionBase.settings+("selectedNodeId" to id.toString())+("selectedGroupId" to (selectionBase.nodes.firstOrNull{it.id==id}?.groupId ?: node.groupId).toString())+("homeAutoSelect" to "false"))
         if(running)require(selectionBase.nodes.any{it.id==id}) { "节点尚未应用，请先应用修改" }
         store.update { it.copy(settings=it.settings+("selectedNodeId" to id.toString())+("selectedGroupId" to node.groupId.toString())+("homeAutoSelect" to "false")) }
-        try { if(current.get().connectionState==RuntimeState.CONNECTED && (selectionBase.bool("homeAutoSelect") || engine.configuredProxyDefault=="home-auto" || !engine.select("node-$id"))) { stopCore(terminal=false,syncSelection=false);startCore(selectionData) };syncAppliedSelection(id);if(running)appliedConfig?.let {startChainTests(current.get().generation,it,selectionData)};event("autoSelection","0");event("message","默认节点已切换") }
+        try { if(current.get().connectionState==RuntimeState.CONNECTED && (selectionBase.bool("homeAutoSelect") || engine.configuredProxyDefault=="home-auto" || !engine.select("node-$id"))) { stopCore(terminal=false,syncSelection=false);startCore(selectionData) };syncAppliedSelection(id);if(running) {syncIdle();appliedConfig?.let {startChainTests(current.get().generation,it,selectionData)}};event("autoSelection","0");event("message","默认节点已切换") }
         catch(e:Exception) { store.update { it.copy(settings=it.settings+("selectedNodeId" to before.selectedNodeId.toString())+("selectedGroupId" to before.selectedGroupId.toString())+("homeAutoSelect" to before.setting("homeAutoSelect","false"))) };if(running && current.get().connectionState!=RuntimeState.CONNECTED)runCatching{startCore(previous)};throw e }
         return changed
     }
@@ -790,30 +809,39 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
     }
     private fun syncIdle() {
         if(current.get().connectionState!=RuntimeState.CONNECTED && appliedData==null)return
-        val next=SamplingPolicy.pauseCore(power.isDeviceIdleMode,subscriptionBusy || subscriptionApplying,appliedConfig.orEmpty().contains("\"wireguard\""))
+        val activeWireGuard=SamplingPolicy.hasActiveWireGuard(appliedConfig,latestSelections)
+        val interactive=power.isInteractive
+        val deviceIdle=power.isDeviceIdleMode
+        val next=SamplingPolicy.pauseCore(deviceIdle,interactive,subscriptionBusy || subscriptionApplying,activeWireGuard)
         if(next)engine.sleep() else engine.wake()
-        if(idle!=next)android.util.Log.i("LinksRuntime","idle=$next")
+        if(idle!=next || ((!interactive || deviceIdle) && activeWireGuard)) {
+            android.util.Log.i("LinksRuntime","idle=$next activeWireGuard=$activeWireGuard interactive=$interactive deviceIdle=$deviceIdle")
+        }
         idle=next
     }
     private fun startSampler(token:Long) {
         sampler?.cancel()
         while(samplerWake.tryReceive().isSuccess) {}
         sampler=scope.launch {
-            var last=SystemClock.elapsedRealtime();var selections=JSONObject()
+            var last=SystemClock.elapsedRealtime()
             var lastControllers=0L;var lastPersist=last;var lastSubscription=0L;var statsError=false
+            var trafficDirty=false;var hadRecentTraffic=false
             while(isActive && current.get().generation==token && current.get().connectionState==RuntimeState.CONNECTED) {
                 val interval=SamplingPolicy.interval(power.isInteractive,visibleClients.values.any {SystemClock.elapsedRealtime()-it<15000})
                 withTimeoutOrNull(interval) { samplerWake.receive() }
                 if(!isActive || current.get().generation!=token || current.get().connectionState!=RuntimeState.CONNECTED) break
-                val data=store.snapshot();val now=SystemClock.elapsedRealtime()
+                val now=SystemClock.elapsedRealtime()
                 val interactive=power.isInteractive
                 val observed=visibleClients.values.any {now-it<15000}
-                if(now-lastSubscription>=30000) {lastSubscription=now;checkSubscriptionUpdates()}
+                val deviceIdle=power.isDeviceIdleMode
+                val data=store.snapshot()
+                if((interactive || !ownsSubscriptionAlarm) && now-lastSubscription>=30000) {lastSubscription=now;checkSubscriptionUpdates()}
                 if(!isActive || current.get().generation!=token || current.get().connectionState!=RuntimeState.CONNECTED) break
                 val pollDue=now-lastControllers>=SamplingPolicy.controllerPollInterval(interactive,observed)
-                val polled=pollDue && clashApiActive
-                if(pollDue)lastControllers=now
-                if(polled)readSelections(data).takeIf { it.length()>0 }?.let { selections=it }
+                val polled=pollDue && clashApiActive && SamplingPolicy.shouldPollControllers(interactive,observed,deviceIdle,hadRecentTraffic)
+                if(polled)lastControllers=now
+                val pollEpoch=selectionEpoch.get()
+                val polledSelections=if(polled)readSelections(data).takeIf { it.length()>0 } else null
                 if(!isActive || current.get().generation!=token || current.get().connectionState!=RuntimeState.CONNECTED) break
                 val connections=if(polled && data.bool("statsEnabled"))try {api("/connections").also {statsError=false}} catch(e:CancellationException) {
                     throw e
@@ -825,17 +853,28 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
                 access.withLock {
                     if(current.get().connectionState!=RuntimeState.CONNECTED || current.get().generation!=token) return@withLock
                     val sampledAt=SystemClock.elapsedRealtime();val duration=(sampledAt-last).coerceAtLeast(1);last=sampledAt
-                    syncDefaultSelection(data,selections)
+                    val freshPoll=polled && polledSelections!=null && selectionEpoch.get()==pollEpoch
+                    if(freshPoll && polledSelections!=null) {
+                        latestSelections=polledSelections
+                        syncDefaultSelection(data,polledSelections)
+                    }
+                    val activeSelections=latestSelections
                     val traffic=engine.trackedTags.associateWith { tag -> engine.query(tag,"uplink").coerceAtLeast(0) to engine.query(tag,"downlink").coerceAtLeast(0) }
-                    val (tx,rx)=recordTraffic(data,traffic,selections)
-                    touchActiveUrlTestGroups(data,traffic,selections)
-                    syncUrlTestRounds(data)
+                    val (tx,rx)=recordTraffic(data,traffic,activeSelections)
+                    val moved=tx>0L || rx>0L
+                    hadRecentTraffic=moved
+                    if(moved)trafficDirty=true
+                    if(interactive || observed || moved) {
+                        touchActiveUrlTestGroups(data,traffic,activeSelections)
+                        syncUrlTestRounds(data)
+                    }
                     publish(current.get().copy(txRate=tx*1000/duration,rxRate=rx*1000/duration,txTotal=sessionTx,rxTotal=sessionRx),data)
                     if(interactive)notification("↑ ${tx*1000/duration} B/s  ↓ ${rx*1000/duration} B/s",rate=true,data=data)
-                    connections?.let {try {this@ZaneRuntime.traffic.sampleConnections(it)} catch(e:Exception) {if(!statsError){event("message","连接统计解析失败：${safeError(e)}");statsError=true}}}
-                    val persist=sampledAt-lastPersist>=SamplingPolicy.persistInterval(interactive,observed)
-                    if(persist) {this@ZaneRuntime.traffic.persistTraffic();lastPersist=sampledAt}
-                    android.util.Log.d("LinksRuntime","sample interval=$interval tags=${engine.trackedTags.size} controllers=$polled persisted=$persist")
+                    connections?.let {try {this@ZaneRuntime.traffic.sampleConnections(it);trafficDirty=true} catch(e:Exception) {if(!statsError){event("message","连接统计解析失败：${safeError(e)}");statsError=true}}}
+                    val persist=trafficDirty && sampledAt-lastPersist>=SamplingPolicy.persistInterval(interactive,observed)
+                    if(persist) {this@ZaneRuntime.traffic.persistTraffic();lastPersist=sampledAt;trafficDirty=false}
+                    if(freshPoll)syncIdle()
+                    android.util.Log.d("LinksRuntime","sample interval=$interval tags=${engine.trackedTags.size} controllers=$freshPoll proxy=${latestSelections.optJSONObject("proxy")?.optString("now").orEmpty()} persisted=$persist")
                 }
             }
         }
@@ -886,6 +925,10 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         }
         appliedConfig=appliedData?.let {runCatching {runtimeConfig(it)}.getOrNull()}
         clashApiActive=hasClashController(appliedConfig)
+        selectionEpoch.incrementAndGet()
+        latestSelections=runCatching { JSONObject(latestSelections.toString()) }.getOrElse { JSONObject() }.apply {
+            put("proxy",JSONObject().put("now","node-$id"))
+        }
     }
     private fun recordTraffic(data:AppData,traffic:Map<String,Pair<Long,Long>>,selections:JSONObject):Pair<Long,Long> {
         fun nodeId(tag:String):Long? {
@@ -916,8 +959,10 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         val plans=ChainProbePlan.read(config).sortedBy {when(it.nodeId) {data.selectedNodeId->0;in routed->1;else->2}}
         if(plans.isEmpty())return
         val frontKeys=chainProbeKeys(config)
+        while(chainTestsWake.tryReceive().isSuccess) {}
         chainTests=scope.launch {
             val selections=JSONObject(chainSelectionState)
+            var ranInitial=false
             fun active()=isActive && current.get().generation==token && current.get().connectionState==RuntimeState.CONNECTED
             suspend fun select(tag:String,value:String):Boolean = access.withLock {
                 if(!active())return@withLock false
@@ -932,6 +977,10 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
                 return runCatching {JSONObject(api(path,timeout=timeout+2000)).getInt("delay")}.getOrDefault(-1)
             }
             while(active()) {
+                if(ranInitial && !SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode)) {
+                    chainTestsWake.receive()
+                    continue
+                }
                 // Front candidates can be shared only within this frozen round; landing measurements are path specific.
                 val frontDelays=mutableMapOf<String,Int>()
                 val ready=mutableSetOf<Long>();val refreshed=mutableSetOf<String>()
@@ -960,10 +1009,9 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
                         refreshed.add(parent.tag)
                     }
                 }
-                val interval=data.setting("urlTestInterval","5m")
-                val count=interval.takeWhile {it.isDigit()}.toLongOrNull() ?: 5L
-                val multiplier=when(interval.dropWhile {it.isDigit()}) {"ms"->1L;"s"->1000L;"h"->3600000L;else->60000L}
-                delay((count.coerceAtMost(Long.MAX_VALUE/multiplier)*multiplier).coerceAtLeast(1L))
+                ranInitial=true
+                val intervalMs=urlTestIntervalMs(data)
+                delay(intervalMs)
             }
         }
     }
@@ -1035,6 +1083,11 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
                 if(group.tag in liveTags) {
                     val applied=if(group.urlTest)engine.applyURLTestResults(group.tag,plan.nativeResults(latest,pings))==tag else engine.selectGroup(group.tag,tag)
                     check(applied) { "内核未能切换 ${group.tag} 到最快节点" }
+                    selectionEpoch.incrementAndGet()
+                    latestSelections=runCatching { JSONObject(latestSelections.toString()) }.getOrElse { JSONObject() }.apply {
+                        put(group.tag,JSONObject().put("now",tag))
+                    }
+                    syncIdle()
                     appliedLive=true
                 }
             }
@@ -1187,6 +1240,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
             if(shouldResume && !destroyed && current.get().connectionState==RuntimeState.CONNECTED) {
                 networkRefresh.resumeIfDeferred()
                 wakeDeferredFixedSmartNodeTests()
+                if(SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode)) chainTestsWake.trySend(Unit)
             }
         }
         launchedJob=job
@@ -1199,6 +1253,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
                 if(shouldResume && !destroyed && current.get().connectionState==RuntimeState.CONNECTED) {
                     networkRefresh.resumeIfDeferred()
                     wakeDeferredFixedSmartNodeTests()
+                    if(SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode)) chainTestsWake.trySend(Unit)
                 }
             }
         }
@@ -1430,9 +1485,13 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
             activeFixedSchedule=null
         }
     }
-    private fun wakeDeferredFixedSmartNodeTests() {
+    private fun wakeDeferredFixedSmartNodeTests():Boolean {
         val schedule=synchronized(fixedNodeLock) { activeFixedSchedule }
-        if(schedule!=null && schedule.deferred) schedule.wake.trySend(Unit)
+        if(schedule!=null && schedule.deferred) {
+            schedule.wake.trySend(Unit)
+            return true
+        }
+        return false
     }
     private fun startFixedSmartNodeTests(token:Long,data:AppData,onlyIfDue:Boolean=false) {
         val nodeIds=fixedSmartNodeIds(data)
@@ -1463,6 +1522,17 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
             schedule.job=scope.launch {
                 try {
                     while(isActive && !destroyed && current.get().generation==token && current.get().connectionState==RuntimeState.CONNECTED) {
+                        if(!SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode)) {
+                            schedule.deferred=true
+                            // Re-check after publishing deferred so a concurrent screen-on wake cannot be missed.
+                            if(SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode)) {
+                                schedule.deferred=false
+                                continue
+                            }
+                            schedule.wake.receive()
+                            schedule.deferred=false
+                            continue
+                        }
                         var superseded=false
                         try {
                             runFixedSmartNodeRound(token,powerMode,testUrl,timeout,concurrency,nodeIds,outbounds,memberPlans)
@@ -1510,7 +1580,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
     @Synchronized private fun armAutoTestAlarm() {
         val data=appliedData
         val unmanagedGroups=activeUrlTestGroups-managedUrlTestGroups
-        if(destroyed || data==null || data.setting("autoTestPowerMode")!="normal" || current.get().connectionState!=RuntimeState.CONNECTED || unmanagedGroups.isEmpty()) {
+        if(destroyed || data==null || data.setting("autoTestPowerMode")!="normal" || current.get().connectionState!=RuntimeState.CONNECTED || unmanagedGroups.isEmpty() || !SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode)) {
             cancelAutoTestAlarm();return
         }
         val nextDelay=SamplingPolicy.coalescedAutoTestDelay(
@@ -1538,7 +1608,9 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
     @Synchronized private fun onAutoTestAlarm() {
         ownsAutoTestAlarm=false
         val data=appliedData ?: return
-        if(destroyed || data.setting("autoTestPowerMode")!="normal" || current.get().connectionState!=RuntimeState.CONNECTED)return
+        if(destroyed || data.setting("autoTestPowerMode")!="normal" || current.get().connectionState!=RuntimeState.CONNECTED || !SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode)) {
+            cancelAutoTestAlarm();return
+        }
         if(autoTestJob?.isActive==true)return
         val unmanagedGroups=activeUrlTestGroups-managedUrlTestGroups
         val hasDue=unmanagedGroups.any {tag -> engine.urlTestDueIn(tag)==0L || engine.urlTestInFlight(tag)}
@@ -1556,13 +1628,29 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
     }
     private suspend fun onScreenOnAutoTest() {
         val data=appliedData ?: return
-        if(data.setting("autoTestPowerMode")=="normal") {armAutoTestAlarm();return}
+        if(!SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode))return
+        val wokenFixed=wakeDeferredFixedSmartNodeTests()
+        if(data.setting("autoTestPowerMode")!="normal" && !wokenFixed) {
+            startFixedSmartNodeTests(current.get().generation,data,onlyIfDue=true)
+        }
+        var scheduledNetRefresh=false
+        if(deferredNetworkRefresh) {
+            deferredNetworkRefresh=false
+            val sig=platform.currentNetworkSignature()
+            if(sig.isNotBlank()) {
+                networkRefresh.reset("")
+                networkRefresh.onNetworkChanged(sig,true)
+                scheduledNetRefresh=true
+            }
+        }
+        if(!scheduledNetRefresh) {
+            chainTestsWake.trySend(Unit)
+        }
         val unmanagedGroups=activeUrlTestGroups-managedUrlTestGroups
         if(unmanagedGroups.any {engine.urlTestDueIn(it)==0L}) {
             runDueAutoTests(current.get().generation,idleLimitMs=0L)
-            armAutoTestAlarm()
         }
-        startFixedSmartNodeTests(current.get().generation,data,onlyIfDue=true)
+        armAutoTestAlarm()
     }
     private fun touchActiveUrlTestGroups(data:AppData,traffic:Map<String,Pair<Long,Long>>,selections:JSONObject) {
         val touched=LinkedHashSet<String>()
@@ -1580,6 +1668,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         }
         val unmanagedTouched=touched-managedUrlTestGroups
         if(unmanagedTouched.isEmpty() || data.setting("autoTestPowerMode")!="saving")return
+        if(!SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode))return
         if(unmanagedTouched.any {engine.urlTestDueIn(it)==0L} && autoTestJob?.isActive!=true) {
             val token=current.get().generation
             val job=scope.launch {runDueAutoTests(token,idleLimitMs=0L,onlyTags=unmanagedTouched)}
@@ -1606,13 +1695,20 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         }
     }
     private suspend fun refreshSmartLatencyOnNetworkChange(refreshEpoch:Long):RefreshOutcome {
+        if(!SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode)) {
+            deferredNetworkRefresh=true
+            return RefreshOutcome.SKIPPED
+        }
         val (token,data)=access.withLock {
             if(destroyed || current.get().connectionState!=RuntimeState.CONNECTED || !networkRefresh.isEpochActive(refreshEpoch)) return RefreshOutcome.SKIPPED
             current.get().generation to (appliedData ?: return RefreshOutcome.SKIPPED)
         }
         if(manualTestReserved || tests?.isActive==true) return RefreshOutcome.DEFERRED
         val routeMode=data.setting("routeMode")
-        if(routeMode=="direct") return RefreshOutcome.SKIPPED
+        if(routeMode=="direct") {
+            if(chainTests?.isActive==true && SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode)) chainTestsWake.trySend(Unit)
+            return RefreshOutcome.SKIPPED
+        }
         val enabledGroupIds=data.groups.filter { it.enabled }.mapTo(HashSet()) { it.id }
         val activeTargets=buildList {
             if(routeMode!="global") {
@@ -1642,7 +1738,10 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         }
         val outbounds=data.nodes.associate { it.id to it.outbound }
         val idsToTest=candidateIds.filter { it in outbounds }
-        if(idsToTest.isEmpty()) return RefreshOutcome.SKIPPED
+        if(idsToTest.isEmpty()) {
+            if(chainTests?.isActive==true && SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode)) chainTestsWake.trySend(Unit)
+            return RefreshOutcome.SKIPPED
+        }
         val idsSet=idsToTest.toSet()
         val memberPlans=TargetPlan.createBatch(data,idsToTest.map { "node:$it" }).mapKeys { it.key.removePrefix("node:").toLong() }
         val url=data.setting("testUrl")
@@ -1652,28 +1751,51 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         val nextIndex=java.util.concurrent.atomic.AtomicInteger(0)
         val workerCount=minOf(concurrency,idsToTest.size).coerceAtLeast(1)
         val results=ConcurrentHashMap<Long,Int>()
-        ConfigBuilder.prepareTestBatch(data).use { prepared ->
-            coroutineScope {
-                repeat(workerCount) {
-                    launch(Dispatchers.IO) {
-                        val task=currentCoroutineContext()[Job] ?: return@launch
-                        while(true) {
-                            ensureActive()
-                            if(destroyed || current.get().connectionState!=RuntimeState.CONNECTED || current.get().generation!=token || manualTestReserved || tests?.isActive==true || !networkRefresh.isEpochActive(refreshEpoch)) {
-                                throw CancellationException("network refresh superseded")
+        val deferredByPower=java.util.concurrent.atomic.AtomicBoolean(false)
+        fun powerAllowed():Boolean {
+            if(SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode))return true
+            deferredByPower.set(true)
+            deferredNetworkRefresh=true
+            return false
+        }
+        try {
+            ConfigBuilder.prepareTestBatch(data).use { prepared ->
+                coroutineScope {
+                    repeat(workerCount) {
+                        launch(Dispatchers.IO) {
+                            val task=currentCoroutineContext()[Job] ?: return@launch
+                            while(true) {
+                                ensureActive()
+                                if(!powerAllowed()) {
+                                    throw CancellationException("network refresh deferred on screen off")
+                                }
+                                if(destroyed || current.get().connectionState!=RuntimeState.CONNECTED || current.get().generation!=token || manualTestReserved || tests?.isActive==true || !networkRefresh.isEpochActive(refreshEpoch)) {
+                                    throw CancellationException("network refresh superseded")
+                                }
+                                val idx=nextIndex.getAndIncrement()
+                                if(idx>=idsToTest.size) break
+                                val id=idsToTest[idx]
+                                val ping=try { engine.test(prepared.build(id),url,timeout,frontDelays=frontDelays){task.isActive && !manualTestReserved && tests?.isActive!=true && networkRefresh.isEpochActive(refreshEpoch) && powerAllowed()} }
+                                    catch(e:Exception) { if(e is CancellationException) throw e;-1 }
+                                ensureActive()
+                                if(!powerAllowed()) {
+                                    throw CancellationException("network refresh deferred on screen off")
+                                }
+                                if(manualTestReserved || tests?.isActive==true || !networkRefresh.isEpochActive(refreshEpoch)) throw CancellationException("network refresh superseded")
+                                results[id]=ping
                             }
-                            val idx=nextIndex.getAndIncrement()
-                            if(idx>=idsToTest.size) break
-                            val id=idsToTest[idx]
-                            val ping=try { engine.test(prepared.build(id),url,timeout,frontDelays=frontDelays){task.isActive && !manualTestReserved && tests?.isActive!=true && networkRefresh.isEpochActive(refreshEpoch)} }
-                                catch(e:Exception) { if(e is CancellationException) throw e;-1 }
-                            ensureActive()
-                            if(manualTestReserved || tests?.isActive==true || !networkRefresh.isEpochActive(refreshEpoch)) throw CancellationException("network refresh superseded")
-                            results[id]=ping
                         }
                     }
                 }
             }
+        } catch(e:CancellationException) {
+            if(deferredByPower.get()) {
+                return RefreshOutcome.SKIPPED
+            }
+            throw e
+        }
+        if(deferredByPower.get() || !powerAllowed()) {
+            return RefreshOutcome.SKIPPED
         }
         if(destroyed || current.get().connectionState!=RuntimeState.CONNECTED || current.get().generation!=token || !networkRefresh.isEpochActive(refreshEpoch)) return RefreshOutcome.SKIPPED
         val updates=results.mapNotNull { (id,ping) ->
@@ -1724,13 +1846,18 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         }
         if(outcome==RefreshOutcome.SKIPPED) return RefreshOutcome.SKIPPED
         if(outcome==RefreshOutcome.DEFERRED && (manualTestReserved || tests?.isActive==true)) return RefreshOutcome.DEFERRED
+        if(!powerAllowed()) {
+            return RefreshOutcome.SKIPPED
+        }
         runDueAutoTests(token,idleLimitMs=0L)
-        if(managedUrlTestGroups.isNotEmpty()) {
-            val activeConfig=appliedConfig
-            val activeData=appliedData
-            if(activeConfig!=null && activeData!=null && current.get().connectionState==RuntimeState.CONNECTED && current.get().generation==token) {
-                startChainTests(token,activeConfig,activeData)
-            }
+        if(!powerAllowed()) {
+            return RefreshOutcome.SKIPPED
+        }
+        val activeConfig=appliedConfig
+        val activeData=appliedData
+        if(activeConfig!=null && activeData!=null && current.get().connectionState==RuntimeState.CONNECTED && current.get().generation==token &&
+            (managedUrlTestGroups.isNotEmpty() || ChainProbePlan.read(activeConfig).isNotEmpty())) {
+            startChainTests(token,activeConfig,activeData)
         }
         android.util.Log.i("LinksNetwork","network-change smart latency refresh total=${idsToTest.size} succeeded=$committedSucceeded outcome=$outcome")
         return outcome

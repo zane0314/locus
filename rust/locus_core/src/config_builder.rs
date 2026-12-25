@@ -2476,11 +2476,285 @@ fn build_config_impl(
         }
     }
 
+    if purpose == Purpose::Main {
+        prune_unused_wireguard_endpoints(&mut root);
+    }
+
     if purpose == Purpose::Main && !dynamic_chain_tags.is_empty() {
         mark_managed_urltests(&mut root, &dynamic_chain_tags);
     }
 
     sanitize_runtime(root, data, purpose, runtime_secret)
+}
+
+/// Drops WireGuard endpoints (and any unselected wrappers detouring through them)
+/// that are not reachable from active runtime routes, so idle WireGuard/WARP nodes
+/// in a subscription never spin up gVisor stacks, worker pools, or ClientBind loops.
+fn prune_unused_wireguard_endpoints(root: &mut Map<String, Value>) {
+    use std::collections::VecDeque;
+
+    let wg_tags: HashSet<String> = match root.get("endpoints").and_then(Value::as_array) {
+        Some(eps) if !eps.is_empty() => eps
+            .iter()
+            .filter_map(Value::as_object)
+            .filter(|o| o.get("type").and_then(Value::as_str) == Some("wireguard"))
+            .filter_map(|o| o.get("tag").and_then(Value::as_str).map(str::to_string))
+            .collect(),
+        _ => return,
+    };
+    if wg_tags.is_empty() {
+        return;
+    }
+
+    struct NodeMeta {
+        kind: String,
+        default: Option<String>,
+        detour: Option<String>,
+        outbounds: Vec<String>,
+    }
+
+    let mut graph: HashMap<String, NodeMeta> = HashMap::new();
+    for section in ["outbounds", "endpoints"] {
+        if let Some(Value::Array(arr)) = root.get(section) {
+            for item in arr {
+                if let Some(obj) = item.as_object() {
+                    if let Some(tag) = obj.get("tag").and_then(Value::as_str) {
+                        let kind = obj
+                            .get("type")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        let default = obj
+                            .get("default")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string);
+                        let detour = obj
+                            .get("detour")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.trim().is_empty())
+                            .map(str::to_string);
+                        let outbounds = obj
+                            .get("outbounds")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(Value::as_str)
+                                    .map(str::to_string)
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        graph.insert(
+                            tag.to_string(),
+                            NodeMeta {
+                                kind,
+                                default,
+                                detour,
+                                outbounds,
+                            },
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn collect_rule_outbounds(rule: &Value, queue: &mut VecDeque<String>) {
+        let Some(obj) = rule.as_object() else {
+            return;
+        };
+        if let Some(out) = obj
+            .get("outbound")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            queue.push_back(out.to_string());
+        }
+        if let Some(Value::Array(sub)) = obj.get("rules") {
+            for item in sub {
+                collect_rule_outbounds(item, queue);
+            }
+        }
+    }
+
+    let mut queue: VecDeque<String> = VecDeque::new();
+    if let Some(route) = root.get("route").and_then(Value::as_object) {
+        if let Some(final_tag) = route
+            .get("final")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+        {
+            queue.push_back(final_tag.to_string());
+        }
+        if let Some(Value::Array(rules)) = route.get("rules") {
+            for r in rules {
+                collect_rule_outbounds(r, &mut queue);
+            }
+        }
+        if let Some(Value::Array(rule_sets)) = route.get("rule_set") {
+            for rs in rule_sets {
+                if let Some(detour) = rs
+                    .get("download_detour")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    queue.push_back(detour.to_string());
+                }
+            }
+        }
+    }
+    if let Some(Value::Array(servers)) = root.get("dns").and_then(|d| d.get("servers")) {
+        for srv in servers {
+            if let Some(detour) = srv
+                .get("detour")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                queue.push_back(detour.to_string());
+            }
+        }
+    }
+    if let Some(detour) = root
+        .get("ntp")
+        .and_then(|n| n.get("detour"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        queue.push_back(detour.to_string());
+    }
+    if let Some(detour) = root
+        .get("experimental")
+        .and_then(|e| e.get("clash_api"))
+        .and_then(|c| c.get("external_ui_download_detour"))
+        .and_then(Value::as_str)
+        .filter(|s| !s.trim().is_empty())
+    {
+        queue.push_back(detour.to_string());
+    }
+    if let Some(Value::Array(services)) = root.get("services") {
+        for svc in services {
+            if let Some(detour) = svc
+                .get("detour")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+            {
+                queue.push_back(detour.to_string());
+            }
+        }
+    }
+
+    let mut active_required: HashSet<String> = HashSet::new();
+    while let Some(tag) = queue.pop_front() {
+        if !active_required.insert(tag.clone()) {
+            continue;
+        }
+        let Some(meta) = graph.get(&tag) else {
+            continue;
+        };
+        if let Some(ref detour) = meta.detour {
+            queue.push_back(detour.clone());
+        }
+        if tag == "proxy" && meta.kind == "selector" {
+            if let Some(def) = meta
+                .default
+                .as_ref()
+                .or_else(|| meta.outbounds.first())
+            {
+                queue.push_back(def.clone());
+            }
+        } else {
+            for member in &meta.outbounds {
+                queue.push_back(member.clone());
+            }
+        }
+    }
+
+    let mut dropped: HashSet<String> = wg_tags
+        .into_iter()
+        .filter(|tag| !active_required.contains(tag))
+        .collect();
+    if dropped.is_empty() {
+        return;
+    }
+
+    // Transitively drop unselected outbounds/groups whose detour or entire member list depended on a pruned WireGuard endpoint.
+    loop {
+        let mut changed = false;
+        for (tag, meta) in &graph {
+            if dropped.contains(tag) || tag == "proxy" || active_required.contains(tag) {
+                continue;
+            }
+            if meta.detour.as_ref().is_some_and(|d| dropped.contains(d)) {
+                dropped.insert(tag.clone());
+                changed = true;
+                continue;
+            }
+            if matches!(meta.kind.as_str(), "selector" | "urltest") && !meta.outbounds.is_empty() {
+                let remaining = meta
+                    .outbounds
+                    .iter()
+                    .filter(|m| !dropped.contains(*m))
+                    .count();
+                if remaining == 0 {
+                    dropped.insert(tag.clone());
+                    changed = true;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+
+    if let Some(Value::Array(eps)) = root.get_mut("endpoints") {
+        eps.retain(|item| {
+            item.get("tag")
+                .and_then(Value::as_str)
+                .is_none_or(|tag| !dropped.contains(tag))
+        });
+        if eps.is_empty() {
+            root.shift_remove("endpoints");
+        }
+    }
+
+    if let Some(Value::Array(outs)) = root.get_mut("outbounds") {
+        outs.retain(|item| {
+            item.get("tag")
+                .and_then(Value::as_str)
+                .is_none_or(|tag| !dropped.contains(tag))
+        });
+        for item in outs.iter_mut() {
+            let Some(obj) = item.as_object_mut() else {
+                continue;
+            };
+            let tag = obj
+                .get("tag")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if let Some(Value::Array(members)) = obj.get_mut("outbounds") {
+                members.retain(|m| {
+                    m.as_str().is_none_or(|s| !dropped.contains(s))
+                });
+                if members.is_empty() && tag == "proxy" {
+                    members.push(Value::String("direct".to_string()));
+                }
+                let first_member = members
+                    .first()
+                    .and_then(Value::as_str)
+                    .map(str::to_string);
+                if let Some(def) = obj.get("default").and_then(Value::as_str).map(str::to_string) {
+                    if dropped.contains(&def) {
+                        if let Some(replacement) = first_member {
+                            obj.insert("default".into(), Value::String(replacement));
+                        } else {
+                            obj.shift_remove("default");
+                        }
+                    }
+                }
+            }
+        }
+    }
 }
 
 fn mark_managed_urltests(root: &mut Map<String, Value>, dynamic_chain_tags: &HashSet<String>) {
@@ -3367,5 +3641,149 @@ mod tests {
         let out7 = cfg7["outbounds"].as_array().unwrap();
         let node7_detour = out7.iter().find(|o| o["tag"] == "node-7" && o["server_port"] == json!(19087)).and_then(|o| o.get("detour")).and_then(Value::as_str).expect("node-7 detour");
         assert!(out7.iter().any(|o| o["tag"] == node7_detour && o["server_port"] == json!(19086)));
+    }
+
+    #[test]
+    fn prunes_unused_wireguard_endpoints_in_main_but_keeps_selected_and_routed() {
+        let priv_key = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE=";
+        let pub_key = "AgICAgICAgICAgICAgICAgICAgICAgICAgICAgICAgI=";
+        let mut data = sample_app_data(&[("selectedNodeId", "1"), ("selectedGroupId", "1")]);
+        data.nodes.push(Node {
+            id: 2,
+            group_id: 1,
+            name: "WARP-Idle".to_string(),
+            outbound: format!(
+                r#"{{"type":"wireguard","address":["172.16.0.2/32"],"private_key":"{priv_key}","peers":[{{"address":"198.51.100.10","port":500,"public_key":"{pub_key}","allowed_ips":["0.0.0.0/0"]}}]}}"#
+            ),
+            share_link: String::new(),
+            ping: -1,
+            tx: 0,
+            rx: 0,
+            order: 1,
+            status: 0,
+            metadata: r#"{"sourceTag":"WARP-IDLE"}"#.to_string(),
+        });
+        data.nodes.push(Node {
+            id: 3,
+            group_id: 1,
+            name: "Chained-Idle".to_string(),
+            outbound: r#"{"type":"socks","server":"203.0.113.10","server_port":10801,"detour":"WARP-IDLE"}"#.to_string(),
+            share_link: String::new(),
+            ping: -1,
+            tx: 0,
+            rx: 0,
+            order: 2,
+            status: 0,
+            metadata: "{}".to_string(),
+        });
+        data.nodes.push(Node {
+            id: 4,
+            group_id: 1,
+            name: "WARP-Routed".to_string(),
+            outbound: format!(
+                r#"{{"type":"wireguard","address":["172.16.0.3/32"],"private_key":"{priv_key}","peers":[{{"address":"198.51.100.11","port":500,"public_key":"{pub_key}","allowed_ips":["0.0.0.0/0"]}}]}}"#
+            ),
+            share_link: String::new(),
+            ping: -1,
+            tx: 0,
+            rx: 0,
+            order: 3,
+            status: 0,
+            metadata: "{}".to_string(),
+        });
+
+        // 1. None of the WG nodes are selected or routed -> all WG endpoints & dependent wrappers pruned in Main.
+        let main_none: Value =
+            serde_json::from_str(&build_config(&data, Purpose::Main, 0, "secret", None).unwrap())
+                .unwrap();
+        assert!(main_none.get("endpoints").is_none());
+        let outs_none = main_none["outbounds"].as_array().unwrap();
+        assert!(!outs_none.iter().any(|o| o["tag"] == "node-3"));
+        let proxy_outs = outs_none
+            .iter()
+            .find(|o| o["tag"] == "proxy")
+            .unwrap()["outbounds"]
+            .as_array()
+            .unwrap();
+        assert_eq!(proxy_outs, &vec![json!("node-1")]);
+
+        // Export still retains all endpoints.
+        let exported: Value =
+            serde_json::from_str(&build_config(&data, Purpose::Export, 0, "", None).unwrap())
+                .unwrap();
+        assert!(exported["endpoints"].as_array().unwrap().len() >= 2);
+
+        // 2. Selecting chained WARP node-3 keeps its WireGuard detour endpoint while still pruning WARP-Routed (node-4).
+        let mut sel_chain = data.clone();
+        sel_chain.settings.insert("selectedNodeId".into(), "3".into());
+        let main_chain: Value = serde_json::from_str(
+            &build_config(&sel_chain, Purpose::Main, 0, "secret", None).unwrap(),
+        )
+        .unwrap();
+        let eps_chain = main_chain["endpoints"].as_array().unwrap();
+        assert_eq!(eps_chain.len(), 1);
+        assert_ne!(eps_chain[0]["tag"], json!("node-4"));
+
+        // 3. Smart-routing to node-4 keeps only node-4's WG endpoint while pruning WARP-Idle & Chained-Idle.
+        let mut smart_wg = data.clone();
+        smart_wg.settings.insert("smart.ai.target".into(), "node:4".into());
+        smart_wg
+            .settings
+            .insert("smartRules.ai".into(), "DOMAIN,chatgpt.com".into());
+        let main_smart: Value = serde_json::from_str(
+            &build_config(&smart_wg, Purpose::Main, 0, "secret", None).unwrap(),
+        )
+        .unwrap();
+        let eps_smart = main_smart["endpoints"].as_array().unwrap();
+        assert_eq!(eps_smart.len(), 1);
+        assert_eq!(eps_smart[0]["tag"], json!("node-4"));
+
+        // 4. Custom remote rule_set download_detour pointing to unselected chained WARP (node-3) must NOT be pruned.
+        let mut custom_rs = data.clone();
+        custom_rs.settings.insert(
+            "globalCustomConfig".into(),
+            r#"{"route":{"+rule_set":[{"type":"remote","tag":"custom-rs","format":"binary","url":"https://example.test/rs.srs","download_detour":"node-3"}]}}"#.into(),
+        );
+        let main_rs: Value = serde_json::from_str(
+            &build_config(&custom_rs, Purpose::Main, 0, "secret", None).unwrap(),
+        )
+        .unwrap();
+        let eps_rs = main_rs["endpoints"].as_array().unwrap();
+        assert_eq!(eps_rs.len(), 1);
+        assert!(main_rs["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|o| o["tag"] == "node-3"));
+
+        // 5. ntp.detour, clash_api.external_ui_download_detour, and services[].detour must each retain WireGuard endpoints.
+        for (label, custom_json) in [
+            (
+                "ntp.detour",
+                r#"{"ntp":{"enabled":true,"server":"time.apple.com","detour":"node-4"}}"#,
+            ),
+            (
+                "clash_api.external_ui_download_detour",
+                r#"{"experimental":{"clash_api":{"external_ui_download_detour":"node-4"}}}"#,
+            ),
+            (
+                "services.detour",
+                r#"{"services":[{"type":"resolved","tag":"svc-1","detour":"node-4"}]}"#,
+            ),
+        ] {
+            let mut custom_case = data.clone();
+            custom_case
+                .settings
+                .insert("globalCustomConfig".into(), custom_json.into());
+            let built: Value = serde_json::from_str(
+                &build_config(&custom_case, Purpose::Main, 0, "secret", None).unwrap(),
+            )
+            .unwrap();
+            let eps = built["endpoints"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{label} dropped endpoints"));
+            assert_eq!(eps.len(), 1, "{label} should retain exactly node-4");
+            assert_eq!(eps[0]["tag"], json!("node-4"), "{label} tag mismatch");
+        }
     }
 }
