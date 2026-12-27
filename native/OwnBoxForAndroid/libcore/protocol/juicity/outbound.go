@@ -10,7 +10,6 @@ import (
 	"net"
 	"os"
 	"sync"
-	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -46,6 +45,12 @@ func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[JuicityOutboundOptions](registry, TypeJuicity, NewOutbound)
 }
 
+type juicityClient interface {
+	DialConn(ctx context.Context, destination M.Socksaddr) (net.Conn, error)
+	ListenPacket(ctx context.Context, destination M.Socksaddr) (net.PacketConn, error)
+	CloseWithError(err error) error
+}
+
 var (
 	_ adapter.Outbound                = (*Outbound)(nil)
 	_ adapter.Lifecycle               = (*Outbound)(nil)
@@ -56,9 +61,10 @@ var (
 type Outbound struct {
 	outbound.Adapter
 	logger      logger.ContextLogger
-	client      *juicity.Client
-	activeConns atomic.Int32
-	keepIdle    atomic.Bool
+	client      juicityClient
+	idleAccess  sync.Mutex
+	activeConns int32
+	keepIdle    bool
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options JuicityOutboundOptions) (adapter.Outbound, error) {
@@ -112,11 +118,11 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 		return nil, err
 	}
 	out := &Outbound{
-		Adapter: outbound.NewAdapterWithDialerOptions(TypeJuicity, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
-		logger:  logger,
-		client:  client,
+		Adapter:  outbound.NewAdapterWithDialerOptions(TypeJuicity, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
+		logger:   logger,
+		client:   client,
+		keepIdle: true,
 	}
-	out.keepIdle.Store(true)
 	return out, nil
 }
 
@@ -135,21 +141,34 @@ func (o *Outbound) InterfaceUpdated(ctx context.Context) {
 }
 
 func (o *Outbound) SetKeepIdleConnections(keep bool) {
-	o.keepIdle.Store(keep)
-	if !keep {
-		o.CloseIdleConnections()
-	}
-}
-
-func (o *Outbound) CloseIdleConnections() {
-	if o.client != nil && o.activeConns.Load() <= 0 {
+	o.idleAccess.Lock()
+	defer o.idleAccess.Unlock()
+	o.keepIdle = keep
+	if !keep && o.client != nil && o.activeConns <= 0 {
 		_ = o.client.CloseWithError(E.New("idle connection closed"))
 	}
 }
 
-func (o *Outbound) onConnReleased() {
-	if o.activeConns.Add(-1) <= 0 && !o.keepIdle.Load() {
-		o.CloseIdleConnections()
+func (o *Outbound) CloseIdleConnections() {
+	o.idleAccess.Lock()
+	defer o.idleAccess.Unlock()
+	if o.client != nil && o.activeConns <= 0 {
+		_ = o.client.CloseWithError(E.New("idle connection closed"))
+	}
+}
+
+func (o *Outbound) acquireDialSlot() {
+	o.idleAccess.Lock()
+	o.activeConns++
+	o.idleAccess.Unlock()
+}
+
+func (o *Outbound) releaseDialSlot() {
+	o.idleAccess.Lock()
+	defer o.idleAccess.Unlock()
+	o.activeConns--
+	if o.activeConns <= 0 && !o.keepIdle && o.client != nil {
+		_ = o.client.CloseWithError(E.New("idle connection closed"))
 	}
 }
 
@@ -191,12 +210,13 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 		metadata.Outbound = o.Tag()
 		metadata.Destination = destination
 		o.logger.InfoContext(ctx, "outbound connection to ", destination)
+		o.acquireDialSlot()
 		conn, err := o.client.DialConn(ctx, destination)
 		if err != nil {
+			o.releaseDialSlot()
 			return nil, err
 		}
-		o.activeConns.Add(1)
-		return &trackedJuicityConn{Conn: conn, onClose: o.onConnReleased}, nil
+		return &trackedJuicityConn{Conn: conn, onClose: o.releaseDialSlot}, nil
 	case N.NetworkUDP:
 		conn, err := o.ListenPacket(ctx, destination)
 		if err != nil {
@@ -213,12 +233,13 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	metadata.Outbound = o.Tag()
 	metadata.Destination = destination
 	o.logger.InfoContext(ctx, "outbound packet connection to ", destination)
+	o.acquireDialSlot()
 	conn, err := o.client.ListenPacket(ctx, destination)
 	if err != nil {
+		o.releaseDialSlot()
 		return nil, err
 	}
-	o.activeConns.Add(1)
-	return &trackedJuicityPacketConn{PacketConn: conn, onClose: o.onConnReleased}, nil
+	return &trackedJuicityPacketConn{PacketConn: conn, onClose: o.releaseDialSlot}, nil
 }
 
 // https://github.com/juicity/juicity/blob/412dbe43e091788c5464eb2d6e9c169bdf39f19c/cmd/client/run.go#L86-L96

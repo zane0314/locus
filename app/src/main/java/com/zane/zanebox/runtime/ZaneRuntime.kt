@@ -172,7 +172,8 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
     @Volatile private var activeFixedSchedule:FixedNodeSchedule?=null
     @Volatile private var lastFixedNodeTestMs=0L
     @Volatile private var chainSelectionState="{}"
-    private var tests:Job?=null
+    @Volatile private var tests:Job?=null
+    @Volatile private var activeTestPauseOnScreenOff=false
     @Volatile private var manualTestReserved=false
     private var manualTestReserveToken=0L
     private val testAccess=Mutex()
@@ -231,6 +232,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
             }
             if(intent.action==Intent.ACTION_SCREEN_OFF) {
                 cancelAutoTestAlarm()
+                cancelPauseableAutoTestIfScreenOff()
                 afterReady {access.withLock {syncIdle()}}
             }
             if(intent.action=="$packageName.AUTO_TEST")onAutoTestAlarm()
@@ -241,6 +243,7 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
                     onScreenOnAutoTest()
                 } else {
                     cancelAutoTestAlarm()
+                    cancelPauseableAutoTestIfScreenOff()
                 }
             }
         }
@@ -571,10 +574,22 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
                             }
                             val data=store.snapshot()
                             val ids=data.nodes.filter {it.groupId==id && data.groups.any {g->g.id==id && g.enabled}}.map {it.id}
-                            ownedTest=startTests(JSONArray(ids))
+                            var deferredMidBatch=false
+                            ownedTest=startTests(
+                                JSONArray(ids),
+                                pauseOnScreenOff=true,
+                                onScreenOffDeferred={
+                                    deferredMidBatch=true
+                                    synchronized(testStateLock) { deferredSubscriptionTestGroups.add(id) }
+                                },
+                            )
                             // The receipt already committed success; measurements remain serialized and cancellable.
                             ownedTest?.join()
-                            if(ownedTest?.isCancelled==true)event("message","订阅已应用，延迟测试被取消")
+                            if(deferredMidBatch) {
+                                android.util.Log.i("LinksRuntime","paused subscription measurement mid-batch on screen off/idle groupId=$id")
+                            } else if(ownedTest?.isCancelled==true) {
+                                event("message","订阅已应用，延迟测试被取消")
+                            }
                         },
                         onMeasurementFailure={event("message",if(it is CancellationException)"订阅已应用，延迟测试已取消或超时" else "订阅已应用，延迟测试失败：${safeError(it)}")})
                 } finally {
@@ -1137,7 +1152,20 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         }
         return failures.map { "已保存的目标择优未能恢复，$it" }
     }
-    private suspend fun startTests(ids:JSONArray,request:String=java.util.UUID.randomUUID().toString(),targetRequest:TargetRequest?=null,quiet:Boolean=false):Job? = testAccess.withLock {
+    private fun cancelPauseableAutoTestIfScreenOff() {
+        val jobToCancel=synchronized(testStateLock) {
+            if(activeTestPauseOnScreenOff && !SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode)) tests else null
+        }
+        jobToCancel?.cancel()
+    }
+    private suspend fun startTests(
+        ids:JSONArray,
+        request:String=java.util.UUID.randomUUID().toString(),
+        targetRequest:TargetRequest?=null,
+        quiet:Boolean=false,
+        pauseOnScreenOff:Boolean=false,
+        onScreenOffDeferred:(()->Unit)?=null,
+    ):Job? = testAccess.withLock {
         require(request.matches(Regex("[0-9a-f-]{36}(:[1-9][0-9]{0,18})?"))) { "无效测速请求" }
         val reserveToken=synchronized(testStateLock) { manualTestReserved=true;++manualTestReserveToken }
         var launchedJob:Job?=null
@@ -1145,6 +1173,10 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
             networkRefresh.suspendAndDefer()
             cancelTestsLocked()
             ensurePlatformInitialized()
+        if(pauseOnScreenOff && !SamplingPolicy.shouldContinueTestBatch(true,power.isInteractive,power.isDeviceIdleMode)) {
+            onScreenOffDeferred?.invoke()
+            return@withLock null
+        }
         val data=store.snapshot()
         val outbounds=data.nodes.associate { it.id to it.outbound }
         val plan=targetRequest?.let { TargetPlan.create(data,it.target,it.serviceKey) }
@@ -1158,15 +1190,22 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         var completed=0
         synchronized(testStateLock) {
             activeTestBatch=batchId
+            activeTestPauseOnScreenOff=pauseOnScreenOff
             publishTestState(batchId,request,remaining,selected.size,0,selected.isNotEmpty(),begin=true)
         }
         if(selected.isEmpty()) {event("message",if(targetRequest!=null && plan==null)"分流目标已变化，已取消测速" else "没有可测速的节点");return@withLock null}
         if(!quiet)event("message","正在测试 ${selected.size} 个节点")
+        val deferredByPower=java.util.concurrent.atomic.AtomicBoolean(false)
         val job=scope.launch(start=CoroutineStart.LAZY) {
             val concurrency=com.zane.zanebox.data.SettingDefaults.testConcurrency(data.setting("testConcurrency"))
             val pending=java.util.concurrent.ConcurrentLinkedQueue<NodeStatusUpdate>()
             val pings=java.util.concurrent.ConcurrentHashMap<Long,Int>()
             var finished=false
+            fun canContinue():Boolean {
+                if(SamplingPolicy.shouldContinueTestBatch(pauseOnScreenOff,power.isInteractive,power.isDeviceIdleMode)) return true
+                deferredByPower.set(true)
+                return false
+            }
             fun flush() {
                 val updates=generateSequence { pending.poll() }.toList();if(updates.isEmpty())return
                 // Batch validation and commit share this lock with cancellation; superseded work cannot land late.
@@ -1216,12 +1255,14 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
                                 val task=currentCoroutineContext()[Job]!!
                                 while(true) {
                                     ensureActive()
+                                    if(!canContinue()) break
                                     val idx=nextIndex.getAndIncrement()
                                     if(idx>=selected.size) break
                                     val id=selected[idx]
-                                    val ping=try {engine.test(prepared.build(id),testUrl,timeout,frontDelays=frontDelays){task.isActive}}
+                                    val ping=try {engine.test(prepared.build(id),testUrl,timeout,frontDelays=frontDelays){task.isActive && canContinue()}}
                                         catch(e:Exception){if(e is CancellationException)throw e;-1}
                                     ensureActive()
+                                    if(!canContinue()) break
                                     pings[id]=ping
                                     pending.add(NodeStatusUpdate(id,outbounds.getValue(id),ping,if(ping>0)3 else 1))
                                 }
@@ -1229,35 +1270,51 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
                         }
                     }
                 }
-                finished=true
-            } catch(e:CancellationException) {throw e}
+                finished=!deferredByPower.get()
+            } catch(e:CancellationException) {
+                if(pauseOnScreenOff && !SamplingPolicy.shouldContinueTestBatch(true,power.isInteractive,power.isDeviceIdleMode)) {
+                    deferredByPower.set(true)
+                }
+                throw e
+            }
             catch(e:Exception) {event("message",safeError(e));throw e}
             finally {
                 withContext(NonCancellable) {
                     flusher.cancelAndJoin()
                     flush()
+                    if(deferredByPower.get()) onScreenOffDeferred?.invoke()
                     if(finished && plan!=null)commitTargetChoice(batchId,plan,pings)
                     synchronized(testStateLock) {
                         if(activeTestBatch==batchId) {
+                            activeTestPauseOnScreenOff=false
                             publishTestState(batchId,request,emptyList(),selected.size,completed,false)
                         }
                     }
                 }
             }
-            if(plan==null && !quiet)synchronized(testStateLock) {if(activeTestBatch==batchId)event("message","测速完成：${selected.size} 个节点")}
+            if(plan==null && !quiet && !deferredByPower.get())synchronized(testStateLock) {if(activeTestBatch==batchId)event("message","测速完成：${selected.size} 个节点")}
         }
         job.invokeOnCompletion {
             val shouldResume=synchronized(testStateLock) {
+                if(activeTestBatch==batchId) activeTestPauseOnScreenOff=false
                 if(manualTestReserveToken==reserveToken) { manualTestReserved=false;true } else false
             }
             if(shouldResume && !destroyed && current.get().connectionState==RuntimeState.CONNECTED) {
                 networkRefresh.resumeIfDeferred()
                 wakeDeferredFixedSmartNodeTests()
-                if(SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode)) chainTestsWake.trySend(Unit)
+                if(SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode)) {
+                    chainTestsWake.trySend(Unit)
+                    scope.launch { runDeferredSubscriptionTestsIfAllowed() }
+                }
             }
         }
         launchedJob=job
-        tests=job;job.start();job
+        synchronized(testStateLock) { tests=job }
+        job.start()
+        if(pauseOnScreenOff && !SamplingPolicy.shouldContinueTestBatch(true,power.isInteractive,power.isDeviceIdleMode)) {
+            job.cancel()
+        }
+        job
         } finally {
             if(launchedJob==null) {
                 val shouldResume=synchronized(testStateLock) {
@@ -1650,7 +1707,14 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         val enabled=latest.groups.filter { it.enabled }.mapTo(HashSet()) { it.id }
         val ids=latest.nodes.filter { it.groupId in groupIds && it.groupId in enabled }.map { it.id }
         if(ids.isEmpty()) return
-        runCatching { startTests(JSONArray(ids), quiet=true) }
+        runCatching {
+            startTests(
+                JSONArray(ids),
+                quiet=true,
+                pauseOnScreenOff=true,
+                onScreenOffDeferred={ synchronized(testStateLock) { deferredSubscriptionTestGroups.addAll(groupIds) } },
+            )
+        }
             .onFailure {
                 synchronized(testStateLock) { deferredSubscriptionTestGroups.addAll(groupIds) }
                 android.util.Log.w("LinksRuntime","deferred subscription measurement failed",it)
@@ -1938,8 +2002,9 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
             try {
                 for(group in due) {
                     if(current.get().connectionState!=RuntimeState.CONNECTED)break
-                    val lock=(getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK,"zanebox:subscription").apply{setReferenceCounted(false);acquire(8*60000L)}
-                    try {withTimeout(8*60000L) {
+                    val budgetMs=SamplingPolicy.subscriptionApplyWakeLockTimeoutMs(power.isInteractive,power.isDeviceIdleMode)
+                    val lock=(getSystemService(Context.POWER_SERVICE) as android.os.PowerManager).newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK,"zanebox:subscription").apply{setReferenceCounted(false);acquire(budgetMs)}
+                    try {withTimeout(budgetMs) {
                         val pending=JSONObject(group.options).optJSONObject("subscriptionRuntime")?.optString("state") in setOf("applying","apply-error")
                         val updated=if(pending)group else SubscriptionUpdater.update(store,group,this@ZaneRuntime,connected=true,automatic=true)
                         // The :bg process must not initialize a second WorkManager instance.

@@ -419,8 +419,8 @@ func TestURLTestGroupCancelsInFlightProbeAndSkipsRetryOnDevicePause(t *testing.T
 	}
 	defer grp.Close()
 
+	// Deliberately do NOT call Touch(): PostStart initial probe must still be canceled on DevicePause.
 	grp.PostStart()
-	grp.Touch()
 
 	// Wait until the first probe attempt is in flight.
 	deadline := time.Now().Add(time.Second)
@@ -436,10 +436,73 @@ func TestURLTestGroupCancelsInFlightProbeAndSkipsRetryOnDevicePause(t *testing.T
 	select {
 	case <-probe.canceled:
 	case <-time.After(time.Second):
-		t.Fatal("in-flight URLTest probe was not canceled on DevicePause")
+		t.Fatal("in-flight PostStart URLTest probe (without Touch) was not canceled on DevicePause")
 	}
 	time.Sleep(50 * time.Millisecond)
 	if got := probe.dials.Load(); got != 1 {
 		t.Fatalf("expected no failure retry after DevicePause, got %d dials", got)
+	}
+}
+
+func TestURLTestGroupConcurrentPauseWakeAndCloseNoDeadlock(t *testing.T) {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for iter := 0; iter < 40; iter++ {
+			ctx := pause.WithDefaultManager(service.ContextWithDefaultRegistry(context.Background()))
+			pauseManager := service.FromContext[pause.Manager](ctx)
+			history := urltest.NewHistoryStorage()
+			ctx = service.ContextWithPtr(ctx, history)
+
+			probe := newCountingProbeOutbound("node-race", errors.New("fail"))
+			grp, err := group.NewURLTestGroup(ctx, nil, log.NewNOPFactory().Logger(), []adapter.Outbound{probe}, "http://127.0.0.1:1/generate_204", 5*time.Millisecond, 50, 10*time.Millisecond, false)
+			if err != nil {
+				t.Errorf("NewURLTestGroup failed: %v", err)
+				return
+			}
+			grp.PostStart()
+			grp.Touch()
+
+			stopCh := make(chan struct{})
+			pauseDone := make(chan struct{})
+			go func() {
+				defer close(pauseDone)
+				for {
+					select {
+					case <-stopCh:
+						return
+					default:
+						pauseManager.DevicePause()
+						pauseManager.NetworkPause()
+						pauseManager.NetworkWake()
+						pauseManager.DeviceWake()
+					}
+				}
+			}()
+			touchDone := make(chan struct{})
+			go func() {
+				defer close(touchDone)
+				for {
+					select {
+					case <-stopCh:
+						return
+					default:
+						grp.Touch()
+					}
+				}
+			}()
+
+			time.Sleep(15 * time.Millisecond)
+			_ = grp.Close()
+			close(stopCh)
+			<-pauseDone
+			<-touchDone
+		}
+	}()
+
+	select {
+	case <-done:
+	case <-time.After(10 * time.Second):
+		t.Fatal("deadlock detected during concurrent DevicePause/Wake/Touch/idle-exit/Close")
 	}
 }

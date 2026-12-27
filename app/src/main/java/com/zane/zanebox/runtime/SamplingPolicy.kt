@@ -21,6 +21,10 @@ internal object SamplingPolicy {
     fun shouldMeasureSubscriptionImmediately(interactive: Boolean, deviceIdle: Boolean) =
         allowBackgroundAutoTest(interactive, deviceIdle)
 
+    /** Manual user-triggered node tests keep running on screen-off; automatic subscription batches stop and defer. */
+    fun shouldContinueTestBatch(pauseOnScreenOff: Boolean, interactive: Boolean, deviceIdle: Boolean) =
+        !pauseOnScreenOff || allowBackgroundAutoTest(interactive, deviceIdle)
+
     fun subscriptionApplyWakeLockTimeoutMs(interactive: Boolean, deviceIdle: Boolean) =
         if (allowBackgroundAutoTest(interactive, deviceIdle)) 8 * 60_000L else 60_000L
 

@@ -236,7 +236,9 @@ type URLTestGroup struct {
 	ctx                          context.Context
 	outbound                     adapter.OutboundManager
 	pause                        pause.Manager
+	pauseCallbackAccess          sync.Mutex
 	pauseCallback                *list.Element[pause.Callback]
+	pauseClosed                  bool
 	logger                       log.Logger
 	outbounds                    []adapter.Outbound
 	link                         string
@@ -312,13 +314,64 @@ func (g *URLTestGroup) cancelInFlightLocked() {
 	}
 }
 
+// Lock hierarchy: pauseCallbackAccess -> pause.Manager.access -> g.access.
+// Never call RegisterCallback/UnregisterCallback while holding g.access.
+func (g *URLTestGroup) onPauseEvent(event int) {
+	g.access.Lock()
+	defer g.access.Unlock()
+	switch event {
+	case pause.EventDevicePaused, pause.EventNetworkPause:
+		if g.ticker != nil {
+			g.ticker.Stop()
+		}
+		if event == pause.EventDevicePaused {
+			g.cancelInFlightLocked()
+		}
+	case pause.EventDeviceWake, pause.EventNetworkWake:
+		// Never resume ticker on EventNetworkWake while the device is still paused.
+		if g.ticker != nil && !g.closed.Load() && !g.isPaused() {
+			g.ticker.Reset(g.interval)
+		}
+	}
+}
+
+func (g *URLTestGroup) ensurePauseCallback() {
+	if g.pause == nil || g.closed.Load() {
+		return
+	}
+	g.pauseCallbackAccess.Lock()
+	defer g.pauseCallbackAccess.Unlock()
+	if g.pauseClosed || g.closed.Load() || g.pauseCallback != nil {
+		return
+	}
+	g.pauseCallback = g.pause.RegisterCallback(g.onPauseEvent)
+}
+
+func (g *URLTestGroup) unregisterPauseCallback() {
+	if g.pause == nil {
+		return
+	}
+	g.pauseCallbackAccess.Lock()
+	g.pauseClosed = true
+	cb := g.pauseCallback
+	g.pauseCallback = nil
+	g.pauseCallbackAccess.Unlock()
+	if cb != nil {
+		g.pause.UnregisterCallback(cb)
+	}
+}
+
 func (g *URLTestGroup) PostStart() {
 	g.lastActiveNs.Store(int64(elapsedBootTime()))
 	if g.managedTest {
 		return
 	}
+	g.ensurePauseCallback()
 	g.access.Lock()
 	defer g.access.Unlock()
+	if g.closed.Load() {
+		return
+	}
 	g.started.Store(true)
 	g.lastActive.Store(time.Now())
 	if g.isPaused() {
@@ -332,6 +385,7 @@ func (g *URLTestGroup) Touch() {
 	if g.managedTest || !g.started.Load() {
 		return
 	}
+	g.ensurePauseCallback()
 	g.access.Lock()
 	defer g.access.Unlock()
 	if g.closed.Load() {
@@ -346,45 +400,24 @@ func (g *URLTestGroup) Touch() {
 		ticker.Stop()
 	}
 	g.ticker = ticker
-	if g.pause != nil {
-		g.pauseCallback = g.pause.RegisterCallback(func(event int) {
-			g.access.Lock()
-			defer g.access.Unlock()
-			switch event {
-			case pause.EventDevicePaused, pause.EventNetworkPause:
-				if g.ticker != nil {
-					g.ticker.Stop()
-				}
-				if event == pause.EventDevicePaused {
-					g.cancelInFlightLocked()
-				}
-			case pause.EventDeviceWake, pause.EventNetworkWake:
-				// Never resume ticker on EventNetworkWake while the device is still paused.
-				if g.ticker != nil && !g.closed.Load() && !g.isPaused() {
-					g.ticker.Reset(g.interval)
-				}
-			}
-		})
-	}
 	go g.loopCheck(ticker, g.close)
 }
 
 func (g *URLTestGroup) Close() error {
 	g.access.Lock()
-	defer g.access.Unlock()
 	if g.closed.Swap(true) {
+		g.access.Unlock()
 		return nil
 	}
 	g.cancelInFlightLocked()
 	if g.ticker != nil {
 		g.ticker.Stop()
 		g.ticker = nil
-		if g.pause != nil && g.pauseCallback != nil {
-			g.pause.UnregisterCallback(g.pauseCallback)
-			g.pauseCallback = nil
-		}
 	}
 	close(g.close)
+	g.access.Unlock()
+
+	g.unregisterPauseCallback()
 	return nil
 }
 
@@ -457,10 +490,6 @@ func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{})
 			if g.ticker == ticker {
 				g.ticker.Stop()
 				g.ticker = nil
-				if g.pause != nil && g.pauseCallback != nil {
-					g.pause.UnregisterCallback(g.pauseCallback)
-					g.pauseCallback = nil
-				}
 			}
 			g.access.Unlock()
 			return
@@ -515,6 +544,7 @@ func (g *URLTestGroup) urlTestRound(ctx context.Context, force bool) (map[string
 	if g.managedTest || g.isPaused() || g.closed.Load() {
 		return make(map[string]uint16), false, nil
 	}
+	g.ensurePauseCallback()
 	if unified, configured := urltest.UnifiedDelayPolicy(g.ctx); configured {
 		ctx = urltest.WithUnifiedDelay(ctx, unified)
 	}
