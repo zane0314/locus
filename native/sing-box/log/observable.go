@@ -146,6 +146,29 @@ func (f *defaultFactory) UnSubscribe(sub observable.Subscription[Entry]) {
 	f.observer.UnSubscribe(sub)
 }
 
+// LevelAwarePlatformWriter is an optional extension of PlatformWriter that lets
+// the logger short-circuit formatting before allocating strings for filtered levels.
+type LevelAwarePlatformWriter interface {
+	PlatformWriter
+	LogLevel() Level
+}
+
+func platformWriterAccepts(writer PlatformWriter, level Level) bool {
+	if aware, ok := writer.(LevelAwarePlatformWriter); ok {
+		return level <= aware.LogLevel()
+	}
+	return true
+}
+
+func (f *defaultFactory) hasActivePlatformWriter(level Level) bool {
+	for _, writer := range f.loadPlatformWriters() {
+		if platformWriterAccepts(writer, level) {
+			return true
+		}
+	}
+	return false
+}
+
 func (f *defaultFactory) output(ctx context.Context, level Level, tag string, message string, timestamp time.Time) {
 	if level <= f.level && (f.needConsole || level == LevelPanic || level == LevelFatal) {
 		formatted := f.formatter.Format(ctx, level, tag, message, timestamp)
@@ -162,8 +185,16 @@ func (f *defaultFactory) output(ctx context.Context, level Level, tag string, me
 	}
 	platformWriters := f.loadPlatformWriters()
 	if len(platformWriters) > 0 {
-		platformMessage := f.platformFormatter.Format(ctx, level, tag, message, timestamp)
+		var platformMessage string
+		formatted := false
 		for _, platformWriter := range platformWriters {
+			if !platformWriterAccepts(platformWriter, level) {
+				continue
+			}
+			if !formatted {
+				platformMessage = f.platformFormatter.Format(ctx, level, tag, message, timestamp)
+				formatted = true
+			}
 			platformWriter.WriteMessage(level, platformMessage)
 		}
 	}
@@ -178,8 +209,7 @@ type observableLogger struct {
 
 func (l *observableLogger) Log(ctx context.Context, level Level, args []any) {
 	level = OverrideLevelFromContext(level, ctx)
-	platformWriters := l.loadPlatformWriters()
-	if level > l.level && len(platformWriters) == 0 && !l.needObservable {
+	if level > l.level && !l.needObservable && !l.hasActivePlatformWriter(level) {
 		return
 	}
 	nowTime := time.Now()

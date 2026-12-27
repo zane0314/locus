@@ -40,12 +40,18 @@ func (c *CacheFile) FakeIPMetadata() *adapter.FakeIPMetadata {
 }
 
 func (c *CacheFile) FakeIPSaveMetadata(metadata *adapter.FakeIPMetadata) error {
+	if err := c.FlushFakeIP(); err != nil {
+		return err
+	}
 	return c.batch(func(tx *bbolt.Tx) error {
 		return putFakeIPMetadata(tx, metadata)
 	})
 }
 
 func (c *CacheFile) FakeIPReserve(metadata *adapter.FakeIPMetadata, current netip.Addr, reservedEnd netip.Addr) error {
+	if err := c.FlushFakeIP(); err != nil {
+		return err
+	}
 	return c.batch(func(tx *bbolt.Tx) error {
 		err := putFakeIPMetadata(tx, metadata)
 		if err != nil {
@@ -115,62 +121,48 @@ func deleteFakeIPRange(tx *bbolt.Tx, current netip.Addr, reservedEnd netip.Addr)
 	return nil
 }
 
-func (c *CacheFile) FakeIPStore(address netip.Addr, domain string) error {
-	return c.batch(func(tx *bbolt.Tx) error {
-		bucket, err := tx.CreateBucketIfNotExists(bucketFakeIP)
+func putFakeIPMapping(tx *bbolt.Tx, address netip.Addr, domain string) error {
+	bucket, err := tx.CreateBucketIfNotExists(bucketFakeIP)
+	if err != nil {
+		return err
+	}
+	// Cursor advancement is already persisted in 1024-address blocks by FakeIPReserve
+	// and finalized on Close/Reset; avoid rewriting keyMetadata on every domain lookup.
+	oldDomain := bucket.Get(address.AsSlice())
+	err = bucket.Put(address.AsSlice(), []byte(domain))
+	if err != nil {
+		return err
+	}
+	if address.Is4() {
+		bucket, err = tx.CreateBucketIfNotExists(bucketFakeIPDomain4)
+	} else {
+		bucket, err = tx.CreateBucketIfNotExists(bucketFakeIPDomain6)
+	}
+	if err != nil {
+		return err
+	}
+	if oldDomain != nil && bytes.Equal(bucket.Get(oldDomain), address.AsSlice()) {
+		err = bucket.Delete(oldDomain)
 		if err != nil {
 			return err
 		}
-		// Commit the allocation cursor with its mapping. Android may kill the
-		// process before Close or the former delayed metadata timer runs.
-		if raw := bucket.Get(keyMetadata); len(raw) != 0 {
-			var metadata adapter.FakeIPMetadata
-			if err := metadata.UnmarshalBinary(raw); err != nil {
-				return err
-			}
-			if address.Is4() {
-				metadata.Inet4Current = address
-			} else {
-				metadata.Inet6Current = address
-			}
-			encoded, err := metadata.MarshalBinary()
-			if err != nil {
-				return err
-			}
-			if err := bucket.Put(keyMetadata, encoded); err != nil {
-				return err
-			}
-		}
-		oldDomain := bucket.Get(address.AsSlice())
-		err = bucket.Put(address.AsSlice(), []byte(domain))
-		if err != nil {
-			return err
-		}
-		if address.Is4() {
-			bucket, err = tx.CreateBucketIfNotExists(bucketFakeIPDomain4)
-		} else {
-			bucket, err = tx.CreateBucketIfNotExists(bucketFakeIPDomain6)
-		}
-		if err != nil {
-			return err
-		}
-		if oldDomain != nil && bytes.Equal(bucket.Get(oldDomain), address.AsSlice()) {
-			err = bucket.Delete(oldDomain)
-			if err != nil {
-				return err
-			}
-		}
-		return bucket.Put([]byte(domain), address.AsSlice())
-	})
+	}
+	return bucket.Put([]byte(domain), address.AsSlice())
 }
 
-func (c *CacheFile) FakeIPStoreAsync(address netip.Addr, domain string, logger logger.Logger) {
+// StageFakeIP records a newly allocated mapping in the in-memory overlay so
+// concurrent lookups observe it immediately while persistence runs outside Store.addressAccess.
+func (c *CacheFile) StageFakeIP(address netip.Addr, domain string) {
 	c.saveFakeIPAccess.Lock()
 	if oldDomain, loaded := c.saveDomain[address]; loaded {
 		if address.Is4() {
-			delete(c.saveAddress4, oldDomain)
+			if c.saveAddress4[oldDomain] == address {
+				delete(c.saveAddress4, oldDomain)
+			}
 		} else {
-			delete(c.saveAddress6, oldDomain)
+			if c.saveAddress6[oldDomain] == address {
+				delete(c.saveAddress6, oldDomain)
+			}
 		}
 	}
 	c.saveDomain[address] = domain
@@ -180,20 +172,105 @@ func (c *CacheFile) FakeIPStoreAsync(address netip.Addr, domain string, logger l
 		c.saveAddress6[domain] = address
 	}
 	c.saveFakeIPAccess.Unlock()
-	go func() {
-		err := c.FakeIPStore(address, domain)
-		if err != nil {
-			logger.Warn("save FakeIP cache: ", err)
-		}
-		c.saveFakeIPAccess.Lock()
+}
+
+func (c *CacheFile) clearStagedFakeIP(address netip.Addr, domain string) {
+	c.saveFakeIPAccess.Lock()
+	if c.saveDomain[address] == domain {
 		delete(c.saveDomain, address)
-		if address.Is4() {
+	}
+	if address.Is4() {
+		if c.saveAddress4[domain] == address {
 			delete(c.saveAddress4, domain)
-		} else {
+		}
+	} else {
+		if c.saveAddress6[domain] == address {
 			delete(c.saveAddress6, domain)
 		}
-		c.saveFakeIPAccess.Unlock()
-	}()
+	}
+	c.saveFakeIPAccess.Unlock()
+}
+
+func (c *CacheFile) FakeIPStore(address netip.Addr, domain string) error {
+	err := c.batch(func(tx *bbolt.Tx) error {
+		return putFakeIPMapping(tx, address, domain)
+	})
+	c.clearStagedFakeIP(address, domain)
+	return err
+}
+
+// FakeIPStoreAsync coalesces concurrent writes into a single bbolt batch transaction
+// with zero idle goroutines or timers once drained.
+func (c *CacheFile) FakeIPStoreAsync(address netip.Addr, domain string, logger logger.Logger) {
+	c.StageFakeIP(address, domain)
+
+	c.fakeIPBatchAccess.Lock()
+	c.fakeIPPending[address] = domain
+	shouldStart := !c.fakeIPFlushing
+	if shouldStart {
+		c.fakeIPFlushing = true
+	}
+	c.fakeIPBatchAccess.Unlock()
+
+	if shouldStart {
+		go c.drainFakeIPBatch(logger)
+	}
+}
+
+func (c *CacheFile) drainFakeIPBatch(logger logger.Logger) {
+	for {
+		c.fakeIPBatchAccess.Lock()
+		if len(c.fakeIPPending) == 0 {
+			c.fakeIPFlushing = false
+			if c.fakeIPFlushCond != nil {
+				c.fakeIPFlushCond.Broadcast()
+			}
+			c.fakeIPBatchAccess.Unlock()
+			return
+		}
+		batch := c.fakeIPPending
+		c.fakeIPPending = make(map[netip.Addr]string)
+		gen := c.fakeIPGeneration
+		c.fakeIPBatchAccess.Unlock()
+
+		err := c.batch(func(tx *bbolt.Tx) error {
+			c.fakeIPBatchAccess.Lock()
+			stale := gen != c.fakeIPGeneration
+			c.fakeIPBatchAccess.Unlock()
+			if stale {
+				return nil
+			}
+			for addr, domain := range batch {
+				if putErr := putFakeIPMapping(tx, addr, domain); putErr != nil {
+					return putErr
+				}
+			}
+			return nil
+		})
+		if err != nil && logger != nil {
+			logger.Warn("save FakeIP cache: ", err)
+		}
+		for addr, domain := range batch {
+			c.clearStagedFakeIP(addr, domain)
+		}
+	}
+}
+
+// FlushFakeIP blocks until all queued asynchronous FakeIP mappings have been persisted.
+func (c *CacheFile) FlushFakeIP() error {
+	c.fakeIPBatchAccess.Lock()
+	defer c.fakeIPBatchAccess.Unlock()
+	for c.fakeIPFlushing || len(c.fakeIPPending) > 0 {
+		if !c.fakeIPFlushing && len(c.fakeIPPending) > 0 {
+			c.fakeIPFlushing = true
+			c.fakeIPBatchAccess.Unlock()
+			c.drainFakeIPBatch(c.logger)
+			c.fakeIPBatchAccess.Lock()
+			continue
+		}
+		c.fakeIPFlushCond.Wait()
+	}
+	return nil
 }
 
 func (c *CacheFile) FakeIPLoad(address netip.Addr) (string, bool) {
@@ -248,6 +325,20 @@ func (c *CacheFile) FakeIPLoadDomain(domain string, isIPv6 bool) (netip.Addr, bo
 }
 
 func (c *CacheFile) FakeIPReset() error {
+	c.fakeIPBatchAccess.Lock()
+	c.fakeIPGeneration++
+	clear(c.fakeIPPending)
+	for c.fakeIPFlushing {
+		c.fakeIPFlushCond.Wait()
+	}
+	c.fakeIPBatchAccess.Unlock()
+
+	c.saveFakeIPAccess.Lock()
+	clear(c.saveDomain)
+	clear(c.saveAddress4)
+	clear(c.saveAddress6)
+	c.saveFakeIPAccess.Unlock()
+
 	return c.batch(func(tx *bbolt.Tx) error {
 		for _, bucketName := range [][]byte{bucketFakeIP, bucketFakeIPDomain4, bucketFakeIPDomain6} {
 			if tx.Bucket(bucketName) == nil {

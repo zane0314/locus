@@ -553,12 +553,24 @@ fn url_test_options(item: &mut Map<String, Value>, data: &AppData) -> Result<(),
     if !(0..=65535).contains(&tolerance) {
         return Err("URLTest 容差须为 0–65535".to_string());
     }
+    let timeout_ms = data
+        .setting("testTimeout")
+        .parse::<i32>()
+        .unwrap_or(crate::models::TEST_TIMEOUT_MS)
+        .clamp(1000, 15_000);
+    let concurrency = data
+        .setting("testConcurrency")
+        .parse::<i32>()
+        .unwrap_or(crate::models::TEST_CONCURRENCY)
+        .clamp(1, 16);
     item.insert("url".into(), Value::String(data.setting("testUrl").to_string()));
     item.insert("interval".into(), Value::String(interval.to_string()));
     if interval_ms > 30 * 60_000 {
         item.insert("idle_timeout".into(), Value::String(interval.to_string()));
     }
     item.insert("tolerance".into(), Value::Number(tolerance.into()));
+    item.insert("timeout".into(), Value::String(format!("{timeout_ms}ms")));
+    item.insert("concurrency".into(), Value::Number(concurrency.into()));
     Ok(())
 }
 
@@ -1667,6 +1679,7 @@ fn build_config_impl(
         }
         Ok(resolved)
     };
+    let mut smart_auto_urltest_by_members: HashMap<Vec<String>, String> = HashMap::new();
     let resolve_smart_dest = |service: &str,
                               choice: &str,
                               data: &AppData,
@@ -1675,10 +1688,11 @@ fn build_config_impl(
                               eligible_by_group: &HashMap<i64, Vec<&Node>>,
                               beans: &BeanCache<'_>,
                               out: &mut Vec<Value>,
-                              tags: &mut HashSet<String>|
+                              tags: &mut HashSet<String>,
+                              auto_dedup: &mut HashMap<Vec<String>, String>|
      -> Result<Option<String>, String> {
         if choice == "auto" {
-            let cands: Vec<&Node> = candidate_nodes
+            let members: Vec<String> = candidate_nodes
                 .iter()
                 .copied()
                 .filter(|n| {
@@ -1687,28 +1701,32 @@ fn build_config_impl(
                             .as_ref()
                             .is_none_or(|ci| ci.chain_unavailable_reason(n).is_none())
                 })
+                .map(|n| format!("node-{}", n.id))
                 .collect();
-            if cands.is_empty() {
+            if members.is_empty() {
                 return Ok(None);
             }
-            let tag = format!("smart-{service}");
+            if let Some(existing_tag) = auto_dedup.get(&members) {
+                return Ok(Some(existing_tag.clone()));
+            }
+            let canonical_service = smart_policy_keys(data)
+                .into_iter()
+                .find(|k| smart_target(data, k) == "auto")
+                .unwrap_or_else(|| service.to_string());
+            let tag = format!("smart-{canonical_service}");
             if !tags.contains(&tag) {
                 let mut ut = Map::new();
                 ut.insert("type".into(), Value::String("urltest".to_string()));
                 ut.insert("tag".into(), Value::String(tag.clone()));
                 ut.insert(
                     "outbounds".into(),
-                    Value::Array(
-                        cands
-                            .iter()
-                            .map(|n| Value::String(format!("node-{}", n.id)))
-                            .collect(),
-                    ),
+                    Value::Array(members.iter().cloned().map(Value::String).collect()),
                 );
                 url_test_options(&mut ut, data)?;
                 out.push(Value::Object(ut));
                 tags.insert(tag.clone());
             }
+            auto_dedup.insert(members, tag.clone());
             Ok(Some(tag))
         } else if let Some(rest) = choice.strip_prefix("group:") {
             let Ok(gid) = rest.parse::<i64>() else {
@@ -1936,6 +1954,7 @@ fn build_config_impl(
                         &beans,
                         &mut out,
                         &mut tags,
+                        &mut smart_auto_urltest_by_members,
                     )? {
                         dest = google_dest;
                     }
@@ -1989,6 +2008,7 @@ fn build_config_impl(
                 &beans,
                 &mut out,
                 &mut tags,
+                &mut smart_auto_urltest_by_members,
             )? else {
                 continue;
             };
@@ -2057,14 +2077,15 @@ fn build_config_impl(
                 continue;
             }
 
-            let mut grouped: IndexMap<&'static str, Map<String, Value>> = IndexMap::new();
+            let mut grouped: IndexMap<&'static str, IndexMap<&'static str, IndexSet<String>>> =
+                IndexMap::new();
             let raw_rules = data.setting_or(&format!("smartRules.{service}"), "");
-            let push = |rule: &mut Map<String, Value>, k: &str, v: &str| {
-                let arr = rule
-                    .entry(k.to_string())
-                    .or_insert_with(|| Value::Array(Vec::new()));
-                if let Value::Array(vec) = arr {
-                    vec.push(Value::String(v.to_string()));
+            let push = |bucket: &mut IndexMap<&'static str, IndexSet<String>>,
+                        k: &'static str,
+                        v: &str| {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    bucket.entry(k).or_default().insert(trimmed.to_string());
                 }
             };
             for line in raw_rules.lines() {
@@ -2086,8 +2107,19 @@ fn build_config_impl(
                     }
                 }
             }
-            for (_, g_rule) in grouped {
-                add_smart(g_rule)?;
+            for (_, fields) in grouped {
+                let mut g_rule = Map::new();
+                for (k, values) in fields {
+                    if !values.is_empty() {
+                        g_rule.insert(
+                            k.to_string(),
+                            Value::Array(values.into_iter().map(Value::String).collect()),
+                        );
+                    }
+                }
+                if !g_rule.is_empty() {
+                    add_smart(g_rule)?;
+                }
             }
         }
     }
@@ -2343,11 +2375,18 @@ fn build_config_impl(
     if !family_applied {
         push_family_filter(&mut filtered_dns_rules, &Map::new(), final_strategy);
     }
+    // Remove identical consecutive DNS rules produced by fakeip/family expansion while preserving precedence.
+    let mut deduped_dns_rules: Vec<Value> = Vec::with_capacity(filtered_dns_rules.len());
+    for rule in filtered_dns_rules {
+        if deduped_dns_rules.last() != Some(&rule) {
+            deduped_dns_rules.push(rule);
+        }
+    }
 
     let dns = json!({
         "servers": dns_servers,
         "reverse_mapping": true,
-        "rules": filtered_dns_rules,
+        "rules": deduped_dns_rules,
         "final": if final_tag == "direct" { "dns-direct" } else { "dns-remote" },
         "strategy": final_strategy,
     });
@@ -2492,7 +2531,7 @@ fn build_config_impl(
     }
 
     if purpose == Purpose::Main {
-        prune_unused_wireguard_endpoints(&mut root);
+        prune_unused_stateful_and_orphan_outbounds(&mut root, data);
     }
 
     if purpose == Purpose::Main && !dynamic_chain_tags.is_empty() {
@@ -2502,22 +2541,45 @@ fn build_config_impl(
     sanitize_runtime(root, data, purpose, runtime_secret)
 }
 
-/// Drops WireGuard endpoints (and any unselected wrappers detouring through them)
-/// that are not reachable from active runtime routes, so idle WireGuard/WARP nodes
-/// in a subscription never spin up gVisor stacks, worker pools, or ClientBind loops.
-fn prune_unused_wireguard_endpoints(root: &mut Map<String, Value>) {
+/// Drops unreachable stateful outbounds/endpoints (`wireguard`, `anytls`) and orphan `merge-*`
+/// groups (plus any unselected wrappers detouring through them) in `Purpose::Main`, so idle
+/// nodes/groups never spin up gVisor stacks, worker pools, 30s cleanup tickers, or URLTest loops.
+fn prune_unused_stateful_and_orphan_outbounds(root: &mut Map<String, Value>, data: &AppData) {
     use std::collections::VecDeque;
 
-    let wg_tags: HashSet<String> = match root.get("endpoints").and_then(Value::as_array) {
-        Some(eps) if !eps.is_empty() => eps
-            .iter()
-            .filter_map(Value::as_object)
-            .filter(|o| o.get("type").and_then(Value::as_str) == Some("wireguard"))
-            .filter_map(|o| o.get("tag").and_then(Value::as_str).map(str::to_string))
-            .collect(),
-        _ => return,
-    };
-    if wg_tags.is_empty() {
+    let mut smart_referenced_merges: HashSet<String> = HashSet::new();
+    if data.setting("routeMode") == "rule" {
+        for service in smart_policy_keys(data) {
+            let target = smart_target(data, &service);
+            if let Some(rest) = target.strip_prefix("merge:") {
+                smart_referenced_merges.insert(format!("merge-{rest}"));
+            }
+        }
+    }
+
+    let mut prunable_tags: HashSet<String> = HashSet::new();
+    if let Some(eps) = root.get("endpoints").and_then(Value::as_array) {
+        for obj in eps.iter().filter_map(Value::as_object) {
+            if obj.get("type").and_then(Value::as_str) == Some("wireguard") {
+                if let Some(tag) = obj.get("tag").and_then(Value::as_str) {
+                    prunable_tags.insert(tag.to_string());
+                }
+            }
+        }
+    }
+    if let Some(outs) = root.get("outbounds").and_then(Value::as_array) {
+        for obj in outs.iter().filter_map(Value::as_object) {
+            let kind = obj.get("type").and_then(Value::as_str).unwrap_or("");
+            let tag = obj.get("tag").and_then(Value::as_str).unwrap_or("");
+            if tag.is_empty() {
+                continue;
+            }
+            if kind == "anytls" || (tag.starts_with("merge-") && !smart_referenced_merges.contains(tag)) {
+                prunable_tags.insert(tag.to_string());
+            }
+        }
+    }
+    if prunable_tags.is_empty() {
         return;
     }
 
@@ -2684,7 +2746,7 @@ fn prune_unused_wireguard_endpoints(root: &mut Map<String, Value>) {
         }
     }
 
-    let mut dropped: HashSet<String> = wg_tags
+    let mut dropped: HashSet<String> = prunable_tags
         .into_iter()
         .filter(|tag| !active_required.contains(tag))
         .collect();
@@ -3858,5 +3920,133 @@ mod tests {
         )
         .unwrap();
         assert_eq!(built_no_stats["route"]["find_process"], json!(false));
+    }
+
+    #[test]
+    fn prunes_unused_anytls_and_orphan_merges_and_dedups_smart_auto_and_passes_urltest_options() {
+        let mut data = sample_app_data(&[("selectedNodeId", "1"), ("selectedGroupId", "1")]);
+        data.groups[0].subscription_url = "https://sub.example/list".to_string();
+        data.nodes.push(Node {
+            id: 10,
+            group_id: 1,
+            name: "AnyTLS-Idle".to_string(),
+            outbound: r#"{"type":"anytls","server":"anytls.example","server_port":443,"password":"pw","tls":{"enabled":true}}"#.to_string(),
+            share_link: String::new(),
+            ping: -1,
+            tx: 0,
+            rx: 0,
+            order: 1,
+            status: 0,
+            metadata: "{}".to_string(),
+        });
+        data.merges.push(crate::models::MergeGroup {
+            id: 50,
+            name: "OrphanMerge".to_string(),
+            node_ids: vec![1, 10],
+            group_ids: vec![],
+            mode: "urltest".to_string(),
+            selected_id: 0,
+        });
+        data.merges.push(crate::models::MergeGroup {
+            id: 51,
+            name: "ActiveMerge".to_string(),
+            node_ids: vec![1],
+            group_ids: vec![],
+            mode: "urltest".to_string(),
+            selected_id: 0,
+        });
+        // Two smart services sharing identical `auto` members + one referencing merge:51 + duplicate rule lines.
+        data.settings.insert("smart.google.target".into(), "auto".into());
+        data.settings.insert(
+            "smartRules.google".into(),
+            "DOMAIN-SUFFIX,google.com\nDOMAIN-SUFFIX,google.com\nDOMAIN,www.google.com\nDOMAIN,www.google.com".into(),
+        );
+        data.settings.insert("smart.ai.target".into(), "auto".into());
+        data.settings.insert("smartRules.ai".into(), "DOMAIN-SUFFIX,openai.com".into());
+        data.settings.insert("smart.netflix.target".into(), "merge:51".into());
+        data.settings.insert("smartRules.netflix".into(), "DOMAIN-SUFFIX,netflix.com".into());
+
+        // Verify mild new defaults: urlTestTolerance=50, tcpConcurrent=false, tunStack=mixed, statsEnabled=true.
+        assert_eq!(data.setting("urlTestTolerance"), "50");
+        assert!(!data.bool_setting("tcpConcurrent", None));
+        assert_eq!(data.setting("tunStack"), "mixed");
+        assert!(data.bool_setting("statsEnabled", None));
+
+        // 1. In Main: orphan merge-50 is dropped; active merge-51 kept; identical smart-ai & smart-google share one urltest group;
+        //    unselected anytls (node-10) is dropped if not in active auto group, OR kept when auto group includes it.
+        //    First verify with smart.*.target = off so node-10 is strictly unselected:
+        let mut idle_anytls_data = data.clone();
+        idle_anytls_data.settings.insert("smart.google.target".into(), "off".into());
+        idle_anytls_data.settings.insert("smart.ai.target".into(), "off".into());
+        let main_idle: Value = serde_json::from_str(
+            &build_config(&idle_anytls_data, Purpose::Main, 0, "secret", None).unwrap(),
+        )
+        .unwrap();
+        let idle_outs = main_idle["outbounds"].as_array().unwrap();
+        assert!(!idle_outs.iter().any(|o| o["tag"] == "node-10"), "unselected anytls must be pruned in Main");
+        assert!(!idle_outs.iter().any(|o| o["tag"] == "merge-50"), "orphan merge-50 must be pruned in Main");
+        let merge51 = idle_outs.iter().find(|o| o["tag"] == "merge-51").expect("routed merge-51 must remain");
+        assert_eq!(merge51["tolerance"], json!(50));
+        assert_eq!(merge51["timeout"], json!("4000ms"));
+        assert_eq!(merge51["concurrency"], json!(6));
+
+        // Selecting node-10 keeps anytls in Main.
+        let mut selected_anytls = idle_anytls_data.clone();
+        selected_anytls.settings.insert("selectedNodeId".into(), "10".into());
+        let main_sel: Value = serde_json::from_str(
+            &build_config(&selected_anytls, Purpose::Main, 0, "secret", None).unwrap(),
+        )
+        .unwrap();
+        assert!(main_sel["outbounds"].as_array().unwrap().iter().any(|o| o["tag"] == "node-10"));
+
+        // Export retains both anytls and orphan merge-50.
+        let exported: Value = serde_json::from_str(
+            &build_config(&idle_anytls_data, Purpose::Export, 0, "", None).unwrap(),
+        )
+        .unwrap();
+        let exp_outs = exported["outbounds"].as_array().unwrap();
+        assert!(exp_outs.iter().any(|o| o["tag"] == "node-10"));
+        assert!(exp_outs.iter().any(|o| o["tag"] == "merge-50"));
+
+        // 2. Deduplicated `smart-*` auto urltest groups & deduplicated smartRules lines.
+        let main_dedup: Value = serde_json::from_str(
+            &build_config(&data, Purpose::Main, 0, "secret", None).unwrap(),
+        )
+        .unwrap();
+        let dedup_outs = main_dedup["outbounds"].as_array().unwrap();
+        let smart_auto_groups: Vec<&Value> = dedup_outs
+            .iter()
+            .filter(|o| {
+                o["type"] == "urltest"
+                    && o["tag"]
+                        .as_str()
+                        .is_some_and(|t| t.starts_with("smart-"))
+            })
+            .collect();
+        assert_eq!(
+            smart_auto_groups.len(),
+            1,
+            "identical smart-* auto urltest groups must be merged into one"
+        );
+        let shared_tag = smart_auto_groups[0]["tag"].as_str().unwrap();
+        assert_eq!(
+            crate::runtime_logic::resolve_target_group(&data, "auto", "google")
+                .unwrap()
+                .tag,
+            shared_tag
+        );
+        assert_eq!(
+            crate::runtime_logic::resolve_target_group(&data, "auto", "ai")
+                .unwrap()
+                .tag,
+            shared_tag
+        );
+        let route_rules = main_dedup["route"]["rules"].as_array().unwrap();
+        let google_rule = route_rules
+            .iter()
+            .find(|r| r.get("domain_suffix") == Some(&json!(["google.com"])))
+            .expect("google rule with deduplicated domain_suffix");
+        assert_eq!(google_rule["domain"], json!(["www.google.com"]));
+        assert_eq!(google_rule["outbound"], json!(shared_tag));
     }
 }

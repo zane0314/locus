@@ -1,9 +1,8 @@
 name: Locus Core Release Bot
 
+# sing-box 已回归纯 APK 内置维护：已停用每日 schedule 自动发核，
+# 仅保留手动 workflow_dispatch 入口供人工按需维护使用。
 on:
-  schedule:
-    # Daily at 09:30 Asia/Shanghai (01:30 UTC)
-    - cron: '30 1 * * *'
   workflow_dispatch:
     inputs:
       force:

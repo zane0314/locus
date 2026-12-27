@@ -114,7 +114,7 @@ pub struct AppData {
 }
 
 pub const TEST_TIMEOUT_MS: i32 = 4000;
-pub const TEST_CONCURRENCY: i32 = 12;
+pub const TEST_CONCURRENCY: i32 = 6;
 
 pub fn setting_default(key: &str) -> &'static str {
     match key {
@@ -131,7 +131,7 @@ pub fn setting_default(key: &str) -> &'static str {
         "bypassLanInCore" => "false",
         "blockWebRtc" => "false",
         "concurrentDial" => "false",
-        "tcpConcurrent" => "true",
+        "tcpConcurrent" => "false",
         "unifiedDelay" => "true",
         "autoTestSelectedNode" => "true",
         "sniff" => "true",
@@ -174,7 +174,7 @@ pub fn setting_default(key: &str) -> &'static str {
         }
         "rulesUpdateInterval" => "24h",
         "urlTestInterval" => "5m",
-        "urlTestTolerance" => "5",
+        "urlTestTolerance" => "50",
         "autoTestPowerMode" => "normal",
         "fragmentLength" => "100-200",
         "fragmentInterval" => "10-20",
@@ -189,7 +189,7 @@ pub fn setting_default(key: &str) -> &'static str {
         "muxMaxStreams" => "8",
         "testUrl" => "https://www.gstatic.com/generate_204",
         "testTimeout" => "4000",
-        "testConcurrency" => "12",
+        "testConcurrency" => "6",
         "apiPort" => "9090",
         "appTLSVersion" => "1.2",
         _ => "",

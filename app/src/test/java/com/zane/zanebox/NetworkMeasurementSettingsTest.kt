@@ -21,7 +21,8 @@ class NetworkMeasurementSettingsTest {
 
     @Test fun settingsReachEveryConfigPurposeAndRoundTrip() {
         val base=AppData(nodes=listOf(Node(1,1,"fixture","""{"type":"socks","server":"example.test","server_port":1080}""")),groups=listOf(Group(1,"fixture")))
-        assertTrue(base.bool("unifiedDelay")); assertTrue(base.bool("tcpConcurrent"))
+        assertTrue(base.bool("unifiedDelay")); assertFalse(base.bool("tcpConcurrent"))
+        assertEquals("50", base.setting("urlTestTolerance"))
         for(enabled in listOf(false,true)) {
             val data=base.copy(settings=mapOf("unifiedDelay" to enabled.toString(),"tcpConcurrent" to enabled.toString()))
             assertEquals(data.settings,AppData.fromJson(data.toJson()).settings)

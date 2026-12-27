@@ -58,6 +58,11 @@ type CacheFile struct {
 	saveDomain         map[netip.Addr]string
 	saveAddress4       map[string]netip.Addr
 	saveAddress6       map[string]netip.Addr
+	fakeIPBatchAccess  sync.Mutex
+	fakeIPPending      map[netip.Addr]string
+	fakeIPFlushing     bool
+	fakeIPFlushCond    *sync.Cond
+	fakeIPGeneration   uint64
 	saveRDRCAccess     sync.RWMutex
 	saveRDRC           map[saveCacheKey]bool
 	saveDNSCacheAccess sync.RWMutex
@@ -99,22 +104,25 @@ func New(ctx context.Context, logger logger.Logger, options option.CacheFileOpti
 			rdrcTimeout = 7 * 24 * time.Hour
 		}
 	}
-	return &CacheFile{
-		ctx:          ctx,
-		logger:       logger,
-		path:         filemanager.BasePath(ctx, path),
-		cacheID:      cacheIDBytes,
-		cacheIDText:  options.CacheID,
-		storeFakeIP:  options.StoreFakeIP,
-		storeRDRC:    options.StoreRDRC,
-		storeDNS:     options.StoreDNS,
-		rdrcTimeout:  rdrcTimeout,
-		saveDomain:   make(map[netip.Addr]string),
-		saveAddress4: make(map[string]netip.Addr),
-		saveAddress6: make(map[string]netip.Addr),
-		saveRDRC:     make(map[saveCacheKey]bool),
-		saveDNSCache: make(map[saveCacheKey]saveDNSCacheEntry),
+	cf := &CacheFile{
+		ctx:           ctx,
+		logger:        logger,
+		path:          filemanager.BasePath(ctx, path),
+		cacheID:       cacheIDBytes,
+		cacheIDText:   options.CacheID,
+		storeFakeIP:   options.StoreFakeIP,
+		storeRDRC:     options.StoreRDRC,
+		storeDNS:      options.StoreDNS,
+		rdrcTimeout:   rdrcTimeout,
+		saveDomain:    make(map[netip.Addr]string),
+		saveAddress4:  make(map[string]netip.Addr),
+		saveAddress6:  make(map[string]netip.Addr),
+		fakeIPPending: make(map[netip.Addr]string),
+		saveRDRC:      make(map[saveCacheKey]bool),
+		saveDNSCache:  make(map[saveCacheKey]saveDNSCacheEntry),
 	}
+	cf.fakeIPFlushCond = sync.NewCond(&cf.fakeIPBatchAccess)
+	return cf
 }
 
 func (c *CacheFile) Name() string {
@@ -145,6 +153,7 @@ func (c *CacheFile) Start(stage adapter.StartStage, scope *adapter.Scope) error 
 			return err
 		}
 		scope.Add(func() error {
+			_ = c.FlushFakeIP()
 			db := c.database()
 			if db == nil {
 				return nil

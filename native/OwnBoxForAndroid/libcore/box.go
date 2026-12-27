@@ -375,12 +375,13 @@ func (b *BoxInstance) Close() (err error) {
 	}
 	if b.isURLTest {
 		now := time.Now().UnixMilli()
-		if now-lastUrlTestGc.Load() > 2000 {
+		if now-lastUrlTestGc.Load() > 10000 {
 			lastUrlTestGc.Store(now)
-			// FreeOSMemory includes GC; retain the existing 2s rate limit.
+			// FreeOSMemory includes GC; throttle to 10s to avoid STW churn during batch URL tests.
 			go debug.FreeOSMemory()
 		}
 	}
+	platformLog.Flush()
 	return err
 }
 
@@ -394,6 +395,7 @@ func (b *BoxInstance) Sleep() {
 	if b.pauseManager != nil {
 		b.pauseManager.DevicePause()
 	}
+	platformLog.Flush()
 }
 
 func (b *BoxInstance) Wake() {

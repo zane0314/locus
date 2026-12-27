@@ -72,6 +72,10 @@ type interfaceMonitor struct {
 	myInterfaces                []string
 	defaultInterface            *control.Interface
 	defaultInterfaceInitialized bool
+	updating                    bool
+	hasPending                  bool
+	pendingName                 string
+	pendingIndex                int32
 }
 
 func newInterfaceMonitor(w *boxPlatformInterfaceWrapper, l logger.Logger) *interfaceMonitor {
@@ -226,24 +230,66 @@ func (m *interfaceMonitor) resolveInterface(interfaceName string, interfaceIndex
 	return nil, "", E.New("interface not found: ", interfaceName, "#", idx)
 }
 
-// UpdateDefaultInterface 对齐官方 libbox monitor.go updateDefaultInterface。
+// UpdateDefaultInterface 对齐官方 libbox monitor.go updateDefaultInterface，
+// 并在入口跳过重复无网/无效事件及合并并发排队事件，避免高频回调反复全量枚举网卡。
 func (m *interfaceMonitor) UpdateDefaultInterface(interfaceName string, interfaceIndex int32) {
+	if interfaceIndex != -1 && (interfaceIndex <= 0 || interfaceName == "") {
+		return
+	}
+	m.access.Lock()
+	if !m.active || m.closed {
+		m.access.Unlock()
+		return
+	}
+	// Duplicate lost-network notifications need neither UpdateInterfaces nor callbacks.
+	if interfaceIndex == -1 && m.defaultInterfaceInitialized && m.defaultInterface == nil && !m.updating {
+		m.access.Unlock()
+		return
+	}
+	if m.updating {
+		m.hasPending = true
+		m.pendingName = interfaceName
+		m.pendingIndex = interfaceIndex
+		m.access.Unlock()
+		return
+	}
+	m.updating = true
+	m.access.Unlock()
+
 	m.updates.Lock()
 	defer m.updates.Unlock()
+
+	curName, curIndex := interfaceName, interfaceIndex
+	for {
+		m.applyDefaultInterfaceUpdate(curName, curIndex)
+		m.access.Lock()
+		if !m.hasPending || !m.active || m.closed {
+			m.hasPending = false
+			m.updating = false
+			m.access.Unlock()
+			return
+		}
+		curName = m.pendingName
+		curIndex = m.pendingIndex
+		m.hasPending = false
+		m.access.Unlock()
+	}
+}
+
+func (m *interfaceMonitor) applyDefaultInterfaceUpdate(interfaceName string, interfaceIndex int32) {
 	m.access.Lock()
 	active := m.active && !m.closed
+	duplicateLost := interfaceIndex == -1 && m.defaultInterfaceInitialized && m.defaultInterface == nil
 	m.access.Unlock()
-	if !active {
+	if !active || duplicateLost {
 		return
 	}
 
 	totalStarted := time.Now()
 	m.wrapper.urlTestTrace("interface-update", "begin value=%s#%d", interfaceName, interfaceIndex)
-	// 官方：先刷新平台接口列表
-	// 诊断：计时 —— 每次事件（含 onCapabilitiesChanged 风暴）都会触发，
-	// 且 UpdateInterfaces 经 JNI 回调 Kotlin getInterfaces 全量枚举网卡。
+	// Skip full platform interface enumeration on lost-network (-1) transitions.
 	var updateElapsed time.Duration
-	if m.wrapper.networkManager != nil {
+	if interfaceIndex != -1 && m.wrapper.networkManager != nil {
 		start := time.Now()
 		if err := m.wrapper.networkManager.UpdateInterfaces(); err != nil {
 			m.logger.Error(E.Cause(err, "update interfaces"))

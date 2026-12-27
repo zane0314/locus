@@ -20,6 +20,7 @@ type Store struct {
 	logger  logger.Logger
 	storage adapter.FakeIPStorage
 
+	resetAccess   sync.RWMutex
 	addressAccess sync.Mutex
 	inet4         addressPool
 	inet6         addressPool
@@ -143,12 +144,27 @@ func (s *Store) Contains(address netip.Addr) bool {
 	return s.inet4.addressRange.Contains(address) || s.inet6.addressRange.Contains(address)
 }
 
+type fakeIPStageableStorage interface {
+	StageFakeIP(address netip.Addr, domain string)
+}
+
+type fakeIPFlushableStorage interface {
+	FlushFakeIP() error
+}
+
 func (s *Store) Close() error {
+	s.resetAccess.Lock()
+	defer s.resetAccess.Unlock()
 	if s.storage == nil {
 		return nil
 	}
 	s.addressAccess.Lock()
 	defer s.addressAccess.Unlock()
+	if flushable, ok := s.storage.(fakeIPFlushableStorage); ok {
+		if err := flushable.FlushFakeIP(); err != nil {
+			return err
+		}
+	}
 	s.inet4.resetReservation()
 	s.inet6.resetReservation()
 	return s.storage.FakeIPSaveMetadata(&adapter.FakeIPMetadata{
@@ -160,9 +176,11 @@ func (s *Store) Close() error {
 }
 
 func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
+	s.resetAccess.RLock()
+	defer s.resetAccess.RUnlock()
 	s.addressAccess.Lock()
-	defer s.addressAccess.Unlock()
 	if s.storage == nil {
+		s.addressAccess.Unlock()
 		return netip.Addr{}, E.New("FakeIP store is not started")
 	}
 	prefix := s.inet4.addressRange
@@ -170,6 +188,7 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
 		prefix = s.inet6.addressRange
 	}
 	if address, loaded := s.storage.FakeIPLoadDomain(domain, isIPv6); loaded && prefix.Contains(address) {
+		s.addressAccess.Unlock()
 		return address, nil
 	}
 
@@ -178,6 +197,7 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
 		pool = &s.inet6
 	}
 	if !pool.current.IsValid() {
+		s.addressAccess.Unlock()
 		if isIPv6 {
 			return netip.Addr{}, E.New("missing IPv6 fakeip address range")
 		}
@@ -201,6 +221,7 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
 		}
 		err := s.storage.FakeIPReserve(metadata, pool.current, reservedEnd)
 		if err != nil {
+			s.addressAccess.Unlock()
 			return netip.Addr{}, E.Cause(err, "save fakeip metadata")
 		}
 		pool.reservedEnd = reservedEnd
@@ -208,11 +229,21 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
 	}
 	pool.reservedCount--
 	pool.current = pool.next(pool.current)
-	err := s.storage.FakeIPStore(pool.current, domain)
+	allocated := pool.current
+	storage := s.storage
+	// Stage the mapping before releasing addressAccess so concurrent Lookup/Create calls
+	// see it immediately, while disk persistence executes outside addressAccess and lets
+	// bbolt.Batch coalesce concurrent writes into a single fdatasync.
+	if stageable, ok := storage.(fakeIPStageableStorage); ok {
+		stageable.StageFakeIP(allocated, domain)
+	}
+	s.addressAccess.Unlock()
+
+	err := storage.FakeIPStore(allocated, domain)
 	if err != nil {
 		return netip.Addr{}, E.Cause(err, "save FakeIP cache")
 	}
-	return pool.current, nil
+	return allocated, nil
 }
 
 func (s *Store) Lookup(address netip.Addr) (string, bool) {
@@ -220,6 +251,8 @@ func (s *Store) Lookup(address netip.Addr) (string, bool) {
 }
 
 func (s *Store) Reset() error {
+	s.resetAccess.Lock()
+	defer s.resetAccess.Unlock()
 	s.addressAccess.Lock()
 	defer s.addressAccess.Unlock()
 	if s.storage == nil {

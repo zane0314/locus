@@ -2,6 +2,7 @@ package dialer
 
 import (
 	"context"
+	"errors"
 	"net"
 	"net/netip"
 	"sync"
@@ -52,6 +53,10 @@ func (*serialFixture) ListenSerialNetworkPacket(context.Context, M.Socksaddr, []
 }
 
 func TestTCPConcurrentResolvePolicyAndCancellation(t *testing.T) {
+	prevStagger := tcpConcurrentStagger
+	tcpConcurrentStagger = 15 * time.Millisecond
+	defer func() { tcpConcurrentStagger = prevStagger }()
+
 	for _, parallelInterface := range []bool{false, true} {
 		for _, enabled := range []bool{false, true} {
 			d := &serialFixture{block: enabled}
@@ -60,7 +65,7 @@ func TestTCPConcurrentResolvePolicyAndCancellation(t *testing.T) {
 			if parallelInterface {
 				resolve = &resolveParallelNetworkDialer{resolveDialer: base, dialer: d}
 			}
-			ctx, cancel := context.WithTimeout(context.Background(), 60*time.Millisecond)
+			ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
 			conn, err := resolve.DialContext(ctx, "tcp", M.ParseSocksaddr("example.test:443"))
 			cancel()
 			if conn != nil {
@@ -113,6 +118,10 @@ func (*concurrentFixture) ListenPacket(context.Context, M.Socksaddr) (net.Packet
 }
 
 func TestTCPConcurrentRacesSameFamilyAndClosesLateSuccess(t *testing.T) {
+	prevStagger := tcpConcurrentStagger
+	tcpConcurrentStagger = 15 * time.Millisecond
+	defer func() { tcpConcurrentStagger = prevStagger }()
+
 	d := &concurrentFixture{ready: make(chan struct{}), closed: make(chan struct{})}
 	ctx, cancel := context.WithTimeout(context.Background(), time.Second)
 	defer cancel()
@@ -128,5 +137,67 @@ func TestTCPConcurrentRacesSameFamilyAndClosesLateSuccess(t *testing.T) {
 	case <-d.closed:
 	case <-time.After(time.Second):
 		t.Fatal("late successful loser leaked")
+	}
+}
+
+type staggerFixture struct {
+	started atomic.Int32
+	fn      func(ctx context.Context, addr netip.Addr) (net.Conn, error)
+}
+
+func (d *staggerFixture) DialContext(ctx context.Context, _ string, address M.Socksaddr) (net.Conn, error) {
+	d.started.Add(1)
+	return d.fn(ctx, address.Addr)
+}
+func (*staggerFixture) ListenPacket(context.Context, M.Socksaddr) (net.PacketConn, error) {
+	panic("not used")
+}
+
+func TestTCPConcurrentDefaultStagger250msFastFirstAndFastFail(t *testing.T) {
+	if tcpConcurrentStagger != 250*time.Millisecond {
+		t.Fatalf("expected default tcpConcurrentStagger=250ms, got %v", tcpConcurrentStagger)
+	}
+	addrs := []netip.Addr{netip.MustParseAddr("192.0.2.1"), netip.MustParseAddr("192.0.2.2")}
+
+	// 1. Healthy first address succeeds quickly -> second address is never dialed.
+	fast := &staggerFixture{
+		fn: func(ctx context.Context, addr netip.Addr) (net.Conn, error) {
+			a, b := net.Pipe()
+			_ = b.Close()
+			return a, nil
+		},
+	}
+	conn, err := dialConcurrentTCP(context.Background(), fast, "tcp", M.ParseSocksaddr("example.test:443"), addrs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.Close()
+	if got := fast.started.Load(); got != 1 {
+		t.Fatalf("fast first address should only dial 1 socket, got %d", got)
+	}
+
+	// 2. First address fails immediately -> second address launches immediately without waiting 250ms.
+	fastFail := &staggerFixture{
+		fn: func(ctx context.Context, addr netip.Addr) (net.Conn, error) {
+			if addr.String() == "192.0.2.1" {
+				return nil, errors.New("connection refused")
+			}
+			a, b := net.Pipe()
+			_ = b.Close()
+			return a, nil
+		},
+	}
+	start := time.Now()
+	conn2, err := dialConcurrentTCP(context.Background(), fastFail, "tcp", M.ParseSocksaddr("example.test:443"), addrs)
+	elapsed := time.Since(start)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = conn2.Close()
+	if fastFail.started.Load() != 2 {
+		t.Fatalf("expected 2 attempts on fast fail, got %d", fastFail.started.Load())
+	}
+	if elapsed >= 150*time.Millisecond {
+		t.Fatalf("fast-fail should not wait out 250ms stagger, took %v", elapsed)
 	}
 }

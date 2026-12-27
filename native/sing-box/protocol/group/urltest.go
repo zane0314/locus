@@ -47,6 +47,8 @@ type URLTest struct {
 	interval                     time.Duration
 	tolerance                    uint16
 	idleTimeout                  time.Duration
+	probeTimeout                 time.Duration
+	concurrency                  int
 	group                        *URLTestGroup
 	checkAccess                  sync.Mutex
 	interruptExternalConnections bool
@@ -64,6 +66,8 @@ func NewURLTest(ctx context.Context, router adapter.Router, logger log.ContextLo
 		interval:                     time.Duration(options.Interval),
 		tolerance:                    options.Tolerance,
 		idleTimeout:                  time.Duration(options.IdleTimeout),
+		probeTimeout:                 time.Duration(options.Timeout),
+		concurrency:                  options.Concurrency,
 		interruptExternalConnections: options.InterruptExistConnections,
 		managedTest:                  options.ManagedTest,
 	}
@@ -97,6 +101,7 @@ func (s *URLTest) Start(stage adapter.StartStage, scope *adapter.Scope) error {
 			return err
 		}
 		group.managedTest = s.managedTest
+		group.SetProbeOptions(s.probeTimeout, s.concurrency)
 		s.group = group
 	case adapter.StartStateStarted:
 		s.group.PostStart()
@@ -245,6 +250,8 @@ type URLTestGroup struct {
 	interval                     time.Duration
 	tolerance                    uint16
 	idleTimeout                  time.Duration
+	probeTimeout                 time.Duration
+	concurrency                  int
 	history                      *urltest.HistoryStorage
 	checking                     atomic.Bool
 	selectedOutboundTCP          common.TypedValue[adapter.Outbound]
@@ -295,12 +302,26 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 		interval:                     interval,
 		tolerance:                    tolerance,
 		idleTimeout:                  idleTimeout,
+		probeTimeout:                 C.TCPTimeout,
+		concurrency:                  6,
 		history:                      history,
 		close:                        make(chan struct{}),
 		pause:                        service.FromContext[pause.Manager](ctx),
 		interruptGroup:               interrupt.NewGroup(),
 		interruptExternalConnections: interruptExternalConnections,
 	}, nil
+}
+
+func (g *URLTestGroup) SetProbeOptions(timeout time.Duration, concurrency int) {
+	if timeout > 0 {
+		g.probeTimeout = timeout
+	}
+	if concurrency > 0 {
+		if concurrency > 16 {
+			concurrency = 16
+		}
+		g.concurrency = concurrency
+	}
 }
 
 func (g *URLTestGroup) isPaused() bool {
@@ -570,7 +591,7 @@ func (g *URLTestGroup) urlTestRound(ctx context.Context, force bool) (map[string
 	}()
 
 	startBoot := elapsedBootTime()
-	result := urlTestOutbounds(roundCtx, g.outbound, g.history, g.logger, g.outbounds, g.link, g.interval, force)
+	result := urlTestOutboundsWithOptions(roundCtx, g.outbound, g.history, g.logger, g.outbounds, g.link, g.interval, force, g.probeTimeout, g.concurrency)
 	if roundCtx.Err() != nil || g.isPaused() {
 		return make(map[string]uint16), false, roundCtx.Err()
 	}
@@ -649,18 +670,19 @@ type urlTestResult struct {
 }
 
 type urlTestBatch struct {
-	ctx      context.Context
-	outbound adapter.OutboundManager
-	pause    pause.Manager
-	history  *urltest.HistoryStorage
-	logger   log.Logger
-	batch    *batch.Batch[any]
-	checked  map[string]bool
-	groups   []adapter.OutboundGroup
-	access   sync.Mutex
-	result   map[string]uint16
-	stored   map[string]*adapter.URLTestHistory
-	deleted  []string
+	ctx          context.Context
+	outbound     adapter.OutboundManager
+	pause        pause.Manager
+	history      *urltest.HistoryStorage
+	logger       log.Logger
+	probeTimeout time.Duration
+	batch        *batch.Batch[any]
+	checked      map[string]bool
+	groups       []adapter.OutboundGroup
+	access       sync.Mutex
+	result       map[string]uint16
+	stored       map[string]*adapter.URLTestHistory
+	deleted      []string
 }
 
 func (b *urlTestBatch) isPaused() bool {
@@ -674,17 +696,31 @@ func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
 }
 
 func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
-	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](6))
+	return urlTestOutboundsWithOptions(ctx, outboundManager, history, logger, outbounds, link, interval, force, C.TCPTimeout, 6)
+}
+
+func urlTestOutboundsWithOptions(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool, probeTimeout time.Duration, concurrency int) map[string]uint16 {
+	if probeTimeout <= 0 {
+		probeTimeout = C.TCPTimeout
+	}
+	if concurrency <= 0 {
+		concurrency = 6
+	}
+	if concurrency > 16 {
+		concurrency = 16
+	}
+	b, _ := batch.New(ctx, batch.WithConcurrencyNum[any](concurrency))
 	testBatch := &urlTestBatch{
-		ctx:      ctx,
-		outbound: outboundManager,
-		pause:    service.FromContext[pause.Manager](ctx),
-		history:  history,
-		logger:   logger,
-		batch:    b,
-		checked:  make(map[string]bool),
-		result:   make(map[string]uint16),
-		stored:   make(map[string]*adapter.URLTestHistory),
+		ctx:          ctx,
+		outbound:     outboundManager,
+		pause:        service.FromContext[pause.Manager](ctx),
+		history:      history,
+		logger:       logger,
+		probeTimeout: probeTimeout,
+		batch:        b,
+		checked:      make(map[string]bool),
+		result:       make(map[string]uint16),
+		stored:       make(map[string]*adapter.URLTestHistory),
 	}
 	if testBatch.isPaused() {
 		return testBatch.result
@@ -742,7 +778,7 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 					return nil, nil
 				}
 				runProbe := func() urlTestResult {
-					testCtx, cancel := context.WithTimeout(b.ctx, C.TCPTimeout)
+					testCtx, cancel := context.WithTimeout(b.ctx, b.probeTimeout)
 					defer cancel()
 					testChan := make(chan urlTestResult, 1)
 					go func() {

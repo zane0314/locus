@@ -102,7 +102,8 @@ class ChainRoutingTest {
         listOf("selector","urltest").forEach { mode->
             listOf(false,true).forEach { byGroup->
                 val merge=MergeGroup(1,"链路汇总",nodeIds=if(byGroup)emptyList()else listOf(1,6,7),groupIds=if(byGroup)listOf(1)else emptyList(),mode=mode,selectedId=6)
-                val out=outputs(base.copy(nodes=listOf(attached)+base.nodes.drop(1)+standalone+automatic,merges=listOf(merge)))
+                val mergeRule=RouteRule(1,"domain",domains="merge.fixture.test",outbound="merge:1")
+                val out=outputs(base.copy(nodes=listOf(attached)+base.nodes.drop(1)+standalone+automatic,merges=listOf(merge),rules=listOf(mergeRule)))
                 val members=out.getValue("merge-1").getJSONArray("outbounds")
                 assertEquals(listOf("node-1","node-6","node-7"),(0 until members.length()).map { members.getString(it) })
                 assertEquals("node-1-hop",out.getValue("node-1").getString("detour"))
@@ -125,6 +126,11 @@ class ChainRoutingTest {
         val dynamic=base.nodes.first().withChainTargets(ChainTargets("group:2","group:3"))
         val d=base.copy(nodes=listOf(dynamic)+base.nodes.drop(1),groups=base.groups.map { if(it.id==1L)it.copy(subscriptionUrl="https://fixture.test/sub")else it },
             merges=listOf(MergeGroup(1,"动态节点",nodeIds=listOf(1),mode="urltest"),MergeGroup(2,"动态分组",groupIds=listOf(1),mode="urltest"),MergeGroup(3,"普通节点",nodeIds=listOf(2,3),mode="urltest")),
+            rules=listOf(
+                RouteRule(1,"domain",domains="m1.fixture.test",outbound="merge:1"),
+                RouteRule(2,"domain",domains="m2.fixture.test",outbound="merge:2"),
+                RouteRule(3,"domain",domains="m3.fixture.test",outbound="merge:3"),
+            ),
             settings=base.settings+mapOf("homeAutoSelect" to "true","smart.ai.target" to "auto","smartRules.ai" to "DOMAIN,ai.fixture.test"))
         val out=outputs(d)
         listOf("merge-1","merge-2","home-auto","smart-ai").forEach { assertTrue(it,out.getValue(it).getBoolean("managed_test")) }

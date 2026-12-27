@@ -1648,32 +1648,10 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         if(ownsAutoTestAlarm){getSystemService(android.app.AlarmManager::class.java).cancel(autoTestAlarm);ownsAutoTestAlarm=false}
     }
     @Synchronized private fun armAutoTestAlarm() {
-        val data=appliedData
-        val unmanagedGroups=activeUrlTestGroups-managedUrlTestGroups
-        if(destroyed || data==null || data.setting("autoTestPowerMode")!="normal" || current.get().connectionState!=RuntimeState.CONNECTED || unmanagedGroups.isEmpty() || !SamplingPolicy.allowBackgroundAutoTest(power.isInteractive,power.isDeviceIdleMode)) {
-            cancelAutoTestAlarm();return
-        }
-        val nextDelay=SamplingPolicy.coalescedAutoTestDelay(
-            unmanagedGroups.map {engine.urlTestDueIn(it)},
-            urlTestIntervalMs(data),
-        )
-        if(nextDelay==null) {cancelAutoTestAlarm();return}
-        val alarms=getSystemService(android.app.AlarmManager::class.java)
-        val triggerAt=SystemClock.elapsedRealtime()+maxOf(nextDelay,500L)
-        var exact=Build.VERSION.SDK_INT<31 || alarms.canScheduleExactAlarms()
-        try {
-            if(exact)alarms.setExactAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP,triggerAt,autoTestAlarm)
-            else alarms.setAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP,triggerAt,autoTestAlarm)
-        } catch(_:SecurityException) {
-            alarms.setAndAllowWhileIdle(android.app.AlarmManager.ELAPSED_REALTIME_WAKEUP,triggerAt,autoTestAlarm)
-            exact=false
-        }
-        if(!exact && !inexactAlarmWarned) {
-            inexactAlarmWarned=true
-            event("message","系统未允许精确闹钟，后台测速可能延迟")
-            android.util.Log.i("LinksAutoTest","alarm=inexact mode=normal")
-        }
-        ownsAutoTestAlarm=true
+        // Unmanaged URLTest groups are scheduled solely by Go's pause-aware URLTestGroup ticker while
+        // interactive (with screen-on catch-up in onScreenOnAutoTest). Keep the duplicate AlarmManager
+        // wakeup cancelled to avoid dual-scheduling and repeated setExactAndAllowWhileIdle churn.
+        cancelAutoTestAlarm()
     }
     @Synchronized private fun onAutoTestAlarm() {
         ownsAutoTestAlarm=false

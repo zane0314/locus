@@ -675,8 +675,14 @@ pub fn resolve_target_group(data: &AppData, target: &str, service_key: &str) -> 
             && rule_mode
             && !smart_target_node_ids(data, &choice).is_empty()
         {
+            // Align with config_builder's deduplication of identical `smart-*` auto URLTest groups:
+            // reuse the first active `auto` service's tag when multiple services share the same member set.
+            let canonical_service = crate::route_rules::smart_policy_keys(data)
+                .into_iter()
+                .find(|k| crate::route_rules::smart_target(data, k) == "auto")
+                .unwrap_or_else(|| service_key.to_string());
             Some(TargetGroup {
-                tag: format!("smart-{service_key}"),
+                tag: format!("smart-{canonical_service}"),
                 url_test: true,
                 merge_id: 0,
             })

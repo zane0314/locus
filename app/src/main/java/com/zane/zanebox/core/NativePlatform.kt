@@ -29,6 +29,37 @@ internal fun shouldIncludePlatformInterface(name: String, isLoopback: Boolean): 
     return true
 }
 
+/**
+ * Extracts only stable routing/DNS identity fields so transient Android IPv6 RA lifetime
+ * churn in LinkProperties.toString() does not trigger redundant JNI interface refreshes.
+ */
+internal fun buildStableNetworkKey(
+    networkHandle: Long?,
+    interfaceName: String,
+    interfaceIndex: Int,
+    addresses: Collection<String>,
+    dnsServers: Collection<String>,
+    notMetered: Boolean,
+    validated: Boolean,
+    isWifi: Boolean,
+): String {
+    val addrSig = addresses
+        .asSequence()
+        .map { it.substringBefore('%').trim() }
+        .filter { it.isNotEmpty() && !it.startsWith("fe80:", ignoreCase = true) }
+        .distinct()
+        .sorted()
+        .joinToString(",")
+    val dnsSig = dnsServers
+        .asSequence()
+        .map { it.substringBefore('%').trim() }
+        .filter { it.isNotEmpty() }
+        .distinct()
+        .sorted()
+        .joinToString(",")
+    return "${networkHandle ?: 0L}|$interfaceName|$interfaceIndex|$addrSig|$dnsSig|$notMetered|$validated|$isWifi"
+}
+
 @Keep
 class NativePlatform(
     private val context:Context,
@@ -52,13 +83,15 @@ class NativePlatform(
     private var receiverRegistered=false
     private var registered=false
     private var networkCallbackThread:android.os.HandlerThread?=null
+    @Volatile private var networkCallbackHandler:android.os.Handler?=null
+    private val selectNetworkRunnable=Runnable { selectNetwork() }
     private var lastNetwork=""
     @Volatile private var lastValidatedSignature=""
     private val uidPackages=android.util.LruCache<Int,String>(256)
     private val packageReceiver=object:android.content.BroadcastReceiver() {
         override fun onReceive(context:Context,intent:android.content.Intent) {synchronized(uidPackages){uidPackages.evictAll()}}
     }
-    private fun pickBestAvailableNetwork():Network? {
+    private fun pickBestAvailableNetwork(preferred:Network?=underlying):Network? {
         val validCandidates=available.keys.mapNotNull { network ->
             val liveCaps=cm.getNetworkCapabilities(network)
             val usable=liveCaps!=null &&
@@ -70,14 +103,42 @@ class NativePlatform(
         return validCandidates.sortedWith(
             compareByDescending<Pair<Network,NetworkCapabilities>> { it.second.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED) }
                 .thenByDescending { it.second.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) }
-                .thenBy { it.first.toString() }
+                .thenByDescending { preferred!=null && it.first==preferred }
+                .thenBy { it.first.networkHandle }
         ).firstOrNull()?.first
     }
+    private fun scheduleSelectNetwork(immediate:Boolean) {
+        val handler=networkCallbackHandler
+        if(handler==null) {
+            selectNetwork()
+            return
+        }
+        handler.removeCallbacks(selectNetworkRunnable)
+        if(immediate) handler.post(selectNetworkRunnable)
+        else handler.postDelayed(selectNetworkRunnable,150L)
+    }
     private val callback=object:ConnectivityManager.NetworkCallback() {
-        override fun onAvailable(network:Network) { cm.getLinkProperties(network)?.let { available[network]=it };cm.getNetworkCapabilities(network)?.let { capabilitiesCache[network]=it };underlying=network;selectNetwork() }
-        override fun onLost(network:Network) { available.remove(network);capabilitiesCache.remove(network);if(underlying==network)underlying=pickBestAvailableNetwork();selectNetwork() }
-        override fun onLinkPropertiesChanged(network:Network,properties:LinkProperties) { available[network]=properties;selectNetwork() }
-        override fun onCapabilitiesChanged(network:Network,capabilities:NetworkCapabilities) { capabilitiesCache[network]=capabilities;selectNetwork() }
+        override fun onAvailable(network:Network) {
+            cm.getLinkProperties(network)?.let { available[network]=it }
+            cm.getNetworkCapabilities(network)?.let { capabilitiesCache[network]=it }
+            // Never let a newly available secondary/unvalidated network unconditionally preempt the active one.
+            scheduleSelectNetwork(immediate = underlying == null)
+        }
+        override fun onLost(network:Network) {
+            available.remove(network)
+            capabilitiesCache.remove(network)
+            val lostActive = underlying == network
+            if(lostActive) underlying = pickBestAvailableNetwork(null)
+            scheduleSelectNetwork(immediate = lostActive)
+        }
+        override fun onLinkPropertiesChanged(network:Network,properties:LinkProperties) {
+            available[network]=properties
+            scheduleSelectNetwork(immediate = false)
+        }
+        override fun onCapabilitiesChanged(network:Network,capabilities:NetworkCapabilities) {
+            capabilitiesCache[network]=capabilities
+            scheduleSelectNetwork(immediate = false)
+        }
     }
     fun currentNetworkSignature():String = lastValidatedSignature
     fun initialize() = synchronized(lifecycleLock) {
@@ -86,12 +147,14 @@ class NativePlatform(
         @Suppress("DEPRECATION")
         cm.allNetworks.filter { n -> cm.getNetworkCapabilities(n)?.let { it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) && it.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_RESTRICTED) }==true }.forEach { n -> cm.getLinkProperties(n)?.let { available[n]=it } }
         underlying=cm.activeNetwork?.takeIf { available.containsKey(it) }
-            ?: available.keys.sortedWith(compareByDescending<Network> { cm.getNetworkCapabilities(it)?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true }.thenByDescending { cm.getNetworkCapabilities(it)?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true }.thenBy { it.toString() }).firstOrNull()
+            ?: pickBestAvailableNetwork(null)
         selectNetwork()
         val request=NetworkRequest.Builder().addCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET).addCapability(NetworkCapabilities.NET_CAPABILITY_NOT_VPN).build()
         val cbThread=android.os.HandlerThread("LocusNetworkCallback").apply { start() }
+        val cbHandler=android.os.Handler(cbThread.looper)
+        networkCallbackHandler=cbHandler
         try {
-            if(Build.VERSION.SDK_INT>=31)cm.registerBestMatchingNetworkCallback(request,callback,android.os.Handler(cbThread.looper))
+            if(Build.VERSION.SDK_INT>=31)cm.registerBestMatchingNetworkCallback(request,callback,cbHandler)
             else cm.requestNetwork(request,callback)
             networkCallbackThread=cbThread
             networkRegistered=true
@@ -105,6 +168,8 @@ class NativePlatform(
         } catch(t:Throwable) {
             if(receiverRegistered) { runCatching { context.unregisterReceiver(packageReceiver) };receiverRegistered=false }
             if(networkRegistered) { runCatching { cm.unregisterNetworkCallback(callback) };networkRegistered=false }
+            cbHandler.removeCallbacks(selectNetworkRunnable)
+            if(networkCallbackHandler===cbHandler) networkCallbackHandler=null
             cbThread.quitSafely()
             if(networkCallbackThread===cbThread) networkCallbackThread=null
             registered=false
@@ -112,15 +177,28 @@ class NativePlatform(
         }
     }
     @Synchronized private fun selectNetwork() {
-        val active=underlying ?: pickBestAvailableNetwork().also { underlying=it }
+        val active=pickBestAvailableNetwork(underlying).also { underlying=it }
         val props=active?.let { available[it] }
         val name=props?.interfaceName.orEmpty()
         val index=if(name.isBlank()) -1 else runCatching { JavaNetworkInterface.getByName(name)?.index ?: -1 }.getOrDefault(-1)
         val caps=active?.let { network -> capabilitiesCache[network] ?: cm.getNetworkCapabilities(network) }
         val validated=caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)==true
-        val dnsSig=props?.dnsServers?.mapNotNull { it.hostAddress }?.sorted()?.joinToString(",").orEmpty()
+        val notMetered=caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)==true
+        val isWifi=caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true
+        val addrs=props?.linkAddresses?.mapNotNull { it.address?.hostAddress }.orEmpty()
+        val dnsList=props?.dnsServers?.mapNotNull { it.hostAddress }.orEmpty()
+        val dnsSig=dnsList.distinct().sorted().joinToString(",")
         val netSig=if(active!=null && validated && name.isNotBlank()) "${active.networkHandle}|$name|$dnsSig" else ""
-        val key="$active|$name|$index|$props|${caps?.hasCapability(NetworkCapabilities.NET_CAPABILITY_NOT_METERED)}|$validated|${caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)}"
+        val key=buildStableNetworkKey(
+            networkHandle=active?.networkHandle,
+            interfaceName=name,
+            interfaceIndex=index,
+            addresses=addrs,
+            dnsServers=dnsList,
+            notMetered=notMetered,
+            validated=validated,
+            isWifi=isWifi,
+        )
         if(key==lastNetwork)return
         lastNetwork=key
         vpn?.setUnderlyingNetworks(active?.let { arrayOf(it) })
@@ -201,6 +279,7 @@ class NativePlatform(
         if(receiverRegistered) { runCatching { context.unregisterReceiver(packageReceiver) };receiverRegistered=false }
         synchronized(uidPackages){uidPackages.evictAll()}
         registered=false
+        networkCallbackHandler?.removeCallbacks(selectNetworkRunnable);networkCallbackHandler=null
         networkCallbackThread?.quitSafely();networkCallbackThread=null
     }
     @Keep override fun startDefaultInterfaceMonitor(monitorId:Long):Long {

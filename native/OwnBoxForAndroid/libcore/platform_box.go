@@ -39,8 +39,9 @@ import (
 // UpdateInterfaces() 刷错 NetworkManager，落选 box 的接口缓存永远为空，
 // 其所有拨号秒报 "no available network interface"。
 var (
-	_ adapter.PlatformInterface = (*boxPlatformInterfaceWrapper)(nil)
-	_ sblog.PlatformWriter      = (*boxPlatformLogWriterWrapper)(nil)
+	_ adapter.PlatformInterface      = (*boxPlatformInterfaceWrapper)(nil)
+	_ sblog.PlatformWriter           = (*boxPlatformLogWriterWrapper)(nil)
+	_ sblog.LevelAwarePlatformWriter = (*boxPlatformLogWriterWrapper)(nil)
 )
 
 const (
@@ -540,6 +541,10 @@ type boxPlatformLogWriterWrapper struct {
 }
 
 var boxPlatformLogWriter sblog.PlatformWriter = &boxPlatformLogWriterWrapper{}
+
+func (w *boxPlatformLogWriterWrapper) LogLevel() sblog.Level {
+	return sblog.Level(atomic.LoadInt32(&platformLogLevel))
+}
 
 func (w *boxPlatformLogWriterWrapper) WriteMessage(level sblog.Level, message string) {
 	if int32(level) > atomic.LoadInt32(&platformLogLevel) {

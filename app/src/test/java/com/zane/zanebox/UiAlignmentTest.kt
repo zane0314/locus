@@ -110,7 +110,7 @@ class UiAlignmentTest {
     @Test fun advancedUiPreferencesReachTheSharedConfigPipeline() {
         val node=Node(1,1,"tls","""{"type":"trojan","server":"example.com","server_port":443,"password":"fixture","tls":{"enabled":true}}""")
         val data=AppData(nodes=listOf(node),groups=listOf(Group(1,"g")),merges=listOf(MergeGroup(2,"m",nodeIds=listOf(1),mode="urltest")),
-            rules=listOf(RouteRule(3,"domain",domains="example.org",outbound="direct")),settings=mapOf("concurrentDial" to "true","resolveDestination" to "true","enableDnsRouting" to "false","enableTLSFragment" to "true","urlTestInterval" to "12m","urlTestTolerance" to "25"))
+            rules=listOf(RouteRule(3,"domain",domains="example.org",outbound="direct"),RouteRule(4,"merge",domains="merge.example.org",outbound="merge:2")),settings=mapOf("concurrentDial" to "true","resolveDestination" to "true","enableDnsRouting" to "false","enableTLSFragment" to "true","urlTestInterval" to "12m","urlTestTolerance" to "25"))
         val root=JSONObject(ConfigBuilder.build(data));val route=root.getJSONObject("route")
         assertEquals("fallback",route.getString("default_network_strategy"))
         assertTrue((0 until route.getJSONArray("rules").length()).any{route.getJSONArray("rules").getJSONObject(it).optString("action")=="resolve"})

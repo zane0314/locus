@@ -123,7 +123,7 @@ class DerivedChainsTest {
         val fixedC=initial.nodes.single { derivedNodeSourceId(it)==10L && initial.groups.single { group->group.id==it.groupId }.let { derivedGroupSourceId(it)==0L } }
         val c=initial.groups.single { derivedGroupSourceId(it)>0 }
         val selected=initial.nodes.first { it.groupId==c.id }
-        var data=initial.copy(merges=listOf(MergeGroup(80,"汇总C",groupIds=listOf(c.id),mode="urltest")),settings=initial.settings+mapOf("selectedNodeId" to selected.id.toString(),"selectedGroupId" to c.id.toString()))
+        var data=initial.copy(merges=listOf(MergeGroup(80,"汇总C",groupIds=listOf(c.id),mode="urltest")),rules=listOf(RouteRule(80,"domain",domains="merge80.fixture.test",outbound="merge:80")),settings=initial.settings+mapOf("selectedNodeId" to selected.id.toString(),"selectedGroupId" to c.id.toString()))
         fun refresh(groupId:Long,firstId:Long,round:Int):AppData {
             val group=data.groups.single { it.id==groupId }
             val started=SubscriptionUpdater.begin(data,group,"$round-$groupId",round*1000L+groupId)

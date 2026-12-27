@@ -10,12 +10,14 @@ import (
 )
 
 type TCPNat struct {
-	portIndex  uint16
-	portAccess sync.RWMutex
-	addrAccess sync.RWMutex
-	addrMap    map[tcpNatKey]uint16
-	portMap    map[uint16]*TCPSession
-	peakSize   int
+	portIndex     uint16
+	portAccess    sync.RWMutex
+	addrAccess    sync.RWMutex
+	addrMap       map[tcpNatKey]uint16
+	portMap       map[uint16]*TCPSession
+	peakSize      int
+	sweepInterval time.Duration
+	wake          chan struct{}
 }
 
 type tcpNatKey struct {
@@ -35,24 +37,62 @@ type TCPSession struct {
 }
 
 func NewNat(ctx context.Context) *TCPNat {
+	return newNatWithInterval(ctx, flowSweepInterval)
+}
+
+func newNatWithInterval(ctx context.Context, sweepInterval time.Duration) *TCPNat {
+	if sweepInterval <= 0 {
+		sweepInterval = flowSweepInterval
+	}
 	natMap := &TCPNat{
-		portIndex: 10000,
-		addrMap:   make(map[tcpNatKey]uint16),
-		portMap:   make(map[uint16]*TCPSession),
+		portIndex:     10000,
+		addrMap:       make(map[tcpNatKey]uint16),
+		portMap:       make(map[uint16]*TCPSession),
+		sweepInterval: sweepInterval,
+		wake:          make(chan struct{}, 1),
 	}
 	go natMap.loopCheckTimeout(ctx)
 	return natMap
 }
 
+func (n *TCPNat) isEmpty() bool {
+	n.portAccess.RLock()
+	empty := len(n.portMap) == 0
+	n.portAccess.RUnlock()
+	return empty
+}
+
+func (n *TCPNat) notifyActive() {
+	select {
+	case n.wake <- struct{}{}:
+	default:
+	}
+}
+
 func (n *TCPNat) loopCheckTimeout(ctx context.Context) {
-	ticker := time.NewTicker(flowSweepInterval)
-	defer ticker.Stop()
-	for {
+	timer := time.NewTimer(n.sweepInterval)
+	if !timer.Stop() {
 		select {
-		case <-ticker.C:
-			n.checkTimeout()
+		case <-timer.C:
+		default:
+		}
+	}
+	defer timer.Stop()
+	for {
+		if n.isEmpty() {
+			select {
+			case <-ctx.Done():
+				return
+			case <-n.wake:
+				continue
+			}
+		}
+		timer.Reset(n.sweepInterval)
+		select {
 		case <-ctx.Done():
 			return
+		case <-timer.C:
+			n.checkTimeout()
 		}
 	}
 }
@@ -177,6 +217,7 @@ func (n *TCPNat) Lookup(source netip.AddrPort, destination netip.AddrPort, flags
 	if loaded {
 		delete(n.portMap, port)
 	}
+	wasEmpty := len(n.portMap) == 0
 	n.portMap[nextPort] = &TCPSession{
 		Source:      source,
 		Destination: destination,
@@ -185,6 +226,9 @@ func (n *TCPNat) Lookup(source netip.AddrPort, destination netip.AddrPort, flags
 	n.addrMap[key] = nextPort
 	if len(n.portMap) > n.peakSize {
 		n.peakSize = len(n.portMap)
+	}
+	if wasEmpty {
+		n.notifyActive()
 	}
 	return nextPort
 }
