@@ -143,17 +143,43 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
         }
     }
 
-    private fun clashProxyNow(tag: String): String {
+    private fun clashProxyJson(tag: String): JSONObject {
         val secret = File(context.noBackupFilesDir, "clash-api.secret").readText()
         val c = URL("http://127.0.0.1:9090/proxies/$tag").openConnection(Proxy.NO_PROXY) as HttpURLConnection
         return try {
             c.connectTimeout = 3000
             c.readTimeout = 3000
             c.setRequestProperty("Authorization", "Bearer $secret")
-            JSONObject(c.inputStream.bufferedReader().use { it.readText() }).optString("now")
+            JSONObject(c.inputStream.bufferedReader().use { it.readText() })
         } finally {
             c.disconnect()
         }
+    }
+
+    private fun clashProxyNow(tag: String): String = clashProxyJson(tag).optString("now")
+
+    private fun probeHistoryCount(tag: String): Int =
+        clashProxyJson(tag).optJSONArray("history")?.length() ?: 0
+
+    private fun latestProbeTime(tag: String): String {
+        val history = clashProxyJson(tag).optJSONArray("history") ?: return ""
+        if (history.length() == 0) return ""
+        return history.optJSONObject(history.length() - 1)?.optString("time").orEmpty()
+    }
+
+    private fun killBgAndWaitGone(): String {
+        val oldPid = bgPid()
+        if (oldPid.isNotBlank()) {
+            val pidInt = oldPid.toIntOrNull()
+            if (pidInt != null && pidInt > 0) {
+                runCatching { android.os.Process.killProcess(pidInt) }
+            }
+            if (bgPid() == oldPid) {
+                runCatching { shell("run-as ${context.packageName} kill -9 $oldPid") }
+            }
+            waitFor("old :bg ($oldPid) exited", 10_000L) { bgPid().isEmpty() }
+        }
+        return oldPid
     }
 
     private class LocalHttpServer(private val responseBody: String = "OK_PROBE") : AutoCloseable {
@@ -201,9 +227,19 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
     }
 
     @Test
-    fun legacyProxyCoreColdStartFallsBackRunsMainAndTestWithoutExtraProcesses() {
+    fun legacyXrayColdStartFallsBackRunsMainAndTestWithoutExtraProcesses() {
+        assertLegacyProxyCoreColdStart("xray")
+    }
+
+    @Test
+    fun legacyMihomoColdStartFallsBackRunsMainAndTestWithoutExtraProcesses() {
+        assertLegacyProxyCoreColdStart("mihomo")
+    }
+
+    private fun assertLegacyProxyCoreColdStart(legacyCore: String) {
         screenOn()
         runCatching { shell("pm grant ${context.packageName} android.permission.POST_NOTIFICATIONS") }
+        val previousBgPid = killBgAndWaitGone()
         val amBefore = logLines("ActivityManager:I").toSet()
 
         val coresDir = ExtraCoreManager.coresDir(context).apply { mkdirs() }
@@ -230,7 +266,7 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
                 ),
                 groups = listOf(Group(801, "Legacy Group")),
                 settings = mapOf(
-                    "proxyCore" to "xray",
+                    "proxyCore" to legacyCore,
                     "coreManifestUrl" to manifestServer.url("/cores-manifest.json"),
                     "selectedNodeId" to "801",
                     "selectedGroupId" to "801",
@@ -244,8 +280,13 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
                 ),
             )
             store.replace(legacyData)
+            assertEquals(
+                "持久化 proxyCore 回读必须匹配 $legacyCore",
+                legacyCore,
+                store.reload().settings["proxyCore"],
+            )
 
-            // Cold launch MainActivity after legacy config is persisted.
+            // Cold launch MainActivity after legacy config is persisted and old :bg is stopped.
             scenario = ActivityScenario.launch(MainActivity::class.java)
             compose.waitUntil(15_000L) {
                 runCatching { compose.onAllNodesWithTag("home_header").fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
@@ -275,10 +316,17 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
             compose.onNodeWithTag("setting_extraCoreMirrorUrl").assertDoesNotExist()
             compose.onNodeWithTag("managed_core_row_sing-box").assertDoesNotExist()
 
-            // Query :bg coreInfo: must force-clean legacy sing-box slots and load BUILTIN liblocus_singbox.so
+            // Connect to a fresh :bg process and verify coreInfo forces BUILTIN & cleans legacy sing-box slots.
             client.connect()
+            waitFor("fresh :bg spawned for proxyCore=$legacyCore", 15_000L) { bgPid().isNotBlank() }
+            val freshBgPid = bgPid()
+            assertTrue(
+                "冷启动必须拉起全新 :bg 进程 ($legacyCore): prev=$previousBgPid fresh=$freshBgPid",
+                previousBgPid.isEmpty() || freshBgPid != previousBgPid,
+            )
+
             client.queryCoreInfo()
-            waitFor("coreInfo 返回 BUILTIN") { client.coreInfo.value.isNotBlank() }
+            waitFor("coreInfo 返回 BUILTIN ($legacyCore)") { client.coreInfo.value.isNotBlank() }
             val info = JSONObject(client.coreInfo.value)
             assertEquals("BUILTIN", info.optString("source"))
             assertEquals("", info.optString("slot"))
@@ -291,31 +339,26 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
             assertTrue(keptXraySo.exists())
             assertTrue(keptMihomoSo.exists())
 
-            // Actually start main core AND run real latency test (assert status==3 && ping>0) under BOTH xray and mihomo.
-            for (legacyCore in listOf("xray", "mihomo")) {
-                store.replace(
-                    legacyData.copy(
-                        nodes = legacyData.nodes.map { it.copy(status = 0, ping = -1) },
-                        settings = legacyData.settings + ("proxyCore" to legacyCore),
-                    ),
-                )
-                val prevGen = client.snapshot.value.generation
-                client.start()
-                waitFor("start under legacy proxyCore=$legacyCore", 25_000L) {
-                    if (client.snapshot.value.state == 4) fail("启动失败 ($legacyCore): ${client.snapshot.value.error}")
-                    client.snapshot.value.state == 2 && client.snapshot.value.generation > prevGen
-                }
-                client.testNodes(listOf(801L))
-                waitFor("latency test succeeds under legacy proxyCore=$legacyCore", 20_000L) {
-                    val n = store.reload().nodes.firstOrNull { it.id == 801L }
-                    n != null && n.status == 3 && n.ping > 0
-                }
-                val measured = store.reload().nodes.first { it.id == 801L }
-                android.util.Log.i("PowerVpnAcceptance", "legacy proxyCore=$legacyCore fallback measured status=${measured.status} ping=${measured.ping}ms")
-                assertNoExtraCoreLaunched("proxyCore=$legacyCore", amBefore)
-                client.stop()
-                waitFor("stop after legacy proxyCore=$legacyCore") { client.snapshot.value.state !in 1..3 }
+            // Actually start main core AND run real latency test (assert status==3 && ping>0).
+            val prevGen = client.snapshot.value.generation
+            client.start()
+            waitFor("start under legacy proxyCore=$legacyCore", 25_000L) {
+                if (client.snapshot.value.state == 4) fail("启动失败 ($legacyCore): ${client.snapshot.value.error}")
+                client.snapshot.value.state == 2 && client.snapshot.value.generation > prevGen
             }
+            client.testNodes(listOf(801L))
+            waitFor("latency test succeeds under legacy proxyCore=$legacyCore", 20_000L) {
+                val n = store.reload().nodes.firstOrNull { it.id == 801L }
+                n != null && n.status == 3 && n.ping > 0
+            }
+            val measured = store.reload().nodes.first { it.id == 801L }
+            android.util.Log.i(
+                "PowerVpnAcceptance",
+                "legacy proxyCore=$legacyCore cold-start prevBgPid=${previousBgPid.ifEmpty { "none" }} freshBgPid=$freshBgPid source=${info.optString("source")} status=${measured.status} ping=${measured.ping}ms",
+            )
+            assertNoExtraCoreLaunched("proxyCore=$legacyCore", amBefore)
+            client.stop()
+            waitFor("stop after legacy proxyCore=$legacyCore") { client.snapshot.value.state !in 1..3 }
 
             assertFalse(CoreFeatureFlags.MULTI_CORE_UI_ENABLED)
             assertFalse(CoreFeatureFlags.CORE_UPDATE_ENABLED)
@@ -487,27 +530,55 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
             waitFor("WG 混合 urltest 亮屏初始选择 SOCKS A", 15_000L) {
                 clashProxyNow("home-auto") == "node-951"
             }
+            val groupMembers = clashProxyJson("home-auto").optJSONArray("all")?.let { arr ->
+                (0 until arr.length()).map { arr.optString(it) }
+            }.orEmpty()
+            assertTrue("混合组应包含 SOCKS A (node-951): $groupMembers", groupMembers.contains("node-951"))
+            assertTrue("混合组应包含 WireGuard 出站 (node-952): $groupMembers", groupMembers.contains("node-952"))
+            waitFor("WG 混合 urltest 亮屏阶段应产生真实探测", 15_000L) {
+                probeHistoryCount("node-951") > 0 && latestProbeTime("node-951").isNotBlank()
+            }
+            val screenOnCount = probeHistoryCount("node-951")
+            val screenOnTime = latestProbeTime("node-951")
+            assertTrue("亮屏阶段探测计数应 > 0: $screenOnCount", screenOnCount > 0)
 
             screenOff()
             waitFor("WG 混合 urltest 熄屏应进入 idle=true", 15_000L) {
                 logLines("LinksRuntime:I").any { it !in runtimeBefore && it.contains("idle=true") }
             }
+            // Allow any in-flight screen-on probe to settle before measuring the stable screen-off window.
+            Thread.sleep(600L)
+            val offStartCount = probeHistoryCount("node-951")
+            val offStartTime = latestProbeTime("node-951")
             val pidBefore = bgPid()
             val ticksBefore = bgCpuTicks(pidBefore)
             // 10s = 2.5x urlTestInterval (4s) screen-off soak
             Thread.sleep(10_000L)
+            val offEndCount = probeHistoryCount("node-951")
+            val offEndTime = latestProbeTime("node-951")
             val pidAfter = bgPid()
             val ticksDelta = bgCpuTicks(pidAfter) - ticksBefore
             assertEquals(pidBefore, pidAfter)
             assertTrue("WG 混合组熄屏 10s CPU 应保持低位: delta=$ticksDelta", ticksDelta in 0L..150L)
             assertEquals("熄屏期间混合组不应错误切换", "node-951", clashProxyNow("home-auto"))
+            assertEquals("稳定熄屏窗口内不应产生新增探测计数", offStartCount, offEndCount)
+            assertEquals("稳定熄屏窗口内最新探测时间戳不应变化", offStartTime, offEndTime)
 
             val wakeBefore = logLines("LinksRuntime:I").toSet()
             screenOn()
             waitFor("WG 混合组亮屏应恢复 idle=false", 15_000L) {
                 logLines("LinksRuntime:I").any { it !in wakeBefore && it.contains("idle=false") }
             }
-            android.util.Log.i("PowerVpnAcceptance", "wg mixed urltest (4s interval) screen-off 10s pid=$pidBefore bgCpuTicksDelta=$ticksDelta wakeResumed=true")
+            waitFor("WG 混合组唤醒后应产生新增 urltest 探测", 15_000L) {
+                val t = latestProbeTime("node-951")
+                t.isNotBlank() && t != offEndTime
+            }
+            val wakeCount = probeHistoryCount("node-951")
+            val wakeTime = latestProbeTime("node-951")
+            android.util.Log.i(
+                "PowerVpnAcceptance",
+                "wg mixed urltest (4s interval) members=$groupMembers screenOn=($screenOnCount,$screenOnTime) offStart=($offStartCount,$offStartTime) offEnd=($offEndCount,$offEndTime) wake=($wakeCount,$wakeTime) pid=$pidBefore bgCpuTicksDelta=$ticksDelta",
+            )
         } finally {
             screenOn()
             client.stop()
