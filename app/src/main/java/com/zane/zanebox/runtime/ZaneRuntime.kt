@@ -1094,37 +1094,19 @@ class ZaneRuntime(private val owner:Service,private val vpn:VpnService?):Context
         var message=""
         // The SQLite writer lock keeps a concurrent member/target edit out of validation, selection and persistence.
         store.update { latest ->
-            if(!plan.stillValid(latest)) {message="分流目标已变化，测速结果未应用";return@update latest}
-            val choice=plan.winner(latest,pings)
-            if(choice==null) {message="目标测速：全部节点不可达，保留原选择";return@update latest}
-            val (winner,best)=choice
-            val group=plan.group
-            if(group==null) {message="测速完成，最快 ${best}ms";return@update latest}
-            val tag="node-$winner"
             val running=current.get().connectionState==RuntimeState.CONNECTED
-            var appliedLive=false
-            if(running) {
-                val liveTags=runCatching {
-                    val arr=JSONObject(appliedConfig ?: "{}").optJSONArray("outbounds") ?: JSONArray()
-                    (0 until arr.length()).mapTo(HashSet()) { arr.getJSONObject(it).optString("tag") }
-                }.getOrDefault(emptySet())
-                if(group.tag in liveTags) {
-                    val applied=if(group.urlTest)engine.applyURLTestResults(group.tag,plan.nativeResults(latest,pings))==tag else engine.selectGroup(group.tag,tag)
-                    check(applied) { "内核未能切换 ${group.tag} 到最快节点" }
-                    selectionEpoch.incrementAndGet()
-                    latestSelections=runCatching { JSONObject(latestSelections.toString()) }.getOrElse { JSONObject() }.apply {
-                        put(group.tag,JSONObject().put("now",tag))
-                    }
-                    syncIdle()
-                    appliedLive=true
-                }
+            val decision=applyTargetChoiceToData(latest,plan,pings,running,appliedConfig) { group,tag,nativeResults ->
+                if(group.urlTest)engine.applyURLTestResults(group.tag,nativeResults)==tag else engine.selectGroup(group.tag,tag)
             }
-            val settings=latest.settings+(GROUP_SELECTION_PREFIX+group.tag to tag)+
-                (if(group.urlTest)mapOf(GROUP_SELECTION_DELAY_PREFIX+group.tag to best.coerceIn(1,65535).toString())else emptyMap())
-            message=if(running && !appliedLive)"目标测速完成，选择已保存，将在下次连接或应用修改后生效（${best}ms）"
-                else "目标测速完成，已选择最快节点（${best}ms）"
-            latest.copy(settings=settings,merges=if(group.mergeId>0 && !group.urlTest)
-                latest.merges.map { if(it.id==group.mergeId)it.copy(selectedId=winner)else it }else latest.merges)
+            if(decision.appliedLive && decision.appliedTag!=null && plan.group!=null) {
+                selectionEpoch.incrementAndGet()
+                latestSelections=runCatching { JSONObject(latestSelections.toString()) }.getOrElse { JSONObject() }.apply {
+                    put(plan.group.tag,JSONObject().put("now",decision.appliedTag))
+                }
+                syncIdle()
+            }
+            message=decision.message
+            decision.data
         }
         return message
     }

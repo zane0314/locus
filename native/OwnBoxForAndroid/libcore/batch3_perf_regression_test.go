@@ -184,6 +184,69 @@ func TestFakeIPConcurrentCreateAndAsyncBatchFlushAndReset(t *testing.T) {
 	}
 }
 
+func TestFakeIPConcurrentSameDomainConsistencyAcrossMemoryAndCacheStorage(t *testing.T) {
+	runCase := func(t *testing.T, withCache bool) {
+		ctx := service.ContextWithDefaultRegistry(context.Background())
+		var scope *adapter.Scope
+		if withCache {
+			dbPath := filepath.Join(t.TempDir(), "same-domain.db")
+			cf := cachefile.New(ctx, logger.NOP(), option.CacheFileOptions{Path: dbPath, StoreFakeIP: true})
+			scope = adapter.NewScope(ctx, sblog.NewNOPFactory().Logger())
+			if err := cf.Start(adapter.StartStateInitialize, scope); err != nil {
+				t.Fatal(err)
+			}
+			defer scope.Close()
+			service.MustRegister[adapter.CacheFile](ctx, cf)
+		}
+		store, err := fakeip.NewStore(ctx, logger.NOP(), netip.MustParsePrefix("198.18.0.0/16"), netip.MustParsePrefix("fd00::/64"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := store.Start(); err != nil {
+			t.Fatal(err)
+		}
+		defer store.Close()
+
+		for _, isIPv6 := range []bool{false, true} {
+			const workers = 32
+			start := make(chan struct{})
+			addrs := make([]netip.Addr, workers)
+			var wg sync.WaitGroup
+			for i := 0; i < workers; i++ {
+				wg.Add(1)
+				go func(idx int) {
+					defer wg.Done()
+					<-start
+					addr, createErr := store.Create("same-domain.example", isIPv6)
+					if createErr != nil {
+						t.Errorf("Create(v6=%v) failed: %v", isIPv6, createErr)
+						return
+					}
+					addrs[idx] = addr
+				}(i)
+			}
+			close(start)
+			wg.Wait()
+
+			want := addrs[0]
+			if !want.IsValid() {
+				t.Fatalf("invalid allocated address for v6=%v", isIPv6)
+			}
+			for i, got := range addrs {
+				if got != want {
+					t.Fatalf("withCache=%v v6=%v worker[%d] got %v, want %v (duplicate allocation for same domain)", withCache, isIPv6, i, got, want)
+				}
+			}
+			if gotDomain, ok := store.Lookup(want); !ok || gotDomain != "same-domain.example" {
+				t.Fatalf("Lookup(%v) = %q, %v; want same-domain.example", want, gotDomain, ok)
+			}
+		}
+	}
+
+	t.Run("MemoryStorage", func(t *testing.T) { runCase(t, false) })
+	t.Run("CacheFile", func(t *testing.T) { runCase(t, true) })
+}
+
 type concurrencyMeasuringOutbound struct {
 	countingProbeOutbound
 	current   *atomic.Int32

@@ -2531,7 +2531,7 @@ fn build_config_impl(
     }
 
     if purpose == Purpose::Main {
-        prune_unused_stateful_and_orphan_outbounds(&mut root, data);
+        prune_unused_stateful_and_orphan_outbounds(&mut root, data, &dynamic_chain_tags);
     }
 
     if purpose == Purpose::Main && !dynamic_chain_tags.is_empty() {
@@ -2544,7 +2544,11 @@ fn build_config_impl(
 /// Drops unreachable stateful outbounds/endpoints (`wireguard`, `anytls`) and orphan `merge-*`
 /// groups (plus any unselected wrappers detouring through them) in `Purpose::Main`, so idle
 /// nodes/groups never spin up gVisor stacks, worker pools, 30s cleanup tickers, or URLTest loops.
-fn prune_unused_stateful_and_orphan_outbounds(root: &mut Map<String, Value>, data: &AppData) {
+fn prune_unused_stateful_and_orphan_outbounds(
+    root: &mut Map<String, Value>,
+    data: &AppData,
+    dynamic_chain_tags: &HashSet<String>,
+) {
     use std::collections::VecDeque;
 
     let mut smart_referenced_merges: HashSet<String> = HashSet::new();
@@ -2655,6 +2659,11 @@ fn prune_unused_stateful_and_orphan_outbounds(root: &mut Map<String, Value>, dat
     }
 
     let mut queue: VecDeque<String> = VecDeque::new();
+    for mtag in &smart_referenced_merges {
+        if graph.contains_key(mtag) {
+            queue.push_back(mtag.clone());
+        }
+    }
     if let Some(route) = root.get("route").and_then(Value::as_object) {
         if let Some(final_tag) = route
             .get("final")
@@ -2731,7 +2740,7 @@ fn prune_unused_stateful_and_orphan_outbounds(root: &mut Map<String, Value>, dat
         if let Some(ref detour) = meta.detour {
             queue.push_back(detour.clone());
         }
-        if meta.kind == "selector" {
+        if meta.kind == "selector" && !dynamic_chain_tags.contains(&tag) {
             if let Some(def) = meta
                 .default
                 .as_ref()
@@ -4048,5 +4057,151 @@ mod tests {
             .expect("google rule with deduplicated domain_suffix");
         assert_eq!(google_rule["domain"], json!(["www.google.com"]));
         assert_eq!(google_rule["outbound"], json!(shared_tag));
+    }
+
+    #[test]
+    fn preserves_active_dynamic_chain_anytls_and_wireguard_candidates_but_prunes_inactive_ones() {
+        let anytls_a = r#"{"type":"anytls","server":"front-a.example","server_port":443,"password":"p1","tls":{"enabled":true,"server_name":"front-a.example"}}"#;
+        let anytls_b = r#"{"type":"anytls","server":"front-b.example","server_port":443,"password":"p2","tls":{"enabled":true,"server_name":"front-b.example"}}"#;
+        let wg_ep = r#"{"type":"wireguard","address":["10.7.0.2/32"],"private_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=","peers":[{"address":"203.0.113.10","port":51820,"public_key":"BBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBBB=","allowed_ips":["0.0.0.0/0"]}]}"#;
+        let socks_hop = r#"{"type":"socks","server":"mid.example","server_port":1080}"#;
+        let anytls_land_a = r#"{"type":"anytls","server":"land-a.example","server_port":443,"password":"p3","tls":{"enabled":true,"server_name":"land-a.example"}}"#;
+        let anytls_land_b = r#"{"type":"anytls","server":"land-b.example","server_port":443,"password":"p4","tls":{"enabled":true,"server_name":"land-b.example"}}"#;
+
+        let mk_group = |id: i64, name: &str, order: i32| Group {
+            id,
+            name: name.into(),
+            subscription_url: String::new(),
+            order,
+            enabled: true,
+            front_proxy: 0,
+            landing_proxy: 0,
+            options: r#"{"groupIsSelector":true}"#.into(),
+            updated_at: 0,
+            user_info: String::new(),
+        };
+        let mk_node = |id: i64, group_id: i64, name: &str, outbound: &str, order: i32, metadata: &str| Node {
+            id,
+            group_id,
+            name: name.into(),
+            outbound: outbound.into(),
+            share_link: String::new(),
+            ping: -1,
+            tx: 0,
+            rx: 0,
+            order,
+            status: 0,
+            metadata: metadata.into(),
+        };
+
+        let mut data = AppData {
+            groups: vec![
+                mk_group(1, "main", 0),
+                mk_group(2, "front-pool", 1),
+                mk_group(3, "landing-pool", 2),
+            ],
+            nodes: vec![
+                // Active dynamic-front + dynamic-landing chain node
+                mk_node(
+                    100,
+                    1,
+                    "active-chain",
+                    socks_hop,
+                    0,
+                    r#"{"chain":{"front":"group:2","landing":"group:3"}}"#,
+                ),
+                // Inactive dynamic-front chain node (unselected)
+                mk_node(
+                    101,
+                    1,
+                    "idle-chain",
+                    socks_hop,
+                    1,
+                    r#"{"chain":{"front":"group:2","landing":"none"}}"#,
+                ),
+                // Front pool: all AnyTLS + WireGuard
+                mk_node(201, 2, "front-anytls-a", anytls_a, 0, "{}"),
+                mk_node(202, 2, "front-anytls-b", anytls_b, 1, "{}"),
+                mk_node(203, 2, "front-wg", wg_ep, 2, "{}"),
+                // Landing pool: all AnyTLS
+                mk_node(301, 3, "land-anytls-a", anytls_land_a, 0, "{}"),
+                mk_node(302, 3, "land-anytls-b", anytls_land_b, 1, "{}"),
+            ],
+            ..AppData::default()
+        };
+        data.settings
+            .insert("selectedNodeId".into(), "100".into());
+
+        let built: Value = serde_json::from_str(
+            &build_config(&data, Purpose::Main, 0, "secret", None).unwrap(),
+        )
+        .unwrap();
+        let outs = built["outbounds"].as_array().unwrap();
+        let eps = built["endpoints"].as_array().unwrap();
+
+        let front_sel = outs
+            .iter()
+            .find(|o| o["tag"] == "chain-100-front")
+            .expect("active front dynamic selector must remain");
+        let front_members: Vec<&str> = front_sel["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            front_members.contains(&"chain-100-front-201"),
+            "front AnyTLS A must remain: {front_members:?}"
+        );
+        assert!(
+            front_members.contains(&"chain-100-front-202"),
+            "front AnyTLS B must remain: {front_members:?}"
+        );
+        assert!(
+            front_members.contains(&"chain-100-front-203"),
+            "front WG must remain: {front_members:?}"
+        );
+        assert!(outs.iter().any(|o| o["tag"] == "chain-100-front-201"));
+        assert!(outs.iter().any(|o| o["tag"] == "chain-100-front-202"));
+        assert!(eps.iter().any(|e| e["tag"] == "chain-100-front-203"));
+
+        let landing_sel = outs
+            .iter()
+            .find(|o| o["tag"] == "node-100")
+            .expect("active landing dynamic selector must remain");
+        let landing_members: Vec<&str> = landing_sel["outbounds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert!(
+            landing_members.contains(&"chain-100-landing-301"),
+            "landing AnyTLS A must remain"
+        );
+        assert!(
+            landing_members.contains(&"chain-100-landing-302"),
+            "landing AnyTLS B must remain"
+        );
+        assert!(outs.iter().any(|o| o["tag"] == "chain-100-landing-301"));
+        assert!(outs.iter().any(|o| o["tag"] == "chain-100-landing-302"));
+        assert!(outs.iter().any(|o| o["tag"] == "node-100-hop"));
+
+        // Inactive chain-101's front AnyTLS/WG candidates must be pruned even while chain-100 is active.
+        assert!(!outs.iter().any(|o| o["tag"] == "chain-101-front-201"));
+        assert!(!eps.iter().any(|e| e["tag"] == "chain-101-front-203"));
+
+        // Now select a plain node instead so chain-100 is inactive: its AnyTLS/WG candidates must be pruned.
+        data.nodes.push(mk_node(400, 1, "plain-socks", socks_hop, 3, "{}"));
+        data.settings
+            .insert("selectedNodeId".into(), "400".into());
+        let idle_built: Value = serde_json::from_str(
+            &build_config(&data, Purpose::Main, 0, "secret", None).unwrap(),
+        )
+        .unwrap();
+        let idle_outs = idle_built["outbounds"].as_array().unwrap();
+        assert!(!idle_outs.iter().any(|o| o["tag"] == "chain-100-front-201"));
+        assert!(!idle_outs.iter().any(|o| o["tag"] == "chain-100-landing-301"));
+        assert!(idle_built.get("endpoints").is_none());
     }
 }

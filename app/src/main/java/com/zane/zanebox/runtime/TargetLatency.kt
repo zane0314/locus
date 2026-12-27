@@ -12,6 +12,71 @@ internal data class TargetGroup(val tag: String, val urlTest: Boolean, val merge
 internal const val GROUP_SELECTION_PREFIX = "groupSelection."
 internal const val GROUP_SELECTION_DELAY_PREFIX = "groupSelectionDelay."
 
+internal data class TargetChoiceDecision(
+    val data: AppData,
+    val appliedLive: Boolean,
+    val appliedTag: String?,
+    val message: String,
+)
+
+internal fun liveGroupHasMember(configJson: String?, groupTag: String, memberTag: String): Boolean {
+    if (configJson.isNullOrBlank()) return false
+    return runCatching {
+        val outbounds = JSONObject(configJson).optJSONArray("outbounds") ?: return false
+        for (i in 0 until outbounds.length()) {
+            val obj = outbounds.optJSONObject(i) ?: continue
+            if (obj.optString("tag") != groupTag) continue
+            val members = obj.optJSONArray("outbounds") ?: return false
+            for (j in 0 until members.length()) {
+                if (members.optString(j) == memberTag) return true
+            }
+            return false
+        }
+        false
+    }.getOrDefault(false)
+}
+
+internal fun applyTargetChoiceToData(
+    latest: AppData,
+    plan: TargetPlan,
+    pings: Map<Long, Int>,
+    running: Boolean,
+    appliedConfig: String?,
+    applyLive: (group: TargetGroup, winnerTag: String, nativeResults: Map<String, Int>) -> Boolean,
+): TargetChoiceDecision {
+    if (!plan.stillValid(latest)) {
+        return TargetChoiceDecision(latest, false, null, "分流目标已变化，测速结果未应用")
+    }
+    val choice = plan.winner(latest, pings)
+        ?: return TargetChoiceDecision(latest, false, null, "目标测速：全部节点不可达，保留原选择")
+    val (winner, best) = choice
+    val group = plan.group
+        ?: return TargetChoiceDecision(latest, false, null, "测速完成，最快 ${best}ms")
+    val tag = "node-$winner"
+    var appliedLive = false
+    if (running && liveGroupHasMember(appliedConfig, group.tag, tag)) {
+        val applied = applyLive(group, tag, if (group.urlTest) plan.nativeResults(latest, pings) else emptyMap())
+        check(applied) { "内核未能切换 ${group.tag} 到最快节点" }
+        appliedLive = true
+    }
+    val settings = latest.settings + (GROUP_SELECTION_PREFIX + group.tag to tag) +
+        (if (group.urlTest) mapOf(GROUP_SELECTION_DELAY_PREFIX + group.tag to best.coerceIn(1, 65535).toString()) else emptyMap())
+    val message = if (running && !appliedLive) {
+        "目标测速完成，选择已保存，将在下次连接或应用修改后生效（${best}ms）"
+    } else {
+        "目标测速完成，已选择最快节点（${best}ms）"
+    }
+    val updated = latest.copy(
+        settings = settings,
+        merges = if (group.mergeId > 0 && !group.urlTest) {
+            latest.merges.map { if (it.id == group.mergeId) it.copy(selectedId = winner) else it }
+        } else {
+            latest.merges
+        },
+    )
+    return TargetChoiceDecision(updated, appliedLive, if (appliedLive) tag else null, message)
+}
+
 internal fun savedChoiceDelay(data: AppData, tag: String, nodePing: Int): Int =
     RustCore.callInt(
         "savedChoiceDelay",

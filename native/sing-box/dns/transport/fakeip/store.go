@@ -231,15 +231,21 @@ func (s *Store) Create(domain string, isIPv6 bool) (netip.Addr, error) {
 	pool.current = pool.next(pool.current)
 	allocated := pool.current
 	storage := s.storage
-	// Stage the mapping before releasing addressAccess so concurrent Lookup/Create calls
-	// see it immediately, while disk persistence executes outside addressAccess and lets
-	// bbolt.Batch coalesce concurrent writes into a single fdatasync.
 	if stageable, ok := storage.(fakeIPStageableStorage); ok {
+		// Stage the mapping before releasing addressAccess so concurrent Lookup/Create calls
+		// see it immediately, while disk persistence executes outside addressAccess and lets
+		// bbolt.Batch coalesce concurrent writes into a single fdatasync.
 		stageable.StageFakeIP(allocated, domain)
+		s.addressAccess.Unlock()
+		if err := storage.FakeIPStore(allocated, domain); err != nil {
+			return netip.Addr{}, E.Cause(err, "save FakeIP cache")
+		}
+		return allocated, nil
 	}
-	s.addressAccess.Unlock()
-
+	// Non-stageable storage (e.g. MemoryStorage) must publish before unlocking addressAccess
+	// so concurrent Create calls for the same domain always receive the same address.
 	err := storage.FakeIPStore(allocated, domain)
+	s.addressAccess.Unlock()
 	if err != nil {
 		return netip.Addr{}, E.Cause(err, "save FakeIP cache")
 	}

@@ -2,9 +2,12 @@ package com.zane.zanebox
 
 import com.zane.zanebox.config.ConfigBuilder
 import com.zane.zanebox.data.*
+import com.zane.zanebox.runtime.GROUP_SELECTION_PREFIX
 import com.zane.zanebox.runtime.TargetGroup
 import com.zane.zanebox.runtime.TargetPlan
+import com.zane.zanebox.runtime.applyTargetChoiceToData
 import com.zane.zanebox.runtime.expandLatencySyncUpdates
+import com.zane.zanebox.runtime.liveGroupHasMember
 import com.zane.zanebox.runtime.restorableSelectorChoices
 import com.zane.zanebox.runtime.savedChoiceDelay
 import com.zane.zanebox.ui.targetLatencyLabel
@@ -202,5 +205,54 @@ class TargetLatencyPlanTest {
         })
         val after=TargetPlan.createBatch(reordered,listOf("group:1")).getValue("group:1")
         assertFalse("Pure candidate reorder must invalidate TargetPlan.sameAs", before.sameAs(after))
+    }
+
+    @Test fun prunedSelectorAnyTlsWinnerSavesForNextApplyAndActivatesOnRebuild() {
+        val anytls="""{"type":"anytls","server":"any.example","server_port":443,"password":"p","tls":{"enabled":true,"server_name":"any.example"}}"""
+        val data=AppData(
+            nodes=listOf(
+                node(1,1,ping=200,status=3),
+                Node(2,1,"AnyTLS 备选",anytls,ping=30,status=3),
+            ),
+            groups=listOf(Group(1,"主分组",options="""{"groupIsSelector":true}""")),
+            merges=listOf(MergeGroup(10,"手动汇总",nodeIds=listOf(1,2),mode="selector",selectedId=1)),
+            rules=listOf(RouteRule(1,"r-group",domains="g.example",outbound="group:1")),
+            settings=mapOf("selectedNodeId" to "1","smart.youtube.target" to "merge:10","smartRules.youtube" to "DOMAIN-SUFFIX,youtube.com"),
+        )
+        val liveConfig=ConfigBuilder.build(data)
+        // Idle non-default AnyTLS node is pruned from live config while group-1 and merge-10 stay present.
+        assertTrue(liveGroupHasMember(liveConfig,"group-1","node-1"))
+        assertFalse(liveGroupHasMember(liveConfig,"group-1","node-2"))
+        assertTrue(liveGroupHasMember(liveConfig,"merge-10","node-1"))
+        assertFalse(liveGroupHasMember(liveConfig,"merge-10","node-2"))
+
+        // 1. Normal group selector: pruned winner must NOT call live selectGroup / throw, and must persist for next apply.
+        val groupPlan=TargetPlan.create(data,"group:1","")!!
+        var groupLiveCalls=0
+        val groupDecision=applyTargetChoiceToData(data,groupPlan,mapOf(1L to 200,2L to 30),running=true,appliedConfig=liveConfig) { _,_,_ ->
+            groupLiveCalls++; false
+        }
+        assertEquals(0,groupLiveCalls)
+        assertFalse(groupDecision.appliedLive)
+        assertTrue(groupDecision.message.contains("将在下次连接或应用修改后生效"))
+        assertEquals("node-2",groupDecision.data.setting("${GROUP_SELECTION_PREFIX}group-1"))
+        val rebuiltAfterGroup=ConfigBuilder.build(groupDecision.data)
+        assertTrue("Rebuilt config must include newly selected AnyTLS winner in group-1",liveGroupHasMember(rebuiltAfterGroup,"group-1","node-2"))
+        assertEquals("node-2",restorableSelectorChoices(groupDecision.data,rebuiltAfterGroup)["group-1"])
+
+        // 2. Merge selector: pruned winner must persist both groupSelection and merge.selectedId without failing live switch.
+        val mergePlan=TargetPlan.create(data,"merge:10","")!!
+        var mergeLiveCalls=0
+        val mergeDecision=applyTargetChoiceToData(data,mergePlan,mapOf(1L to 200,2L to 25),running=true,appliedConfig=liveConfig) { _,_,_ ->
+            mergeLiveCalls++; false
+        }
+        assertEquals(0,mergeLiveCalls)
+        assertFalse(mergeDecision.appliedLive)
+        assertTrue(mergeDecision.message.contains("将在下次连接或应用修改后生效"))
+        assertEquals("node-2",mergeDecision.data.setting("${GROUP_SELECTION_PREFIX}merge-10"))
+        assertEquals(2L,mergeDecision.data.merges.single { it.id==10L }.selectedId)
+        val rebuiltAfterMerge=ConfigBuilder.build(mergeDecision.data)
+        assertTrue("Rebuilt config must include newly selected AnyTLS winner in merge-10",liveGroupHasMember(rebuiltAfterMerge,"merge-10","node-2"))
+        assertEquals("node-2",restorableSelectorChoices(mergeDecision.data,rebuiltAfterMerge)["merge-10"])
     }
 }
