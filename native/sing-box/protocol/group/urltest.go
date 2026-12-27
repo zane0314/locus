@@ -169,16 +169,13 @@ func (s *URLTest) PerformUpdateCheck() {
 
 func (s *URLTest) InterfaceUpdated(ctx context.Context) {
 	group := s.group
-	if group == nil || group.managedTest {
-		return
-	}
-	if group.pause.IsDevicePaused() || group.pause.IsNetworkPaused() {
+	if group == nil || group.managedTest || group.isPaused() {
 		return
 	}
 	go func() {
 		s.checkAccess.Lock()
 		defer s.checkAccess.Unlock()
-		if ctx.Err() != nil {
+		if ctx.Err() != nil || group.isPaused() {
 			return
 		}
 		group.CheckOutbounds(ctx, true)
@@ -255,6 +252,7 @@ type URLTestGroup struct {
 	access                       sync.Mutex
 	updateAccess                 sync.Mutex
 	ticker                       *time.Ticker
+	inFlightCancel               context.CancelFunc
 	close                        chan struct{}
 	started                      atomic.Bool
 	closed                       atomic.Bool
@@ -303,6 +301,17 @@ func NewURLTestGroup(ctx context.Context, outboundManager adapter.OutboundManage
 	}, nil
 }
 
+func (g *URLTestGroup) isPaused() bool {
+	return g.pause != nil && (g.pause.IsDevicePaused() || g.pause.IsNetworkPaused())
+}
+
+func (g *URLTestGroup) cancelInFlightLocked() {
+	if g.inFlightCancel != nil {
+		g.inFlightCancel()
+		g.inFlightCancel = nil
+	}
+}
+
 func (g *URLTestGroup) PostStart() {
 	g.lastActiveNs.Store(int64(elapsedBootTime()))
 	if g.managedTest {
@@ -312,6 +321,9 @@ func (g *URLTestGroup) PostStart() {
 	defer g.access.Unlock()
 	g.started.Store(true)
 	g.lastActive.Store(time.Now())
+	if g.isPaused() {
+		return
+	}
 	go g.CheckOutbounds(g.ctx, false)
 }
 
@@ -330,8 +342,30 @@ func (g *URLTestGroup) Touch() {
 		return
 	}
 	ticker := time.NewTicker(g.interval)
+	if g.isPaused() {
+		ticker.Stop()
+	}
 	g.ticker = ticker
-	g.pauseCallback = pause.RegisterTicker(g.pause, ticker, g.interval, nil)
+	if g.pause != nil {
+		g.pauseCallback = g.pause.RegisterCallback(func(event int) {
+			g.access.Lock()
+			defer g.access.Unlock()
+			switch event {
+			case pause.EventDevicePaused, pause.EventNetworkPause:
+				if g.ticker != nil {
+					g.ticker.Stop()
+				}
+				if event == pause.EventDevicePaused {
+					g.cancelInFlightLocked()
+				}
+			case pause.EventDeviceWake, pause.EventNetworkWake:
+				// Never resume ticker on EventNetworkWake while the device is still paused.
+				if g.ticker != nil && !g.closed.Load() && !g.isPaused() {
+					g.ticker.Reset(g.interval)
+				}
+			}
+		})
+	}
 	go g.loopCheck(ticker, g.close)
 }
 
@@ -341,11 +375,14 @@ func (g *URLTestGroup) Close() error {
 	if g.closed.Swap(true) {
 		return nil
 	}
+	g.cancelInFlightLocked()
 	if g.ticker != nil {
 		g.ticker.Stop()
 		g.ticker = nil
-		g.pause.UnregisterCallback(g.pauseCallback)
-		g.pauseCallback = nil
+		if g.pause != nil && g.pauseCallback != nil {
+			g.pause.UnregisterCallback(g.pauseCallback)
+			g.pauseCallback = nil
+		}
 	}
 	close(g.close)
 	return nil
@@ -402,7 +439,7 @@ func (g *URLTestGroup) Select(network string) (adapter.Outbound, bool) {
 }
 
 func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{}) {
-	if time.Since(g.lastActive.Load()) > g.interval {
+	if time.Since(g.lastActive.Load()) > g.interval && !g.isPaused() {
 		g.lastActive.Store(time.Now())
 		g.CheckOutbounds(g.ctx, false)
 	}
@@ -412,13 +449,18 @@ func (g *URLTestGroup) loopCheck(ticker *time.Ticker, closeChan <-chan struct{})
 			return
 		case <-ticker.C:
 		}
+		if g.isPaused() {
+			continue
+		}
 		if time.Since(g.lastActive.Load()) > g.idleTimeout {
 			g.access.Lock()
 			if g.ticker == ticker {
 				g.ticker.Stop()
 				g.ticker = nil
-				g.pause.UnregisterCallback(g.pauseCallback)
-				g.pauseCallback = nil
+				if g.pause != nil && g.pauseCallback != nil {
+					g.pause.UnregisterCallback(g.pauseCallback)
+					g.pauseCallback = nil
+				}
 			}
 			g.access.Unlock()
 			return
@@ -470,7 +512,7 @@ func countLeafOutbounds(outboundManager adapter.OutboundManager, outbounds []ada
 }
 
 func (g *URLTestGroup) urlTestRound(ctx context.Context, force bool) (map[string]uint16, bool, error) {
-	if g.managedTest {
+	if g.managedTest || g.isPaused() || g.closed.Load() {
 		return make(map[string]uint16), false, nil
 	}
 	if unified, configured := urltest.UnifiedDelayPolicy(g.ctx); configured {
@@ -480,8 +522,28 @@ func (g *URLTestGroup) urlTestRound(ctx context.Context, force bool) (map[string
 		return make(map[string]uint16), false, nil
 	}
 	defer g.checking.Store(false)
+
+	roundCtx, cancelRound := context.WithCancel(ctx)
+	g.access.Lock()
+	if g.closed.Load() || g.isPaused() {
+		g.access.Unlock()
+		cancelRound()
+		return make(map[string]uint16), false, nil
+	}
+	g.inFlightCancel = cancelRound
+	g.access.Unlock()
+	defer func() {
+		g.access.Lock()
+		g.inFlightCancel = nil
+		g.access.Unlock()
+		cancelRound()
+	}()
+
 	startBoot := elapsedBootTime()
-	result := urlTestOutbounds(ctx, g.outbound, g.history, g.logger, g.outbounds, g.link, g.interval, force)
+	result := urlTestOutbounds(roundCtx, g.outbound, g.history, g.logger, g.outbounds, g.link, g.interval, force)
+	if roundCtx.Err() != nil || g.isPaused() {
+		return make(map[string]uint16), false, roundCtx.Err()
+	}
 	g.performUpdateCheck()
 	g.history.NotifyUpdated()
 	endBoot := elapsedBootTime()
@@ -538,7 +600,7 @@ func (g *URLTestGroup) dueIn() time.Duration {
 }
 
 func (g *URLTestGroup) urlTestIfDue(ctx context.Context, idleLimit time.Duration) bool {
-	if g.managedTest {
+	if g.managedTest || g.isPaused() {
 		return false
 	}
 	if idleLimit > 0 && g.idleFor() > idleLimit {
@@ -559,6 +621,7 @@ type urlTestResult struct {
 type urlTestBatch struct {
 	ctx      context.Context
 	outbound adapter.OutboundManager
+	pause    pause.Manager
 	history  *urltest.HistoryStorage
 	logger   log.Logger
 	batch    *batch.Batch[any]
@@ -568,6 +631,10 @@ type urlTestBatch struct {
 	result   map[string]uint16
 	stored   map[string]*adapter.URLTestHistory
 	deleted  []string
+}
+
+func (b *urlTestBatch) isPaused() bool {
+	return b.pause != nil && (b.pause.IsDevicePaused() || b.pause.IsNetworkPaused())
 }
 
 func URLTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManager, history *urltest.HistoryStorage, logger log.Logger, outbounds []adapter.Outbound, link string, interval time.Duration, force bool) map[string]uint16 {
@@ -581,12 +648,16 @@ func urlTestOutbounds(ctx context.Context, outboundManager adapter.OutboundManag
 	testBatch := &urlTestBatch{
 		ctx:      ctx,
 		outbound: outboundManager,
+		pause:    service.FromContext[pause.Manager](ctx),
 		history:  history,
 		logger:   logger,
 		batch:    b,
 		checked:  make(map[string]bool),
 		result:   make(map[string]uint16),
 		stored:   make(map[string]*adapter.URLTestHistory),
+	}
+	if testBatch.isPaused() {
+		return testBatch.result
 	}
 	testBatch.test(outbounds, link, interval, force)
 	b.Wait()
@@ -637,6 +708,9 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 			}
 			b.checked[tag] = true
 			b.batch.Go(tag, func() (any, error) {
+				if b.ctx.Err() != nil || b.isPaused() {
+					return nil, nil
+				}
 				runProbe := func() urlTestResult {
 					testCtx, cancel := context.WithTimeout(b.ctx, C.TCPTimeout)
 					defer cancel()
@@ -653,11 +727,11 @@ func (b *urlTestBatch) test(outbounds []adapter.Outbound, link string, interval 
 					}
 				}
 				testResult := runProbe()
-				if testResult.err != nil && b.ctx.Err() == nil {
+				if testResult.err != nil && b.ctx.Err() == nil && !b.isPaused() {
 					testResult = runProbe()
 				}
 				if testResult.err != nil {
-					if b.ctx.Err() != nil {
+					if b.ctx.Err() != nil || b.isPaused() {
 						return nil, nil
 					}
 					b.logger.Debug("outbound ", tag, " unavailable: ", testResult.err)

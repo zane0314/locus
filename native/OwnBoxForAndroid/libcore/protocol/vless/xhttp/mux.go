@@ -34,17 +34,20 @@ type XmuxManager struct {
 	newConnFunc func() XmuxConn
 	xmuxClients []*XmuxClient
 	retired     []*XmuxClient
+	keepIdle    atomic.Bool
 	mtx         sync.Mutex
 }
 
 func NewXmuxManager(options V2RayXHTTPXmuxOptions, newConnFunc func() XmuxConn) *XmuxManager {
-	return &XmuxManager{
+	m := &XmuxManager{
 		options:     options,
 		concurrency: options.GetNormalizedMaxConcurrency().Rand(),
 		connections: options.GetNormalizedMaxConnections().Rand(),
 		newConnFunc: newConnFunc,
 		xmuxClients: make([]*XmuxClient, 0),
 	}
+	m.keepIdle.Store(true)
+	return m
 }
 
 func (m *XmuxManager) newXmuxClient() *XmuxClient {
@@ -71,8 +74,12 @@ func (c *XmuxClient) Release() {
 	if c == nil {
 		return
 	}
-	if c.OpenUsage.Add(-1) == 0 && c.retired.Load() {
-		c.manager.onXmuxClientIdle(c)
+	if c.OpenUsage.Add(-1) == 0 && (c.retired.Load() || (c.manager != nil && !c.manager.keepIdle.Load())) {
+		if c.manager != nil {
+			c.manager.onXmuxClientIdle(c)
+		} else {
+			_ = c.Close()
+		}
 	}
 }
 
@@ -98,6 +105,12 @@ func (c *XmuxClient) Close() error {
 
 func (m *XmuxManager) onXmuxClientIdle(client *XmuxClient) {
 	m.mtx.Lock()
+	for i, active := range m.xmuxClients {
+		if active == client {
+			m.xmuxClients = slices.Delete(m.xmuxClients, i, i+1)
+			break
+		}
+	}
 	for i, retired := range m.retired {
 		if retired == client {
 			m.retired = slices.Delete(m.retired, i, i+1)
@@ -106,6 +119,49 @@ func (m *XmuxManager) onXmuxClientIdle(client *XmuxClient) {
 	}
 	m.mtx.Unlock()
 	_ = client.Close()
+}
+
+func (m *XmuxManager) SetKeepIdleConnections(keep bool) {
+	if m == nil {
+		return
+	}
+	m.keepIdle.Store(keep)
+	if !keep {
+		m.CloseIdleConnections()
+	}
+}
+
+// CloseIdleConnections closes all idle (zero OpenUsage) active and retired transports
+// without interrupting in-flight streams.
+func (m *XmuxManager) CloseIdleConnections() {
+	if m == nil {
+		return
+	}
+	m.mtx.Lock()
+	var toClose []*XmuxClient
+	for i := 0; i < len(m.xmuxClients); {
+		client := m.xmuxClients[i]
+		if client.OpenUsage.Load() <= 0 {
+			m.xmuxClients = slices.Delete(m.xmuxClients, i, i+1)
+			toClose = append(toClose, client)
+		} else {
+			i++
+		}
+	}
+	for i := 0; i < len(m.retired); {
+		client := m.retired[i]
+		if client.OpenUsage.Load() <= 0 {
+			m.retired = slices.Delete(m.retired, i, i+1)
+			toClose = append(toClose, client)
+		} else {
+			i++
+		}
+	}
+	m.mtx.Unlock()
+	for _, client := range toClose {
+		client.retired.Store(true)
+		_ = client.Close()
+	}
 }
 
 func (m *XmuxManager) getXmuxClient(ctx context.Context, acquire bool) *XmuxClient {

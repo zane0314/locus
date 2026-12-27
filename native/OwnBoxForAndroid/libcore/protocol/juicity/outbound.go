@@ -9,6 +9,8 @@ import (
 	"encoding/hex"
 	"net"
 	"os"
+	"sync"
+	"sync/atomic"
 
 	"github.com/sagernet/sing-box/adapter"
 	"github.com/sagernet/sing-box/adapter/outbound"
@@ -44,12 +46,19 @@ func RegisterOutbound(registry *outbound.Registry) {
 	outbound.Register[JuicityOutboundOptions](registry, TypeJuicity, NewOutbound)
 }
 
-var _ adapter.Outbound = (*Outbound)(nil)
+var (
+	_ adapter.Outbound                = (*Outbound)(nil)
+	_ adapter.Lifecycle               = (*Outbound)(nil)
+	_ adapter.InterfaceUpdateListener = (*Outbound)(nil)
+	_ adapter.IdleConnectionKeeper    = (*Outbound)(nil)
+)
 
 type Outbound struct {
 	outbound.Adapter
-	logger logger.ContextLogger
-	client *juicity.Client
+	logger      logger.ContextLogger
+	client      *juicity.Client
+	activeConns atomic.Int32
+	keepIdle    atomic.Bool
 }
 
 func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextLogger, tag string, options JuicityOutboundOptions) (adapter.Outbound, error) {
@@ -102,15 +111,77 @@ func NewOutbound(ctx context.Context, router adapter.Router, logger log.ContextL
 	if err != nil {
 		return nil, err
 	}
-	return &Outbound{
+	out := &Outbound{
 		Adapter: outbound.NewAdapterWithDialerOptions(TypeJuicity, tag, []string{N.NetworkTCP, N.NetworkUDP}, options.DialerOptions),
 		logger:  logger,
 		client:  client,
-	}, nil
+	}
+	out.keepIdle.Store(true)
+	return out, nil
+}
+
+func (o *Outbound) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage != adapter.StartStateInitialize {
+		return nil
+	}
+	scope.Add(o.Close)
+	return nil
+}
+
+func (o *Outbound) InterfaceUpdated(ctx context.Context) {
+	if o.client != nil {
+		_ = o.client.CloseWithError(E.New("network changed"))
+	}
+}
+
+func (o *Outbound) SetKeepIdleConnections(keep bool) {
+	o.keepIdle.Store(keep)
+	if !keep {
+		o.CloseIdleConnections()
+	}
+}
+
+func (o *Outbound) CloseIdleConnections() {
+	if o.client != nil && o.activeConns.Load() <= 0 {
+		_ = o.client.CloseWithError(E.New("idle connection closed"))
+	}
+}
+
+func (o *Outbound) onConnReleased() {
+	if o.activeConns.Add(-1) <= 0 && !o.keepIdle.Load() {
+		o.CloseIdleConnections()
+	}
 }
 
 func (o *Outbound) Close() error {
+	if o.client == nil {
+		return nil
+	}
 	return o.client.CloseWithError(os.ErrClosed)
+}
+
+type trackedJuicityConn struct {
+	net.Conn
+	onClose func()
+	once    sync.Once
+}
+
+func (c *trackedJuicityConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(c.onClose)
+	return err
+}
+
+type trackedJuicityPacketConn struct {
+	net.PacketConn
+	onClose func()
+	once    sync.Once
+}
+
+func (c *trackedJuicityPacketConn) Close() error {
+	err := c.PacketConn.Close()
+	c.once.Do(c.onClose)
+	return err
 }
 
 func (o *Outbound) DialContext(ctx context.Context, network string, destination M.Socksaddr) (net.Conn, error) {
@@ -120,7 +191,12 @@ func (o *Outbound) DialContext(ctx context.Context, network string, destination 
 		metadata.Outbound = o.Tag()
 		metadata.Destination = destination
 		o.logger.InfoContext(ctx, "outbound connection to ", destination)
-		return o.client.DialConn(ctx, destination)
+		conn, err := o.client.DialConn(ctx, destination)
+		if err != nil {
+			return nil, err
+		}
+		o.activeConns.Add(1)
+		return &trackedJuicityConn{Conn: conn, onClose: o.onConnReleased}, nil
 	case N.NetworkUDP:
 		conn, err := o.ListenPacket(ctx, destination)
 		if err != nil {
@@ -137,7 +213,12 @@ func (o *Outbound) ListenPacket(ctx context.Context, destination M.Socksaddr) (n
 	metadata.Outbound = o.Tag()
 	metadata.Destination = destination
 	o.logger.InfoContext(ctx, "outbound packet connection to ", destination)
-	return o.client.ListenPacket(ctx, destination)
+	conn, err := o.client.ListenPacket(ctx, destination)
+	if err != nil {
+		return nil, err
+	}
+	o.activeConns.Add(1)
+	return &trackedJuicityPacketConn{PacketConn: conn, onClose: o.onConnReleased}, nil
 }
 
 // https://github.com/juicity/juicity/blob/412dbe43e091788c5464eb2d6e9c169bdf39f19c/cmd/client/run.go#L86-L96

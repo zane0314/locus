@@ -40,6 +40,7 @@ type Endpoint struct {
 	pause          pause.Manager
 	pauseCallback  *list.Element[pause.Callback]
 	stateAccess    sync.Mutex
+	paused         bool
 }
 
 func NewEndpoint(options EndpointOptions) (*Endpoint, error) {
@@ -253,10 +254,16 @@ func (e *Endpoint) Start(postStart bool) error {
 		wgDevice.Close()
 		return E.Cause(err, "setup wireguard: \n", ipcConf.String())
 	}
+	e.stateAccess.Lock()
 	e.device = wgDevice
+	e.paused = false
+	e.stateAccess.Unlock()
 	e.pause = service.FromContext[pause.Manager](e.options.Context)
 	if e.pause != nil {
 		e.pauseCallback = e.pause.RegisterCallback(e.onPauseUpdated)
+		if e.isPaused() {
+			e.syncPauseState()
+		}
 	}
 	e.allowedIPs = wgDevice.AllowedIPs()
 	return nil
@@ -303,10 +310,20 @@ func (e *Endpoint) Lookup(address netip.Addr) *device.Peer {
 	return e.allowedIPs.LookupFromPacket(netip.Addr{}, address, nil)
 }
 
+func (e *Endpoint) isPaused() bool {
+	return e.pause != nil && (e.pause.IsDevicePaused() || e.pause.IsNetworkPaused())
+}
+
+func (e *Endpoint) IsPaused() bool {
+	e.stateAccess.Lock()
+	defer e.stateAccess.Unlock()
+	return e.paused
+}
+
 func (e *Endpoint) BindUpdate() error {
 	e.stateAccess.Lock()
 	defer e.stateAccess.Unlock()
-	if e.device == nil || e.pause != nil && e.pause.IsNetworkPaused() {
+	if e.device == nil || e.isPaused() {
 		return nil
 	}
 	return e.device.BindUpdate()
@@ -314,18 +331,23 @@ func (e *Endpoint) BindUpdate() error {
 
 func (e *Endpoint) onPauseUpdated(event int) {
 	switch event {
-	case pause.EventNetworkPause, pause.EventNetworkWake:
-		go e.updateNetworkPause(event == pause.EventNetworkPause)
+	case pause.EventDevicePaused, pause.EventDeviceWake, pause.EventNetworkPause, pause.EventNetworkWake:
+		go e.syncPauseState()
 	}
 }
 
-func (e *Endpoint) updateNetworkPause(paused bool) {
+func (e *Endpoint) syncPauseState() {
 	e.stateAccess.Lock()
 	defer e.stateAccess.Unlock()
-	if e.device == nil || paused != e.pause.IsNetworkPaused() {
+	if e.device == nil {
 		return
 	}
-	if paused {
+	shouldPause := e.isPaused()
+	if shouldPause == e.paused {
+		return
+	}
+	e.paused = shouldPause
+	if shouldPause {
 		e.device.Down()
 	} else {
 		e.device.Up()

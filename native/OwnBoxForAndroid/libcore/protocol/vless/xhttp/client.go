@@ -341,6 +341,26 @@ func (c *Client) DialContext(ctx context.Context) (net.Conn, error) {
 	return &conn, nil
 }
 
+var _ adapter.IdleConnectionKeeper = (*Client)(nil)
+
+func (c *Client) SetKeepIdleConnections(keep bool) {
+	if c.xmuxManager != nil {
+		c.xmuxManager.SetKeepIdleConnections(keep)
+	}
+	if c.xmuxManager2 != nil && c.xmuxManager2 != c.xmuxManager {
+		c.xmuxManager2.SetKeepIdleConnections(keep)
+	}
+}
+
+func (c *Client) CloseIdleConnections() {
+	if c.xmuxManager != nil {
+		c.xmuxManager.CloseIdleConnections()
+	}
+	if c.xmuxManager2 != nil && c.xmuxManager2 != c.xmuxManager {
+		c.xmuxManager2.CloseIdleConnections()
+	}
+}
+
 func (c *Client) Close() error {
 	var firstErr error
 	if c.xmuxManager != nil {

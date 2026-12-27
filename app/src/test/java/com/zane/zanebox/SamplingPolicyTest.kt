@@ -30,14 +30,22 @@ class SamplingPolicyTest {
     }
     @Test fun idleAndScreenOffPauseAutoTestAndRespectActiveWireGuard() {
         assertTrue(SamplingPolicy.pauseCore(true,false,false))
-        assertFalse(SamplingPolicy.pauseCore(true,false,true));assertFalse(SamplingPolicy.pauseCore(true,true,false));assertFalse(SamplingPolicy.pauseCore(false,false,false))
+        assertTrue(SamplingPolicy.pauseCore(true,false,true))
+        assertFalse(SamplingPolicy.pauseCore(true,true,false));assertFalse(SamplingPolicy.pauseCore(false,false,false))
         assertTrue(SamplingPolicy.pauseCore(deviceIdle=false,interactive=false,subscriptionBusy=false,activeWireGuard=false))
-        assertFalse(SamplingPolicy.pauseCore(deviceIdle=false,interactive=false,subscriptionBusy=false,activeWireGuard=true))
+        assertTrue(SamplingPolicy.pauseCore(deviceIdle=false,interactive=false,subscriptionBusy=false,activeWireGuard=true))
+        assertFalse(SamplingPolicy.pauseCore(deviceIdle=false,interactive=false,subscriptionBusy=true,activeWireGuard=true))
         assertFalse(SamplingPolicy.pauseCore(deviceIdle=false,interactive=true,subscriptionBusy=false,activeWireGuard=false))
         assertTrue(SamplingPolicy.allowBackgroundAutoTest(interactive=true,deviceIdle=false))
         assertFalse(SamplingPolicy.allowBackgroundAutoTest(interactive=false,deviceIdle=false))
         assertFalse(SamplingPolicy.allowBackgroundAutoTest(interactive=true,deviceIdle=true))
         assertFalse(SamplingPolicy.allowBackgroundAutoTest(interactive=false,deviceIdle=true))
+        assertTrue(SamplingPolicy.shouldMeasureSubscriptionImmediately(interactive=true,deviceIdle=false))
+        assertFalse(SamplingPolicy.shouldMeasureSubscriptionImmediately(interactive=false,deviceIdle=false))
+        assertFalse(SamplingPolicy.shouldMeasureSubscriptionImmediately(interactive=true,deviceIdle=true))
+        assertEquals(8 * 60_000L, SamplingPolicy.subscriptionApplyWakeLockTimeoutMs(interactive=true,deviceIdle=false))
+        assertEquals(60_000L, SamplingPolicy.subscriptionApplyWakeLockTimeoutMs(interactive=false,deviceIdle=false))
+        assertEquals(60_000L, SamplingPolicy.subscriptionApplyWakeLockTimeoutMs(interactive=true,deviceIdle=true))
 
         val idleWgConfig = """
             {
@@ -86,7 +94,9 @@ class SamplingPolicyTest {
               ]
             }
         """.trimIndent()
-        assertTrue(SamplingPolicy.hasActiveWireGuard(urltestUdpWgConfig, JSONObject("""{"smart-auto":{"now":"node-1"}}""")))
+        assertFalse(SamplingPolicy.hasActiveWireGuard(urltestUdpWgConfig, JSONObject("""{"smart-auto":{"now":"node-1"}}""")))
+        assertTrue(SamplingPolicy.hasActiveWireGuard(urltestUdpWgConfig, JSONObject("""{"smart-auto":{"now":"wg-udp"}}""")))
+        assertTrue(SamplingPolicy.hasActiveWireGuard(urltestUdpWgConfig, null))
 
         val ruleSetDownloadWgConfig = """
             {

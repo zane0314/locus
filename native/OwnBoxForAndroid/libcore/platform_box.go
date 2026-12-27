@@ -1,6 +1,7 @@
 package libcore
 
 import (
+	"container/list"
 	"context"
 	"encoding/json"
 	"errors"
@@ -37,12 +38,104 @@ import (
 // 多个 box 的 Initialize 互相覆盖，导致 interfaceMonitor.UpdateDefaultInterface 里
 // UpdateInterfaces() 刷错 NetworkManager，落选 box 的接口缓存永远为空，
 // 其所有拨号秒报 "no available network interface"。
+var (
+	_ adapter.PlatformInterface = (*boxPlatformInterfaceWrapper)(nil)
+	_ sblog.PlatformWriter      = (*boxPlatformLogWriterWrapper)(nil)
+)
+
+const (
+	uidPackageCacheCapacity = 256
+	uidPackageCacheTTL      = 60 * time.Second
+)
+
+type uidPackageEntry struct {
+	uid       int32
+	packages  []string
+	expiresAt time.Time
+}
+
+type uidPackageCache struct {
+	mu      sync.Mutex
+	order   *list.List
+	entries map[int32]*list.Element
+	maxSize int
+	ttl     time.Duration
+	now     func() time.Time
+}
+
+func newUIDPackageCache(maxSize int, ttl time.Duration) *uidPackageCache {
+	return &uidPackageCache{
+		order:   list.New(),
+		entries: make(map[int32]*list.Element, maxSize),
+		maxSize: maxSize,
+		ttl:     ttl,
+		now:     time.Now,
+	}
+}
+
+func (c *uidPackageCache) get(uid int32) ([]string, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	elem, ok := c.entries[uid]
+	if !ok {
+		return nil, false
+	}
+	entry := elem.Value.(*uidPackageEntry)
+	if !c.now().Before(entry.expiresAt) {
+		c.order.Remove(elem)
+		delete(c.entries, uid)
+		return nil, false
+	}
+	c.order.MoveToFront(elem)
+	if len(entry.packages) == 0 {
+		return nil, true
+	}
+	copied := make([]string, len(entry.packages))
+	copy(copied, entry.packages)
+	return copied, true
+}
+
+func (c *uidPackageCache) put(uid int32, packages []string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	var stored []string
+	if len(packages) > 0 {
+		stored = make([]string, len(packages))
+		copy(stored, packages)
+	}
+	expiresAt := c.now().Add(c.ttl)
+	if elem, ok := c.entries[uid]; ok {
+		entry := elem.Value.(*uidPackageEntry)
+		entry.packages = stored
+		entry.expiresAt = expiresAt
+		c.order.MoveToFront(elem)
+		return
+	}
+	entry := &uidPackageEntry{
+		uid:       uid,
+		packages:  stored,
+		expiresAt: expiresAt,
+	}
+	elem := c.order.PushFront(entry)
+	c.entries[uid] = elem
+	for c.order.Len() > c.maxSize {
+		oldest := c.order.Back()
+		if oldest == nil {
+			break
+		}
+		c.order.Remove(oldest)
+		delete(c.entries, oldest.Value.(*uidPackageEntry).uid)
+	}
+}
+
 type boxPlatformInterfaceWrapper struct {
 	networkManager  adapter.NetworkManager
 	networkPlatform NetworkPlatformInterface
 	tunAccess       sync.RWMutex
 	myTunName       string
 	myTunAddress    []netip.Addr
+	uidCacheOnce    sync.Once
+	uidCache        *uidPackageCache
 	diagnosticID    uint64
 	diagnosticTag   string
 	isURLTest       bool
@@ -258,6 +351,43 @@ func (w *boxPlatformInterfaceWrapper) UsePlatformConnectionOwnerFinder() bool {
 	return true
 }
 
+func (w *boxPlatformInterfaceWrapper) getUIDCache() *uidPackageCache {
+	w.uidCacheOnce.Do(func() {
+		if w.uidCache == nil {
+			w.uidCache = newUIDPackageCache(uidPackageCacheCapacity, uidPackageCacheTTL)
+		}
+	})
+	return w.uidCache
+}
+
+func (w *boxPlatformInterfaceWrapper) lookupPackagesByUID(uid int32) []string {
+	if uid >= 0 {
+		cache := w.getUIDCache()
+		if cached, hit := cache.get(uid); hit {
+			return cached
+		}
+		packageName, err := intfBox.PackageNameByUid(uid)
+		var packageNames []string
+		for _, name := range strings.Split(packageName, "\n") {
+			if trimmed := strings.TrimSpace(name); trimmed != "" {
+				packageNames = append(packageNames, trimmed)
+			}
+		}
+		if err == nil {
+			cache.put(uid, packageNames)
+		}
+		return packageNames
+	}
+	packageName, _ := intfBox.PackageNameByUid(uid)
+	var packageNames []string
+	for _, name := range strings.Split(packageName, "\n") {
+		if trimmed := strings.TrimSpace(name); trimmed != "" {
+			packageNames = append(packageNames, trimmed)
+		}
+	}
+	return packageNames
+}
+
 // FindConnectionOwner 即旧接口的 process.Searcher（FindProcessInfo）。
 func (w *boxPlatformInterfaceWrapper) FindConnectionOwner(request *adapter.FindConnectionOwnerRequest) (*adapter.ConnectionOwner, error) {
 	var uid int32
@@ -294,14 +424,7 @@ func (w *boxPlatformInterfaceWrapper) FindConnectionOwner(request *adapter.FindC
 			return nil, err
 		}
 	}
-	packageName, _ := intfBox.PackageNameByUid(uid)
-	var packageNames []string
-	for _, name := range strings.Split(packageName, "\n") {
-		if trimmed := strings.TrimSpace(name); trimmed != "" {
-			packageNames = append(packageNames, trimmed)
-		}
-	}
-	return &adapter.ConnectionOwner{UserId: uid, AndroidPackageNames: packageNames}, nil
+	return &adapter.ConnectionOwner{UserId: uid, AndroidPackageNames: w.lookupPackagesByUID(uid)}, nil
 }
 
 func (w *boxPlatformInterfaceWrapper) UsePlatformWIFIMonitor() bool {

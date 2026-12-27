@@ -32,6 +32,11 @@ type LocalDNSTransport interface {
 
 var gLocalDNSTransport *platformLocalDNSTransport = nil
 
+var (
+	_ adapter.DNSTransport = (*platformLocalDNSTransport)(nil)
+	_ adapter.Lifecycle    = (*platformLocalDNSTransport)(nil)
+)
+
 type platformLocalDNSTransport struct {
 	dns.TransportAdapter
 	iif LocalDNSTransport

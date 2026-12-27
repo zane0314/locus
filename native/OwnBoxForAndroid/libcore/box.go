@@ -385,10 +385,15 @@ func (b *BoxInstance) Close() (err error) {
 }
 
 func (b *BoxInstance) Sleep() {
+	if b == nil {
+		return
+	}
+	if b.Box != nil {
+		b.Box.CloseIdleConnections()
+	}
 	if b.pauseManager != nil {
 		b.pauseManager.DevicePause()
 	}
-	// _ = b.Box.Router().ResetNetwork()
 }
 
 func (b *BoxInstance) Wake() {
@@ -583,11 +588,7 @@ func (b *BoxInstance) CloseIdleConnections() {
 	if b == nil || b.Box == nil {
 		return
 	}
-	for _, out := range b.Outbound().Outbounds() {
-		if closer, ok := out.(interface{ CloseIdleConnections() }); ok {
-			closer.CloseIdleConnections()
-		}
-	}
+	b.Box.CloseIdleConnections()
 }
 
 func parseURLTestResults(results string) map[string]uint16 {

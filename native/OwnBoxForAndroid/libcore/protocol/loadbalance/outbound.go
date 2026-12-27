@@ -33,6 +33,9 @@ var (
 	_ adapter.Outbound                = (*LoadBalance)(nil)
 	_ adapter.ConnectionHandler       = (*LoadBalance)(nil)
 	_ adapter.PacketConnectionHandler = (*LoadBalance)(nil)
+	_ adapter.Lifecycle               = (*LoadBalance)(nil)
+	_ adapter.InterfaceUpdateListener = (*LoadBalance)(nil)
+	_ adapter.IdleConnectionKeeper    = (*LoadBalance)(nil)
 )
 
 type LoadBalance struct {
@@ -65,7 +68,10 @@ func NewLoadBalance(ctx context.Context, router adapter.Router, logger log.Conte
 	return lb, nil
 }
 
-func (s *LoadBalance) Start() error {
+func (s *LoadBalance) Start(stage adapter.StartStage, scope *adapter.Scope) error {
+	if stage != adapter.StartStateStart {
+		return nil
+	}
 	s.outbounds = make([]adapter.Outbound, 0, len(s.tags))
 	for i, tag := range s.tags {
 		detour, loaded := s.outbound.Outbound(tag)
@@ -74,7 +80,26 @@ func (s *LoadBalance) Start() error {
 		}
 		s.outbounds = append(s.outbounds, detour)
 	}
+	scope.Add(s.Close)
 	return nil
+}
+
+func (s *LoadBalance) InterfaceUpdated(ctx context.Context) {
+	// Child outbounds receive InterfaceUpdated directly from NetworkManager.
+}
+
+func (s *LoadBalance) SetKeepIdleConnections(keep bool) {
+	if !keep {
+		s.CloseIdleConnections()
+	}
+}
+
+func (s *LoadBalance) CloseIdleConnections() {
+	for _, detour := range s.outbounds {
+		if keeper, ok := detour.(adapter.IdleConnectionKeeper); ok {
+			keeper.CloseIdleConnections()
+		}
+	}
 }
 
 func hashDestination(dest M.Socksaddr) uint32 {

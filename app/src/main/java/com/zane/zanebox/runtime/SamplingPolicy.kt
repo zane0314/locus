@@ -7,14 +7,22 @@ import java.util.ArrayDeque
 
 /** The native tracker counts the route's chosen tag, including service/group targets, once. */
 internal object SamplingPolicy {
+    // WireGuard endpoints now handle EventDevicePaused/EventDeviceWake cleanly via device.Down()/Up(),
+    // so an active WireGuard node no longer blocks global screen-off DevicePause.
     fun pauseCore(deviceIdle: Boolean, subscriptionBusy: Boolean, wireGuard: Boolean) =
-        deviceIdle && !subscriptionBusy && !wireGuard
+        deviceIdle && !subscriptionBusy
 
     fun pauseCore(deviceIdle: Boolean, interactive: Boolean, subscriptionBusy: Boolean, activeWireGuard: Boolean) =
-        (deviceIdle || !interactive) && !subscriptionBusy && !activeWireGuard
+        (deviceIdle || !interactive) && !subscriptionBusy
 
     fun allowBackgroundAutoTest(interactive: Boolean, deviceIdle: Boolean) =
         interactive && !deviceIdle
+
+    fun shouldMeasureSubscriptionImmediately(interactive: Boolean, deviceIdle: Boolean) =
+        allowBackgroundAutoTest(interactive, deviceIdle)
+
+    fun subscriptionApplyWakeLockTimeoutMs(interactive: Boolean, deviceIdle: Boolean) =
+        if (allowBackgroundAutoTest(interactive, deviceIdle)) 8 * 60_000L else 60_000L
 
     fun interval(interactive: Boolean, observed: Boolean) = when {
         interactive && observed -> 1000L
@@ -117,9 +125,12 @@ internal object SamplingPolicy {
                         queue.add(chosen)
                     }
                     "urltest" -> {
-                        // Clash API's `now` only reports TCP selection; sing-box URLTest may route UDP
-                        // through a different member (e.g. a WireGuard endpoint), so stay conservative.
-                        members.forEach { queue.add(it) }
+                        val live = selections?.optJSONObject(tag)?.optString("now").orEmpty()
+                        if (live.isNotBlank() && live in members) {
+                            queue.add(live)
+                        } else {
+                            members.forEach { queue.add(it) }
+                        }
                     }
                     else -> members.forEach { queue.add(it) }
                 }

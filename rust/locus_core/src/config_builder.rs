@@ -409,9 +409,23 @@ fn parse_hosts(text: &str) -> Result<Map<String, Value>, String> {
     Ok(out)
 }
 
+const DEFAULT_WIREGUARD_WORKERS: i64 = 2;
+
+fn ensure_wireguard_workers(obj: &mut Map<String, Value>) {
+    let valid_explicit = obj
+        .get("workers")
+        .and_then(Value::as_i64)
+        .is_some_and(|w| w > 0);
+    if !valid_explicit {
+        obj.insert("workers".into(), Value::Number(DEFAULT_WIREGUARD_WORKERS.into()));
+    }
+}
+
 fn wireguard_endpoint(item: &Map<String, Value>) -> Result<Value, String> {
     if item.contains_key("address") && item.contains_key("peers") {
-        return Ok(Value::Object(item.clone()));
+        let mut result = item.clone();
+        ensure_wireguard_workers(&mut result);
+        return Ok(Value::Object(result));
     }
     let server = item
         .get("server")
@@ -453,6 +467,7 @@ fn wireguard_endpoint(item: &Map<String, Value>) -> Result<Value, String> {
     ] {
         result.shift_remove(key);
     }
+    ensure_wireguard_workers(&mut result);
     Ok(Value::Object(result))
 }
 
@@ -2654,7 +2669,7 @@ fn prune_unused_wireguard_endpoints(root: &mut Map<String, Value>) {
         if let Some(ref detour) = meta.detour {
             queue.push_back(detour.clone());
         }
-        if tag == "proxy" && meta.kind == "selector" {
+        if meta.kind == "selector" {
             if let Some(def) = meta
                 .default
                 .as_ref()
@@ -3784,6 +3799,64 @@ mod tests {
                 .unwrap_or_else(|| panic!("{label} dropped endpoints"));
             assert_eq!(eps.len(), 1, "{label} should retain exactly node-4");
             assert_eq!(eps[0]["tag"], json!("node-4"), "{label} tag mismatch");
+            assert_eq!(eps[0]["workers"], json!(2), "{label} should default workers to 2");
         }
+
+        // 6. Explicit positive WireGuard workers must be respected; non-proxy selector (merge-*) must prune unselected WG.
+        let mut explicit_workers = data.clone();
+        explicit_workers.nodes[1].outbound = format!(
+            r#"{{"type":"wireguard","workers":4,"address":["172.16.0.2/32"],"private_key":"{priv_key}","peers":[{{"address":"198.51.100.10","port":500,"public_key":"{pub_key}","allowed_ips":["0.0.0.0/0"]}}]}}"#
+        );
+        explicit_workers.settings.insert("selectedNodeId".into(), "2".into());
+        let built_workers: Value = serde_json::from_str(
+            &build_config(&explicit_workers, Purpose::Main, 0, "secret", None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(built_workers["endpoints"][0]["workers"], json!(4));
+
+        // 7. Non-proxy selector (merge group) selecting non-WG node-1 must prune unselected WG node-4.
+        let mut merge_case = data.clone();
+        merge_case.merges.push(crate::models::MergeGroup {
+            id: 9,
+            name: "MergeSelect".to_string(),
+            node_ids: vec![1, 4],
+            group_ids: vec![],
+            mode: "selector".to_string(),
+            selected_id: 1,
+        });
+        merge_case
+            .settings
+            .insert("smart.ai.target".into(), "merge:9".into());
+        merge_case
+            .settings
+            .insert("smartRules.ai".into(), "DOMAIN,chatgpt.com".into());
+        let built_merge_non_wg: Value = serde_json::from_str(
+            &build_config(&merge_case, Purpose::Main, 0, "secret", None).unwrap(),
+        )
+        .unwrap();
+        assert!(
+            built_merge_non_wg.get("endpoints").is_none(),
+            "unselected WG inside merge selector should be pruned"
+        );
+
+        // Selecting WG node-4 inside merge selector retains only node-4.
+        merge_case.merges[0].selected_id = 4;
+        let built_merge_wg: Value = serde_json::from_str(
+            &build_config(&merge_case, Purpose::Main, 0, "secret", None).unwrap(),
+        )
+        .unwrap();
+        let merge_eps = built_merge_wg["endpoints"].as_array().unwrap();
+        assert_eq!(merge_eps.len(), 1);
+        assert_eq!(merge_eps[0]["tag"], json!("node-4"));
+        assert_eq!(merge_eps[0]["workers"], json!(2));
+
+        // 8. route.find_process must be false when statsEnabled=false and no process rules exist.
+        let mut no_stats = data.clone();
+        no_stats.settings.insert("statsEnabled".into(), "false".into());
+        let built_no_stats: Value = serde_json::from_str(
+            &build_config(&no_stats, Purpose::Main, 0, "secret", None).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(built_no_stats["route"]["find_process"], json!(false));
     }
 }
