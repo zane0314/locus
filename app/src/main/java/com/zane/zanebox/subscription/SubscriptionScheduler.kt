@@ -17,6 +17,20 @@ object SubscriptionScheduler {
     private const val GROUP_TAG="zanebox-subscription"
     private const val RECONCILE="zanebox-subscription-reconcile"
     private const val RETRY_DELAY=5*60*1000L
+    internal val RETRY_BACKOFF_MS=longArrayOf(5*60_000L, 15*60_000L, 30*60_000L, 60*60_000L)
+    internal fun backoffDelayMs(consecutiveFailures:Int):Long =
+        RETRY_BACKOFF_MS[(consecutiveFailures - 1).coerceIn(0, RETRY_BACKOFF_MS.lastIndex)]
+    internal fun clampNextAttempt(candidateAt:Long, now:Long, minDelayMs:Long=60_000L):Long =
+        maxOf(candidateAt, now + minDelayMs)
+    private val failureCounts=java.util.concurrent.ConcurrentHashMap<Long,Int>()
+    internal fun nextRetryDelayMs(groupId:Long):Long {
+        val count=failureCounts.merge(groupId, 1) { old, inc -> (old + inc).coerceAtMost(RETRY_BACKOFF_MS.size) } ?: 1
+        return backoffDelayMs(count)
+    }
+    internal fun resetRetryBackoff(groupId:Long) {
+        failureCounts.remove(groupId)
+    }
+    @Volatile var bgOwnsSchedule:Boolean=false
     @Volatile var connectionCheck:suspend(Context)->Boolean = { false }
     private val updateEvents=MutableSharedFlow<Long>(extraBufferCapacity=32)
     val updates:SharedFlow<Long> = updateEvents
@@ -50,7 +64,8 @@ object SubscriptionScheduler {
     // Runtime progress must not REPLACE/cancel the Worker that is still applying it.
     private fun signature(group:Group)=NodeIdentity.key(JSONObject().put("url",group.subscriptionUrl).put("options",SubscriptionOptions.signature(group.options)).toString())
     private fun enqueue(context:Context,group:Group,policy:ExistingWorkPolicy,delay:Long?=null) {
-        val wait=delay ?: (SubscriptionPlan.nextAt(group)-System.currentTimeMillis()).coerceAtLeast(0)
+        val now=System.currentTimeMillis()
+        val wait=delay ?: (clampNextAttempt(SubscriptionPlan.nextAt(group), now, minDelayMs = 1_000L) - now).coerceAtLeast(0L)
         val request=OneTimeWorkRequestBuilder<SubscriptionUpdateWorker>().setInputData(workDataOf("groupId" to group.id)).setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).setInitialDelay(wait,TimeUnit.MILLISECONDS).addTag(GROUP_TAG).build()
         WorkManager.getInstance(context).enqueueUniqueWork(name(group.id),policy,request)
         preferences(context).edit().putString("signature.${group.id}",signature(group)).apply()
@@ -74,10 +89,12 @@ object SubscriptionScheduler {
                 applied=true
             }
             check(applied) {"订阅配置未确认应用"}
+            resetRetryBackoff(id)
             return measured
         } catch(e:CancellationException) {throw e} catch(e:Exception) {
             if(!applied) {
-                store.update {SubscriptionUpdater.record(it,id,"apply-error",System.currentTimeMillis(),"订阅已保存，自动应用失败（${e.javaClass.simpleName}）",nextAttempt=System.currentTimeMillis()+retryDelay,request=request)}
+                val backoff=nextRetryDelayMs(id)
+                store.update {SubscriptionUpdater.record(it,id,"apply-error",System.currentTimeMillis(),"订阅已保存，自动应用失败（${e.javaClass.simpleName}）",nextAttempt=System.currentTimeMillis()+backoff,request=request)}
                 throw e
             }
             return false
@@ -122,6 +139,9 @@ class SubscriptionUpdateWorker(context:Context,params:WorkerParameters):Coroutin
                 val postponed=store.update { SubscriptionUpdater.record(it,id,"waiting-connection",now,nextAttempt=now+SubscriptionScheduler.retryDelay) }.groups.first { it.id==id }
                 SubscriptionScheduler.next(applicationContext,postponed);return Result.success()
             }
+            if(SubscriptionScheduler.bgOwnsSchedule && !pendingApply) {
+                return Result.success()
+            }
             val updated=if(pendingApply)group else SubscriptionUpdater.update(store,group,applicationContext,connected,automatic=true)
             try {SubscriptionScheduler.apply(applicationContext,store,updated,automatic=true)} catch(e:CancellationException) {throw e} catch(_:Exception) {}
             return Result.success()
@@ -130,7 +150,7 @@ class SubscriptionUpdateWorker(context:Context,params:WorkerParameters):Coroutin
             val data=store.update { data ->
                 val latest=data.groups.find { it.id==id };val previous=expected
                 val stale=latest==null || previous==null || latest.subscriptionUrl!=previous.subscriptionUrl || latest.updatedAt!=previous.updatedAt || SubscriptionOptions.signature(latest.options)!=SubscriptionOptions.signature(previous.options) || JSONObject(latest.options).optJSONObject("subscriptionRuntime")?.optString("state")=="updating"
-                if(stale) data else SubscriptionUpdater.record(data,id,"error",now,safeSubscriptionError(e),now+SubscriptionScheduler.retryDelay)
+                if(stale) data else SubscriptionUpdater.record(data,id,"error",now,safeSubscriptionError(e),now+SubscriptionScheduler.nextRetryDelayMs(id))
             }
             data.groups.find { it.id==id }?.let { runCatching { SubscriptionScheduler.next(applicationContext,it) } }
             return Result.success()

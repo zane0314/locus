@@ -42,7 +42,7 @@ object ConfigBuilder {
     internal fun activeTestBatchCount(): Int = RustCore.callInt("activeTestBatchCount")
 
     fun prepareTestBatch(data: AppData): PreparedTestBatch = PreparedTestBatch(
-        RustCore.callLong("createTestBatch", JSONObject().put("data", data.toJson())),
+        RustCore.callLong("createTestBatch", JSONObject().put("data", com.zane.zanebox.core.CoreFeatureFlags.normalizeRuntimeData(data).toJson())),
     )
 
     internal fun normalizeTransportHost(outbound: JSONObject) {
@@ -79,7 +79,7 @@ object ConfigBuilder {
         return (0 until arr.length()).map { arr.getLong(it) }
     }
 
-    fun build(
+    internal fun buildUnnormalizedForPlannerTest(
         data: AppData,
         purpose: Purpose = Purpose.MAIN,
         testNodeId: Long = 0,
@@ -94,6 +94,20 @@ object ConfigBuilder {
         if (installedPackages != null) req.put("installedPackages", JSONArray(installedPackages.toList()))
         return RustCore.callString("buildConfig", req)
     }
+
+    fun build(
+        data: AppData,
+        purpose: Purpose = Purpose.MAIN,
+        testNodeId: Long = 0,
+        runtimeSecret: String = "",
+        installedPackages: Set<String>? = null,
+    ): String = buildUnnormalizedForPlannerTest(
+        data = com.zane.zanebox.core.CoreFeatureFlags.normalizeRuntimeData(data),
+        purpose = purpose,
+        testNodeId = testNodeId,
+        runtimeSecret = runtimeSecret,
+        installedPackages = installedPackages,
+    )
 
     internal fun normalizeAdvanced(rule: JSONObject) {
         val result = RustCore.callObject("normalizeAdvanced", JSONObject().put("rule", rule))

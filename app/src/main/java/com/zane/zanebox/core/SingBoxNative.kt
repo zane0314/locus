@@ -103,51 +103,10 @@ object SingBoxNative {
                 abiVersion = CoreManifestV2.APP_SUPPORTED_ABI_VERSION,
             )
         }
-        val slotStore = CoreSlotStore(ExtraCoreManager.coresDir(context))
-        val candidate = slotStore.prepareLoadCandidate(MultiCorePlanner.CORE_SING_BOX, requireElf16k = true)
-        if (candidate != null) {
-            try {
-                System.load(candidate.file.absolutePath)
-                val abi = nativeAbiVersion()
-                if (abi != CoreManifestV2.APP_SUPPORTED_ABI_VERSION) {
-                    throw IllegalStateException("ABI 版本不匹配 (so=$abi, app=${CoreManifestV2.APP_SUPPORTED_ABI_VERSION})")
-                }
-                val ver = nativeVersion().toString(Charsets.UTF_8).trim()
-                if (ver.isEmpty()) {
-                    throw IllegalStateException("sing-box nativeVersion 返回空")
-                }
-                loaded = true
-                activeSource = CoreSourceKind.EXTERNAL_SLOT
-                activeSlot = candidate.slot
-                loadedVersionText = ver
-                pendingCandidate = if (candidate.isPending) candidate else null
-                Log.i(TAG, "loaded external sing-box slot=${candidate.slot} pending=${candidate.isPending} version=${ver.lineSequence().firstOrNull()}")
-                return LoadedSingBoxInfo(ver, activeSource, activeSlot, abi)
-            } catch (t: Throwable) {
-                Log.e(TAG, "failed loading external sing-box slot=${candidate.slot} pending=${candidate.isPending}", t)
-                if (candidate.isPending) {
-                    slotStore.rejectPendingSlot(
-                        MultiCorePlanner.CORE_SING_BOX,
-                        "sing-box ${candidate.version} 加载失败（${t.message ?: t.javaClass.simpleName}），已自动回退",
-                    )
-                } else {
-                    slotStore.resetToBuiltin(MultiCorePlanner.CORE_SING_BOX)
-                }
-                // Try fallback to active slot or built-in library in the same boot if System.load didn't bind symbols.
-                val fallback = slotStore.prepareLoadCandidate(MultiCorePlanner.CORE_SING_BOX, requireElf16k = true)
-                if (fallback != null && !fallback.isPending) {
-                    System.load(fallback.file.absolutePath)
-                    val abi = nativeAbiVersion()
-                    check(abi == CoreManifestV2.APP_SUPPORTED_ABI_VERSION) { "回退槽位 ABI 不匹配" }
-                    val ver = nativeVersion().toString(Charsets.UTF_8).trim()
-                    loaded = true
-                    activeSource = CoreSourceKind.EXTERNAL_SLOT
-                    activeSlot = fallback.slot
-                    loadedVersionText = ver
-                    pendingCandidate = null
-                    return LoadedSingBoxInfo(ver, activeSource, activeSlot, abi)
-                }
-            }
+        val coresDir = ExtraCoreManager.coresDir(context)
+        val cleaned = CoreFeatureFlags.cleanupLegacySingBoxExternalFiles(coresDir)
+        if (cleaned > 0) {
+            Log.i(TAG, "cleaned $cleaned legacy external sing-box slot artifact(s)")
         }
         System.loadLibrary("locus_singbox")
         val abi = nativeAbiVersion()
@@ -173,32 +132,9 @@ object SingBoxNative {
      */
     @Synchronized
     fun verifyPendingSlotHealth(context: Context, validateProbe: () -> Unit) {
-        val pending = pendingCandidate ?: return
-        val slotStore = CoreSlotStore(ExtraCoreManager.coresDir(context))
-        try {
-            if (com.zane.zanebox.BuildConfig.DEBUG) {
-                val faultMarker = java.io.File(
-                    ExtraCoreManager.coresDir(context),
-                    "${MultiCorePlanner.CORE_SING_BOX}/force_probe_fail_once",
-                )
-                if (faultMarker.isFile) {
-                    faultMarker.delete()
-                    throw IllegalStateException("debug-injected sing-box health probe failure")
-                }
-            }
-            validateProbe()
-            slotStore.commitPendingSlot(MultiCorePlanner.CORE_SING_BOX)
-            pendingCandidate = null
-            Log.i(TAG, "committed pending sing-box slot=${pending.slot} version=${pending.version}")
-        } catch (t: Throwable) {
-            slotStore.rejectPendingSlot(
-                MultiCorePlanner.CORE_SING_BOX,
-                "sing-box ${pending.version} 健康探针失败（${t.message ?: t.javaClass.simpleName}），已自动回退",
-            )
-            pendingCandidate = null
-            probeFailedFatal = true
-            throw HealthProbeFailedException("新内核健康探针失败，已标记回滚：${t.message}", t)
-        }
+        // Pure built-in sing-box mode: external A/B slot loading and pending probes are disabled.
+        pendingCandidate = null
+        return
     }
 
     fun loadedInfo(): LoadedSingBoxInfo = LoadedSingBoxInfo(

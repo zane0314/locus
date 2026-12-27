@@ -54,9 +54,10 @@ class LocusRustCoreTest {
         assertEquals("sing-box", MultiCorePlanner.extractCoreKind(sbCfg))
         assertNull(MultiCorePlanner.plan(sbCfg))
 
-        // Xray test build on VLESS Reality + XHTTP
+        // Xray test build on VLESS Reality + XHTTP (production build() normalizes to sing-box while UI is hidden)
         val xrayData = base.copy(settings = base.settings + ("proxyCore" to "xray"))
-        val xrayCfg = ConfigBuilder.build(xrayData, Purpose.TEST, testNodeId = 10)
+        assertEquals("sing-box", MultiCorePlanner.extractCoreKind(ConfigBuilder.build(xrayData, Purpose.TEST, testNodeId = 10)))
+        val xrayCfg = ConfigBuilder.buildUnnormalizedForPlannerTest(xrayData, Purpose.TEST, testNodeId = 10)
         assertEquals("xray", MultiCorePlanner.extractCoreKind(xrayCfg))
         val xrayPlan = MultiCorePlanner.plan(xrayCfg)
         assertNotNull(xrayPlan)
@@ -76,7 +77,7 @@ class LocusRustCoreTest {
 
         // mihomo test build on Hysteria2
         val mihomoData = base.copy(settings = base.settings + ("proxyCore" to "mihomo"))
-        val mihomoCfg = ConfigBuilder.build(mihomoData, Purpose.TEST, testNodeId = 11)
+        val mihomoCfg = ConfigBuilder.buildUnnormalizedForPlannerTest(mihomoData, Purpose.TEST, testNodeId = 11)
         val mihomoPlan = MultiCorePlanner.plan(mihomoCfg)
         assertNotNull(mihomoPlan)
         assertEquals("mihomo", mihomoPlan!!.kind)
@@ -85,7 +86,7 @@ class LocusRustCoreTest {
         assertEquals(1, mExtra.getJSONArray("listeners").length())
 
         // Xray rejects Hysteria2 clearly
-        val badXray = ConfigBuilder.build(xrayData, Purpose.TEST, testNodeId = 11)
+        val badXray = ConfigBuilder.buildUnnormalizedForPlannerTest(xrayData, Purpose.TEST, testNodeId = 11)
         try {
             MultiCorePlanner.plan(badXray)
             fail("Expected Xray to reject Hysteria2")
@@ -162,7 +163,7 @@ class LocusRustCoreTest {
         )
 
         for (core in listOf("xray", "mihomo")) {
-            val mainCfg = ConfigBuilder.build(base.copy(settings = base.settings + ("proxyCore" to core)), Purpose.MAIN)
+            val mainCfg = ConfigBuilder.buildUnnormalizedForPlannerTest(base.copy(settings = base.settings + ("proxyCore" to core)), Purpose.MAIN)
             val plan = MultiCorePlanner.plan(mainCfg)
             assertNotNull("Expected hybrid plan for $core", plan)
             assertEquals(core, plan!!.kind)
@@ -174,7 +175,7 @@ class LocusRustCoreTest {
             assertTrue(com.zane.zanebox.runtime.SamplingPolicy.activeUrlTestGroups(plan.singBoxConfig).contains("smart-group-1"))
 
             // Single-node latency test on Ninja while proxyCore is xray/mihomo bypasses extra-core cleanly
-            val ninjaTestCfg = ConfigBuilder.build(base.copy(settings = base.settings + ("proxyCore" to core)), Purpose.TEST, testNodeId = 11)
+            val ninjaTestCfg = ConfigBuilder.buildUnnormalizedForPlannerTest(base.copy(settings = base.settings + ("proxyCore" to core)), Purpose.TEST, testNodeId = 11)
             assertNull(MultiCorePlanner.plan(ninjaTestCfg))
             val stripped = MultiCorePlanner.withCoreKind(ninjaTestCfg, MultiCorePlanner.CORE_SING_BOX)
             assertFalse(JSONObject(stripped).has("links_experimental_core"))

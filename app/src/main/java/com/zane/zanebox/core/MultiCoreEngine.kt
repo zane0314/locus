@@ -69,6 +69,9 @@ class MultiCoreEngine(
         if (!config.contains("links_experimental_core")) {
             return null to config
         }
+        if (!CoreFeatureFlags.MULTI_CORE_UI_ENABLED) {
+            return null to MultiCorePlanner.withCoreKind(config, MultiCorePlanner.CORE_SING_BOX)
+        }
         val plan = MultiCorePlanner.plan(config)
         return if (plan == null) {
             null to MultiCorePlanner.withCoreKind(config, MultiCorePlanner.CORE_SING_BOX)

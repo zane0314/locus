@@ -36,7 +36,7 @@ import org.json.JSONObject
     onDismiss: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (!reminder.showHomeBanner) return
+    if (!com.zane.zanebox.core.CoreFeatureFlags.CORE_UPDATE_ENABLED || !reminder.showHomeBanner) return
     val accent = skinPrimaryDark
     val bg = when (skinPalette.name) {
         "miro" -> skinSelectedSurface
@@ -117,7 +117,7 @@ import org.json.JSONObject
     onOpenCores: () -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    if (!reminder.showSettingsBanner) return
+    if (!com.zane.zanebox.core.CoreFeatureFlags.CORE_UPDATE_ENABLED || !reminder.showSettingsBanner) return
     val hasUpdatable = reminder.updatable.isNotEmpty()
     val accent = if (hasUpdatable) skinPrimaryDark else skinWarning
     val bg = when {
@@ -210,7 +210,7 @@ import org.json.JSONObject
     clashApi:Boolean=false,
     coreReminder: com.zane.zanebox.core.CoreUpdateReminderState = com.zane.zanebox.core.CoreUpdateReminderState(),
 ) {
-    if (coreReminder.showSettingsBanner) {
+    if (com.zane.zanebox.core.CoreFeatureFlags.CORE_UPDATE_ENABLED && coreReminder.showSettingsBanner) {
         SettingsCoreUpdateBanner(
             reminder = coreReminder,
             onOpenCores = { onOpen("general-cores") },
@@ -435,14 +435,23 @@ import org.json.JSONObject
         "routing-probe","site-cards","ruleset-preview","penetration","geo-status"->UiDiagnostics(page,data,vm,onDismiss)
         "assets"->AssetPage(data,vm,onDismiss,form)
         "document"->UiPageList("文档",onDismiss){item{UiCard{UiRow("sing-box 文档","协议与路由配置参考",Icons.Outlined.Description,onClick={context.startActivity(Intent(Intent.ACTION_VIEW,android.net.Uri.parse("https://sing-box.sagernet.org/")))})}}}
-        "about"->UiPageList("关于 Locus",onDismiss) {
-            item{UiCard{
-                UiRow("Locus",BuildConfig.VERSION_NAME+" / "+BuildConfig.VERSION_CODE,Icons.Outlined.Info)
-                UiRow("业务核心","Rust locus_core (JNI · 16 KiB)",Icons.Outlined.Code)
-                UiRow("代理内核","sing-box / Xray / mihomo",Icons.Outlined.Memory)
-                UiRow("界面体系","Linear Obsidian Precision UI",Icons.Outlined.Palette)
-            }}
-            item{UiCard{UiRow("开源许可与致谢","sing-box、Xray-core、mihomo、Rust、AndroidX 与 Kotlin",Icons.Outlined.Description,onClick={open("licenses")})}}
+        "about"-> {
+            val liveCoreInfoRaw by vm.liveCoreInfo.collectAsStateWithLifecycle()
+            LaunchedEffect(Unit) { vm.service.queryCoreInfo() }
+            val builtinSingBoxVer = remember(liveCoreInfoRaw) {
+                runCatching { org.json.JSONObject(liveCoreInfoRaw).optString("version").lineSequence().firstOrNull()?.trim().orEmpty() }
+                    .getOrDefault("")
+                    .ifBlank { BuildConfig.BUILTIN_SINGBOX_VERSION }
+            }
+            UiPageList("关于 Locus",onDismiss) {
+                item{UiCard{
+                    UiRow("Locus",BuildConfig.VERSION_NAME+" / "+BuildConfig.VERSION_CODE,Icons.Outlined.Info)
+                    UiRow("业务核心","Rust locus_core (JNI · 16 KiB)",Icons.Outlined.Code)
+                    UiRow("代理内核",if(com.zane.zanebox.core.CoreFeatureFlags.MULTI_CORE_UI_ENABLED)"sing-box / Xray / mihomo" else "sing-box $builtinSingBoxVer (内置)",Icons.Outlined.Memory)
+                    UiRow("界面体系","Linear Obsidian Precision UI",Icons.Outlined.Palette)
+                }}
+                item{UiCard{UiRow("开源许可与致谢",if(com.zane.zanebox.core.CoreFeatureFlags.MULTI_CORE_UI_ENABLED)"sing-box、Xray-core、mihomo、Rust、AndroidX 与 Kotlin" else "sing-box、Rust、AndroidX 与 Kotlin",Icons.Outlined.Description,onClick={open("licenses")})}}
+            }
         }
         "licenses"->UiPageList("开源许可",onDismiss) {item{Text(uiText("Locus 使用 Rust locus_core（业务与配置引擎）、sing-box（GPL-3.0）、Xray-core（MPL-2.0）、mihomo（GPL-3.0）、AndroidX（Apache-2.0）、Kotlin（Apache-2.0）、OkHttp（Apache-2.0）和 ZXing（Apache-2.0）。应用选择界面与自动选择参考 satelite-one（MIT）。"));}
             item { Text(context.assets.open("licenses/satelite-one.txt").bufferedReader().use{it.readText()},style=MaterialTheme.typography.bodySmall) }
@@ -494,7 +503,7 @@ import org.json.JSONObject
                     if(index<prefs.lastIndex)HorizontalDivider(Modifier.padding(start=if(hasIcon)50.dp else 16.dp,end=16.dp),thickness=.5.dp,color=MaterialTheme.colorScheme.outlineVariant.copy(alpha=.4f))
                 }
             }}
-            if(title=="软件设置") {
+            if(title=="软件设置" && (com.zane.zanebox.core.CoreFeatureFlags.CORE_UPDATE_ENABLED || com.zane.zanebox.core.CoreFeatureFlags.MULTI_CORE_UI_ENABLED)) {
                 item{
                     UiSection(
                         title="内核管理",

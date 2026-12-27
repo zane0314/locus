@@ -380,11 +380,11 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                                 serviceMode=data.setting("serviceMode"),
                                 routeMode=data.setting("routeMode"),
                                 onToggle=::toggle,
-                                proxyCore=data.setting("proxyCore"),
-                                onSelectCore={ core ->
+                                proxyCore=com.zane.zanebox.core.CoreFeatureFlags.effectiveProxyCore(data.setting("proxyCore")),
+                                onSelectCore=if(com.zane.zanebox.core.CoreFeatureFlags.MULTI_CORE_UI_ENABLED) { core ->
                                     if (vm.isExtraCoreInstalled(core)) vm.setting("proxyCore", core)
                                     else downloadCoreKind = core
-                                },
+                                } else null,
                                 coreStatuses=coreStatuses,
                                 onSelectRouteMode={ mode -> vm.setting("routeMode", mode) },
                                 blockWebRtc=data.bool("blockWebRtc"),
@@ -420,7 +420,7 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                                 Spacer(Modifier.height(10.dp))
                             }
                         }
-                        if(coreUpdateReminder.showHomeBanner) {
+                        if(com.zane.zanebox.core.CoreFeatureFlags.CORE_UPDATE_ENABLED && coreUpdateReminder.showHomeBanner) {
                             HomeCoreUpdateBanner(
                                 reminder=coreUpdateReminder,
                                 onView={ subpage="general-cores" },
@@ -544,7 +544,7 @@ internal fun homeRuntimeSnapshots(source:Flow<RuntimeSnapshot>)=source.distinctU
                             }
                             if(runtime.error.isNotBlank())item{UiNotice(kind=NoticeKind.ERROR,text=runtime.error)}
                         }
-                        2->{item{SettingsHub(onOpen={subpage=it},clashApi=data.bool("clashApi"),coreReminder=coreUpdateReminder)}}
+                        2->{item{SettingsHub(onOpen={subpage=it},clashApi=data.bool("clashApi"),coreReminder=if(com.zane.zanebox.core.CoreFeatureFlags.CORE_UPDATE_ENABLED) coreUpdateReminder else com.zane.zanebox.core.CoreUpdateReminderState())}}
                     }
                 }
                 }

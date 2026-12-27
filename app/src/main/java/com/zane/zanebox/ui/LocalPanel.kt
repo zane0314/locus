@@ -43,12 +43,18 @@ internal fun LocalPanelDialog(vm:AppViewModel,onDismiss:()->Unit) {
             cacheMode=WebSettings.LOAD_NO_CACHE
         }
         val observer=LifecycleEventObserver{_,event->
-            if(event==Lifecycle.Event.ON_RESUME)webView.onResume()
-            else if(event==Lifecycle.Event.ON_PAUSE)webView.onPause()
+            if(event==Lifecycle.Event.ON_RESUME) {
+                webView.onResume()
+                webView.resumeTimers()
+            } else if(event==Lifecycle.Event.ON_PAUSE) {
+                webView.onPause()
+                webView.pauseTimers()
+            }
         }
         lifecycle.addObserver(observer)
         onDispose {
             lifecycle.removeObserver(observer)
+            webView.resumeTimers()
             webView.stopLoading()
             webView.tag=null
             webView.loadUrl("about:blank")

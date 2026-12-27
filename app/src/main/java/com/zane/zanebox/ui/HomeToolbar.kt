@@ -328,7 +328,7 @@ import androidx.compose.ui.viewinterop.AndroidView
                         else uiText(if(serviceMode=="vpn")"VPN 模式" else "本地代理")+" · "+uiText(when(routeMode){"global"->"全局";"direct"->"直连";else->"智能分流"})
                     Text(modeSummary,
                         fontSize=12.sp,color=skinSecondaryText,maxLines=1,overflow=TextOverflow.Ellipsis,modifier=Modifier.weight(1f,fill=false))
-                    if(onSelectCore!=null) {
+                    if(com.zane.zanebox.core.CoreFeatureFlags.MULTI_CORE_UI_ENABLED && onSelectCore!=null) {
                         Box {
                             Surface(
                                 color=skinSurfaceElevated,

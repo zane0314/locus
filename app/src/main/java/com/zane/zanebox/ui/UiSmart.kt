@@ -34,6 +34,8 @@ import com.zane.zanebox.R
 import com.zane.zanebox.config.smartTarget
 import com.zane.zanebox.data.AppData
 import com.zane.zanebox.subscription.SubscriptionClient
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import org.json.JSONArray
 
@@ -67,7 +69,9 @@ private data class RuleCatalogEntry(val name:String,val url:String,val page:Stri
     var detailKey by remember{mutableStateOf("")}
     val builtIn=remember{listOf("speed" to "Speed · IP / DNS / 测速","youtube" to "YouTube","telegram" to "Telegram","netflix" to "Netflix","disney" to "Disney+","tiktok" to "TikTok","x" to "X","meta" to "Instagram / Facebook","spotify" to "Spotify","google" to "Google","ai" to "AI 应用")}
     val testing by vm.service.testingNodes.collectAsStateWithLifecycle()
-    val runtime by vm.service.snapshot.collectAsStateWithLifecycle()
+    val runtimeError by remember(vm) {
+        vm.service.snapshot.map { it.error }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = remember(vm) { vm.service.snapshot.value.error })
     val reload=LocalUiReload.current
     val bundledAssetCache=remember{java.util.concurrent.ConcurrentHashMap<String,String>()}
     val storeSnap by vm.snapshotState.collectAsStateWithLifecycle()
@@ -116,11 +120,11 @@ private data class RuleCatalogEntry(val name:String,val url:String,val page:Stri
                 )
             }
         }
-        if(runtime.error.isNotBlank()) {
+        if(runtimeError.isNotBlank()) {
             item(key="smart-runtime-error",contentType="smart-banner") {
                 UiNotice(
                     kind=NoticeKind.ERROR,
-                    text=runtime.error,
+                    text=runtimeError,
                     modifier=Modifier.testTag("smart_runtime_error"),
                 )
             }

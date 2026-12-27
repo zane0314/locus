@@ -86,7 +86,16 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
     private var wasConnected=false
     private val visibilityToken=java.util.UUID.randomUUID().toString()
     @Volatile private var uiVisible=false
-    fun setUiVisible(visible:Boolean) {uiVisible=visible;submit {remote?.command("uiVisible","$visibilityToken|$visible")}}
+    @Volatile private var lastUiVisibleRenewMs=0L
+    fun setUiVisible(visible:Boolean) {
+        val changed=uiVisible!=visible
+        uiVisible=visible
+        val now=android.os.SystemClock.elapsedRealtime()
+        if(changed || (visible && now-lastUiVisibleRenewMs>=10_000L)) {
+            lastUiVisibleRenewMs=now
+            submit {remote?.command("uiVisible","$visibilityToken|$visible")}
+        }
+    }
     private val bindingLock=Any()
     private val bindingEpoch=java.util.concurrent.atomic.AtomicLong()
     private val bindingChanges=MutableStateFlow(0L)
@@ -101,7 +110,13 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
     private fun callback(epoch:Long,initialTesting:CompletableDeferred<Unit>)=object:IRuntimeCallback.Stub() {
         override fun onSnapshot(json:String) {synchronized(bindingLock) {if(epoch!=bindingEpoch.get())return;runCatching {
             val next=RuntimeSnapshot.parse(json);state.value=next
-            if(uiVisible)remote?.command("uiVisible","$visibilityToken|true")
+            if(uiVisible) {
+                val now=android.os.SystemClock.elapsedRealtime()
+                if(now-lastUiVisibleRenewMs>=10_000L) {
+                    lastUiVisibleRenewMs=now
+                    remote?.command("uiVisible","$visibilityToken|true")
+                }
+            }
             if(next.state==2 && !wasConnected && targetClass==null && com.zane.zanebox.ZaneApplication.mainProcess)com.zane.zanebox.subscription.SubscriptionScheduler.onConnectionChanged(context,true)
             wasConnected=next.state==2
         } } }
@@ -160,6 +175,7 @@ class ServiceClient(context:Context,private val targetClass:Class<*>?=null) {
                         if(epoch!=bindingEpoch.get())false else {callback=nextCallback;remote=runtime;bindingAwaiter=null;true}
                     }
                     if(!connected) {runCatching {runtime.unregisterCallback(nextCallback)};return@launch}
+                    lastUiVisibleRenewMs=android.os.SystemClock.elapsedRealtime()
                     runtime.command("uiVisible","$visibilityToken|$uiVisible");runtime.command("refreshNotification","")
                     val shouldReconnect=pendingReconnectAfterBgRestart
                     pendingReconnectAfterBgRestart=false

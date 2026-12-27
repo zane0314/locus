@@ -119,14 +119,14 @@ class Locus107RegressionTest {
             groups = listOf(group),
             settings = mapOf("selectedNodeId" to "10", "selectedGroupId" to "1", "proxyCore" to "mihomo"),
         )
-        val basicPlan = MultiCorePlanner.plan(ConfigBuilder.build(appData, Purpose.TEST, testNodeId = 10))!!
+        val basicPlan = MultiCorePlanner.plan(ConfigBuilder.buildUnnormalizedForPlannerTest(appData, Purpose.TEST, testNodeId = 10))!!
         val basicProxy = JSONObject(basicPlan.extraCoreConfig).getJSONObject("coreConfig").getJSONArray("proxies").getJSONObject(0)
         assertEquals("gecko", basicProxy.getString("obfs"))
         assertEquals("gecko-pass", basicProxy.getString("obfs-password"))
         assertFalse(basicProxy.has("obfs-min-packet-size"))
         assertFalse(basicProxy.has("obfs-max-packet-size"))
 
-        val sizedPlan = MultiCorePlanner.plan(ConfigBuilder.build(appData, Purpose.TEST, testNodeId = 11))!!
+        val sizedPlan = MultiCorePlanner.plan(ConfigBuilder.buildUnnormalizedForPlannerTest(appData, Purpose.TEST, testNodeId = 11))!!
         val sizedProxy = JSONObject(sizedPlan.extraCoreConfig).getJSONObject("coreConfig").getJSONArray("proxies").getJSONObject(0)
         assertEquals("gecko", sizedProxy.getString("obfs"))
         assertEquals("gecko-pass-2", sizedProxy.getString("obfs-password"))

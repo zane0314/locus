@@ -84,8 +84,17 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 try { service.connect() } finally { android.os.Trace.endSection() }
                 // Defer non-critical disk/WorkManager work off the critical first-frame path.
                 viewModelScope.launch(Dispatchers.IO) {
-                    runCatching { extraCores.refreshStatuses() }
-                    runCatching { coreUpdater.restoreCachedManifest(resolvedSingBoxVersion()) }
+                    runCatching {
+                        com.zane.zanebox.core.CoreFeatureFlags.cleanupLegacySingBoxExternalFiles(
+                            com.zane.zanebox.core.ExtraCoreManager.coresDir(getApplication()),
+                        )
+                    }
+                    if (com.zane.zanebox.core.CoreFeatureFlags.MULTI_CORE_UI_ENABLED) {
+                        runCatching { extraCores.refreshStatuses() }
+                    }
+                    if (com.zane.zanebox.core.CoreFeatureFlags.CORE_UPDATE_ENABLED) {
+                        runCatching { coreUpdater.restoreCachedManifest(resolvedSingBoxVersion()) }
+                    }
                     runCatching { SubscriptionScheduler.reconcile(getApplication(), initialSnapshot) }
                 }
             } catch(e:Exception) {initialized.completeExceptionally(e);message.value=e.message ?: "数据库加载失败"}
@@ -117,7 +126,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
                 .drop(1)
                 .distinctUntilChanged()
                 .collect { raw ->
-                    if (raw.isNotBlank()) {
+                    if (com.zane.zanebox.core.CoreFeatureFlags.CORE_UPDATE_ENABLED && raw.isNotBlank()) {
                         withContext(Dispatchers.IO) {
                             runCatching { coreUpdater.refreshStatuses(resolvedSingBoxVersion()) }
                         }
@@ -140,6 +149,7 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun onForeground() {
+        if (!com.zane.zanebox.core.CoreFeatureFlags.CORE_UPDATE_ENABLED) return
         if (autoCoreCheckJob?.isActive == true) return
         val delayMs = if (firstForeground.compareAndSet(true, false)) 3_500L else 0L
         autoCoreCheckJob = viewModelScope.launch {

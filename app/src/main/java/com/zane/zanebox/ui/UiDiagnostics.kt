@@ -27,6 +27,8 @@ import com.zane.zanebox.data.Node
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -175,21 +177,28 @@ private fun ProbeResultCard(result:ProbeResult) {
 @Composable
 private fun SiteCardsPage(data:AppData,vm:AppViewModel,onDismiss:()->Unit) {
     val tests by vm.service.testResults.collectAsStateWithLifecycle()
-    val runtime by vm.service.snapshot.collectAsStateWithLifecycle()
-    val activeNodes=remember(data){siteDiagnostics.flatMap { com.zane.zanebox.config.ConfigBuilder.smartTargetNodeIds(data,smartTarget(data,it.key)) }.distinct()}
+    val runtimeState by remember(vm) {
+        vm.service.snapshot.map { it.state }.distinctUntilChanged()
+    }.collectAsStateWithLifecycle(initialValue = remember(vm) { vm.service.snapshot.value.state })
+    val candidateIdsBySite=remember(data) {
+        siteDiagnostics.associate { site ->
+            site.key to com.zane.zanebox.config.ConfigBuilder.smartTargetNodeIds(data,smartTarget(data,site.key))
+        }
+    }
+    val activeNodes=remember(candidateIdsBySite) { candidateIdsBySite.values.flatten().distinct() }
     UiPageList(uiText("站点分流卡片"),onDismiss,action={
         IconButton(onClick={vm.service.testNodes(activeNodes)},enabled=activeNodes.isNotEmpty(),modifier=Modifier.testTag("site_cards_refresh")){Icon(Icons.Outlined.Refresh,uiText("刷新"))}
     }) {
         item { UiCard { Column(Modifier.padding(16.dp),verticalArrangement=Arrangement.spacedBy(4.dp)) {
             Text(uiText("站点分流状态"),style=MaterialTheme.typography.titleMedium)
-            Text("${uiText("运行状态")}: ${runtimeStateText(runtime.state)}")
+            Text("${uiText("运行状态")}: ${runtimeStateText(runtimeState)}")
             Text(uiText("卡片目标与规则数量来自当前配置；延迟只显示已有 ServiceClient 测速结果。"),style=MaterialTheme.typography.bodySmall,color=MaterialTheme.colorScheme.onSurfaceVariant)
             if(activeNodes.isEmpty())Text(uiText("没有可测速节点"),color=MaterialTheme.colorScheme.error)
         } } }
         items(siteDiagnostics) { site ->
             val target=smartTarget(data,site.key)
             val ruleText=data.setting("smartRules.${site.key}")
-            val candidateIds=com.zane.zanebox.config.ConfigBuilder.smartTargetNodeIds(data,target)
+            val candidateIds=candidateIdsBySite[site.key].orEmpty()
             val pings=candidateIds.mapNotNull{tests[it]}.filter{it>0}
             val failed=candidateIds.any{tests[it]?.let{ping->ping<=0}==true}
             val health=when {

@@ -21,10 +21,10 @@ suspend fun SubscriptionUpdater.update(store:ZaneStore,group:Group,context:Conte
         val parsed=prepare(SubscriptionParser.parse(fetched.body),options,started.ipv6Enabled(),started.setting("dnsStrategyServer",started.setting("domainStrategy"))) { host -> com.zane.zanebox.core.SubscriptionDns.lookup(context,host,options.serverDnsResolver,started) }
         store.update { apply(it,baseline,parsed,fetched.userInfo,System.currentTimeMillis()) { store.nextId() } }.groups.first { it.id==group.id }
     } catch(e:CancellationException) {
-        store.update { record(it,group.id,"cancelled",System.currentTimeMillis(),nextAttempt=if(automatic)System.currentTimeMillis()+5*60000L else 0,request=request) };throw e
+        store.update { record(it,group.id,"cancelled",System.currentTimeMillis(),nextAttempt=if(automatic)System.currentTimeMillis()+SubscriptionScheduler.nextRetryDelayMs(group.id) else 0,request=request) };throw e
     } catch(e:Exception) {
         val stale=e.message?.contains("过期")==true || e.message?.contains("已变更")==true
-        store.update { record(it,group.id,if(stale) "stale" else "error",System.currentTimeMillis(),if(stale) "订阅响应已过期" else safeSubscriptionError(e),nextAttempt=if(automatic)System.currentTimeMillis()+5*60000L else 0,request=request) };throw e
+        store.update { record(it,group.id,if(stale) "stale" else "error",System.currentTimeMillis(),if(stale) "订阅响应已过期" else safeSubscriptionError(e),nextAttempt=if(automatic)System.currentTimeMillis()+SubscriptionScheduler.nextRetryDelayMs(group.id) else 0,request=request) };throw e
     }
 }
 

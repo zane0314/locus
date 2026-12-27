@@ -17,16 +17,21 @@ internal class RuntimeTraffic(private val snapshot:()->AppData,private val save:
             item.put("tx",item.optLong("tx")+tx).put("rx",item.optLong("rx")+rx);group.put(name,item)
         }
     }
-    fun sampleConnections(text:String) {
+    fun sampleConnections(text:String):Boolean {
         val active=HashSet<String>()
+        var changed=false
         for(c in TrafficSamples.parse(text)) {
             val id=c.id;active.add(id)
             val up=c.tx;val down=c.rx;val previous=connectionBytes[id] ?: (0L to 0L)
-            addCounter("apps",c.app,(up-previous.first).coerceAtLeast(0),(down-previous.second).coerceAtLeast(0),50)
-            addCounter("domains",c.domain,(up-previous.first).coerceAtLeast(0),(down-previous.second).coerceAtLeast(0),100)
+            val dUp=(up-previous.first).coerceAtLeast(0)
+            val dDown=(down-previous.second).coerceAtLeast(0)
+            if(dUp>0L || dDown>0L) changed=true
+            addCounter("apps",c.app,dUp,dDown,50)
+            addCounter("domains",c.domain,dUp,dDown,100)
             connectionBytes[id]=up to down
         }
         connectionBytes.keys.retainAll(active)
+        return changed
     }
     fun trafficJson():String = synchronized(counters) {
         val nodes=snapshot().nodes.associateBy { it.id.toString() }

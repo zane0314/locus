@@ -25,27 +25,29 @@ private val urlTestIntervals=listOf("1m" to "1 分钟","5m" to "5 分钟","10m" 
 private val urlTestTolerances=listOf("5" to "5 ms","10" to "10 ms","30" to "30 ms","50" to "50 ms")
 
 internal fun preferenceSections(data:AppData)=listOf(
-    "软件设置" to listOf(
-        boolean("autoStart","开机自动连接"),
-        choice("uiSkin","界面皮肤",SettingDefaults.value("uiSkin"),*uiSkinChoices.toTypedArray()),
-        choice("appLanguage","应用语言",SettingDefaults.value("appLanguage"),*languages.toTypedArray()),
-        choice("serviceMode","服务模式",SettingDefaults.value("serviceMode"),"vpn" to "VPN","proxy" to "本地代理"),
-        choice("proxyCore","代理内核",SettingDefaults.value("proxyCore"),"sing-box" to "sing-box","xray" to "Xray（试验）","mihomo" to "mihomo（试验）"),
-        Preference("extraCoreMirrorUrl","内核下载镜像",SettingDefaults.value("extraCoreMirrorUrl")),
-        choice("tunStack","TUN 实现",SettingDefaults.value("tunStack"),"mixed" to "混合","system" to "系统","gvisor" to "gVisor"),
-        Preference("mtu","MTU",SettingDefaults.value("mtu")),
-        Preference("speedInterval","速度通知更新间隔",SettingDefaults.value("speedInterval"),availability="前台 1s，后台或息屏 10s，息屏无界面 60s"),
-        boolean("statsEnabled","流量统计"),
-        boolean("showDirectSpeed","显示直连速度"),
-        boolean("showGroupInNotification","在通知中显示组名"),
-        boolean("confirmProfileDelete","删除配置文件确认"),
-        boolean("alwaysShowAddress","始终显示地址"),
-        boolean("meteredNetwork","计量网络"),
-        boolean("acquireWakeLock","保持 CPU 唤醒"),
-        boolean("hideFromRecentApps","从最近任务隐藏"),
-        choice("logLevel","日志级别",SettingDefaults.value("logLevel"),*listOf("trace","debug","info","warn","error","fatal","panic").map{it to it}.toTypedArray()),
-        Preference("globalCustomConfig","自定义全局配置"),
-    ),
+    "软件设置" to buildList {
+        add(boolean("autoStart","开机自动连接"))
+        add(choice("uiSkin","界面皮肤",SettingDefaults.value("uiSkin"),*uiSkinChoices.toTypedArray()))
+        add(choice("appLanguage","应用语言",SettingDefaults.value("appLanguage"),*languages.toTypedArray()))
+        add(choice("serviceMode","服务模式",SettingDefaults.value("serviceMode"),"vpn" to "VPN","proxy" to "本地代理"))
+        if(com.zane.zanebox.core.CoreFeatureFlags.MULTI_CORE_UI_ENABLED) {
+            add(choice("proxyCore","代理内核",SettingDefaults.value("proxyCore"),"sing-box" to "sing-box","xray" to "Xray（试验）","mihomo" to "mihomo（试验）"))
+            add(Preference("extraCoreMirrorUrl","内核下载镜像",SettingDefaults.value("extraCoreMirrorUrl")))
+        }
+        add(choice("tunStack","TUN 实现",SettingDefaults.value("tunStack"),"mixed" to "混合","system" to "系统","gvisor" to "gVisor"))
+        add(Preference("mtu","MTU",SettingDefaults.value("mtu")))
+        add(Preference("speedInterval","速度通知更新间隔",SettingDefaults.value("speedInterval"),availability="前台 1s，后台或息屏 10s，息屏无界面 60s"))
+        add(boolean("statsEnabled","流量统计"))
+        add(boolean("showDirectSpeed","显示直连速度"))
+        add(boolean("showGroupInNotification","在通知中显示组名"))
+        add(boolean("confirmProfileDelete","删除配置文件确认"))
+        add(boolean("alwaysShowAddress","始终显示地址"))
+        add(boolean("meteredNetwork","计量网络"))
+        add(boolean("acquireWakeLock","保持 CPU 唤醒"))
+        add(boolean("hideFromRecentApps","从最近任务隐藏"))
+        add(choice("logLevel","日志级别",SettingDefaults.value("logLevel"),*listOf("trace","debug","info","warn","error","fatal","panic").map{it to it}.toTypedArray()))
+        add(Preference("globalCustomConfig","自定义全局配置"))
+    },
     "路由设置" to listOf(
         choice("routeMode","路由模式",SettingDefaults.value("routeMode"),"rule" to "规则","global" to "全局","direct" to "直连"),
         boolean("blockWebRtc","屏蔽 WebRTC"),
