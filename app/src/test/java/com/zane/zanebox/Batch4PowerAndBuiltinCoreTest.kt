@@ -124,8 +124,9 @@ class Batch4PowerAndBuiltinCoreTest {
     @Test
     fun schedulerRespectsBgOwnershipAndBackoffNextAttempt() {
         assertTrue(SubscriptionScheduler.shouldDeferToBg(bgActive = true, pendingApply = false))
+        assertTrue(SubscriptionScheduler.shouldDeferToBg(bgActive = true, pendingApply = true))
         assertFalse(SubscriptionScheduler.shouldDeferToBg(bgActive = false, pendingApply = false))
-        assertFalse(SubscriptionScheduler.shouldDeferToBg(bgActive = true, pendingApply = true))
+        assertFalse(SubscriptionScheduler.shouldDeferToBg(bgActive = false, pendingApply = true))
 
         val now = 10_000_000L
         val backedOff = Group(

@@ -90,7 +90,8 @@ object SubscriptionScheduler {
         if(now<runtimeNext) return true
         return !pendingApply && now<maxOf(SubscriptionPlan.dueAt(group),SubscriptionPlan.nextAt(group))
     }
-    internal fun shouldDeferToBg(bgActive:Boolean,pendingApply:Boolean):Boolean = bgActive && !pendingApply
+    /** When `:bg` is connected, it owns both due fetches and due `applying`/`apply-error` retries. */
+    internal fun shouldDeferToBg(bgActive:Boolean, @Suppress("UNUSED_PARAMETER") pendingApply:Boolean):Boolean = bgActive
     internal fun scheduleNext(context:Context,group:Group,minDelayMs:Long=RETRY_DELAY) {
         if(SubscriptionPlan.scheduled(group)) {
             val now=System.currentTimeMillis()
