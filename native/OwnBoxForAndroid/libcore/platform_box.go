@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -39,12 +40,18 @@ import (
 type boxPlatformInterfaceWrapper struct {
 	networkManager  adapter.NetworkManager
 	networkPlatform NetworkPlatformInterface
+	tunAccess       sync.RWMutex
 	myTunName       string
 	myTunAddress    []netip.Addr
 	diagnosticID    uint64
 	diagnosticTag   string
 	isURLTest       bool
 }
+
+var (
+	getTunnelNameFunc = getTunnelName
+	newTunFunc        = tun.New
+)
 
 func (w *boxPlatformInterfaceWrapper) urlTestTrace(stage string, format string, args ...any) {
 	if !w.isURLTest {
@@ -125,6 +132,16 @@ func (w *boxPlatformInterfaceWrapper) OpenInterface(options *tun.Options, platfo
 	if err != nil {
 		return nil, fmt.Errorf("intfBox.OpenTun: %v", err)
 	}
+	tunName, err := getTunnelNameFunc(int32(tunFd))
+	if err != nil {
+		return nil, E.Cause(err, "query tun name")
+	}
+	if tunName != "" {
+		options.Name = tunName
+	}
+	if options.InterfaceMonitor != nil && options.Name != "" {
+		options.InterfaceMonitor.RegisterMyInterface(options.Name)
+	}
 	// Do you want to close it?
 	tunFd, err = syscall.Dup(tunFd)
 	if err != nil {
@@ -132,9 +149,11 @@ func (w *boxPlatformInterfaceWrapper) OpenInterface(options *tun.Options, platfo
 	}
 	//
 	options.FileDescriptor = int(tunFd)
+	w.tunAccess.Lock()
 	w.myTunName = options.Name
 	w.myTunAddress = myTunAddress(options)
-	return tun.New(*options)
+	w.tunAccess.Unlock()
+	return newTunFunc(*options)
 }
 
 func (w *boxPlatformInterfaceWrapper) UsePlatformDefaultInterfaceMonitor() bool {
@@ -147,6 +166,28 @@ func (w *boxPlatformInterfaceWrapper) CreateDefaultInterfaceMonitor(l logger.Log
 
 func (w *boxPlatformInterfaceWrapper) UsePlatformNetworkInterfaces() bool {
 	return w.networkPlatform != nil
+}
+
+func (w *boxPlatformInterfaceWrapper) isMyInterface(name string) bool {
+	if name == "" {
+		return false
+	}
+	w.tunAccess.RLock()
+	myTun := w.myTunName
+	w.tunAccess.RUnlock()
+	if myTun != "" && name == myTun {
+		return true
+	}
+	if w.networkManager != nil {
+		if monitor := w.networkManager.InterfaceMonitor(); monitor != nil {
+			for _, myIf := range monitor.MyInterfaces() {
+				if myIf == name {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (w *boxPlatformInterfaceWrapper) NetworkInterfaces() ([]adapter.NetworkInterface, error) {
@@ -162,6 +203,10 @@ func (w *boxPlatformInterfaceWrapper) NetworkInterfaces() ([]adapter.NetworkInte
 		if item == nil || item.Index <= 0 || item.Name == "" {
 			continue
 		}
+		flags := linkFlags(uint32(item.Flags))
+		if flags&net.FlagLoopback != 0 || strings.EqualFold(item.Name, "lo") || w.isMyInterface(item.Name) {
+			continue
+		}
 		var addresses []netip.Prefix
 		for _, value := range iteratorToArray(item.Addresses) {
 			address, err := netip.ParsePrefix(value)
@@ -171,7 +216,7 @@ func (w *boxPlatformInterfaceWrapper) NetworkInterfaces() ([]adapter.NetworkInte
 			addresses = append(addresses, address)
 		}
 		result = append(result, adapter.NetworkInterface{
-			Interface: control.Interface{Index: int(item.Index), MTU: int(item.MTU), Name: item.Name, Flags: net.Flags(item.Flags), Addresses: addresses},
+			Interface: control.Interface{Index: int(item.Index), MTU: int(item.MTU), Name: item.Name, Flags: flags, Addresses: addresses},
 			Type:      C.InterfaceType(item.Type), Expensive: item.Metered,
 			DNSServers: iteratorToArray(item.DNSServer),
 			// Android has no equivalent low-data-mode capability in this bridge.
@@ -287,7 +332,14 @@ func myTunAddress(options *tun.Options) []netip.Addr {
 }
 
 func (w *boxPlatformInterfaceWrapper) MyInterfaceAddress() []netip.Addr {
-	return w.myTunAddress
+	w.tunAccess.RLock()
+	defer w.tunAccess.RUnlock()
+	if len(w.myTunAddress) == 0 {
+		return nil
+	}
+	copied := make([]netip.Addr, len(w.myTunAddress))
+	copy(copied, w.myTunAddress)
+	return copied
 }
 
 func (w *boxPlatformInterfaceWrapper) UsePlatformNeighborResolver() bool {

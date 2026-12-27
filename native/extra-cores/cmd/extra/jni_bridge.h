@@ -13,13 +13,34 @@ extern char* ExtraStop(void);
 extern void ExtraFree(char* p);
 
 static JavaVM* g_vm = NULL;
+static pthread_key_t g_jni_env_key;
+static pthread_once_t g_jni_key_once = PTHREAD_ONCE_INIT;
+static int g_jni_key_ready = 0;
 static pthread_mutex_t g_protect_mu = PTHREAD_MUTEX_INITIALIZER;
 static jobject g_protector = NULL;
 static jmethodID g_protect_method = NULL;
 
+static void extra_detach_thread_jni_env(void* val) {
+	JavaVM* vm = (JavaVM*)val;
+	if (vm == NULL) {
+		return;
+	}
+	JNIEnv* env = NULL;
+	if ((*vm)->GetEnv(vm, (void**)&env, JNI_VERSION_1_6) == JNI_OK) {
+		(*vm)->DetachCurrentThread(vm);
+	}
+}
+
+static void extra_init_jni_tls_key(void) {
+	if (pthread_key_create(&g_jni_env_key, extra_detach_thread_jni_env) == 0) {
+		g_jni_key_ready = 1;
+	}
+}
+
 JNIEXPORT jint JNICALL JNI_OnLoad(JavaVM* vm, void* reserved) {
 	(void)reserved;
-	g_vm = vm;
+	__atomic_store_n(&g_vm, vm, __ATOMIC_RELEASE);
+	pthread_once(&g_jni_key_once, extra_init_jni_tls_key);
 	return JNI_VERSION_1_6;
 }
 
@@ -71,19 +92,34 @@ static jbyteArray to_jbyte_array(JNIEnv* env, char* str) {
 }
 
 int extra_protect(int fd) {
-	JavaVM* vm = g_vm;
+	JavaVM* vm = __atomic_load_n(&g_vm, __ATOMIC_ACQUIRE);
 	if (vm == NULL) {
 		return 0;
 	}
 	JNIEnv* env = NULL;
 	jint status = (*vm)->GetEnv(vm, (void**)&env, JNI_VERSION_1_6);
-	int attached = 0;
+	int need_detach = 0;
 	if (status == JNI_EDETACHED) {
-		if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) {
+		pthread_once(&g_jni_key_once, extra_init_jni_tls_key);
+		if ((*vm)->AttachCurrentThreadAsDaemon(vm, &env, NULL) != JNI_OK || env == NULL) {
 			return 0;
 		}
-		attached = 1;
+		if (g_jni_key_ready && pthread_setspecific(g_jni_env_key, (void*)vm) == 0) {
+			need_detach = 0;
+		} else {
+			need_detach = 1;
+		}
 	} else if (status != JNI_OK) {
+		return 0;
+	}
+
+	if ((*env)->PushLocalFrame(env, 8) != JNI_OK) {
+		if ((*env)->ExceptionCheck(env)) {
+			(*env)->ExceptionClear(env);
+		}
+		if (need_detach) {
+			(*vm)->DetachCurrentThread(vm);
+		}
 		return 0;
 	}
 
@@ -100,14 +136,14 @@ int extra_protect(int fd) {
 			(*env)->ExceptionClear(env);
 			ok = 0;
 		}
-		(*env)->DeleteLocalRef(env, local_ref);
 	} else {
 		if ((*env)->ExceptionCheck(env)) {
 			(*env)->ExceptionClear(env);
 		}
 	}
 
-	if (attached) {
+	(*env)->PopLocalFrame(env, NULL);
+	if (need_detach) {
 		(*vm)->DetachCurrentThread(vm);
 	}
 	return ok;

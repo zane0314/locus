@@ -42,6 +42,9 @@ extern void SBSubDnsCancel(int64_t handle);
 extern void SBFree(char* p);
 
 static JavaVM* g_vm = NULL;
+static pthread_key_t g_jni_env_key;
+static pthread_once_t g_jni_key_once = PTHREAD_ONCE_INIT;
+static int g_jni_key_ready = 0;
 static pthread_mutex_t g_bridge_mu = PTHREAD_MUTEX_INITIALIZER;
 static jobject g_bridge = NULL;
 static jmethodID m_protect_fd = NULL;
@@ -61,34 +64,95 @@ static jmethodID m_dns_net_handle = NULL;
 static jmethodID m_dns_lookup = NULL;
 static jmethodID m_sub_dns_protect = NULL;
 
-static void capture_vm(JNIEnv* env) {
-    if (g_vm == NULL && env != NULL) {
-        JavaVM* vm = NULL;
-        if ((*env)->GetJavaVM(env, &vm) == JNI_OK && vm != NULL) {
-            g_vm = vm;
-        }
+static void detach_thread_jni_env(void* val) {
+    JavaVM* vm = (JavaVM*)val;
+    if (vm == NULL) return;
+    JNIEnv* env = NULL;
+    if ((*vm)->GetEnv(vm, (void**)&env, JNI_VERSION_1_6) == JNI_OK) {
+        (*vm)->DetachCurrentThread(vm);
     }
 }
 
-static JNIEnv* attach_env(int* attached) {
-    *attached = 0;
-    JavaVM* vm = g_vm;
+static void init_jni_tls_key(void) {
+    if (pthread_key_create(&g_jni_env_key, detach_thread_jni_env) == 0) {
+        g_jni_key_ready = 1;
+    }
+}
+
+static void capture_vm(JNIEnv* env) {
+    if (__atomic_load_n(&g_vm, __ATOMIC_ACQUIRE) == NULL && env != NULL) {
+        JavaVM* vm = NULL;
+        if ((*env)->GetJavaVM(env, &vm) == JNI_OK && vm != NULL) {
+            __atomic_store_n(&g_vm, vm, __ATOMIC_RELEASE);
+        }
+    }
+    pthread_once(&g_jni_key_once, init_jni_tls_key);
+}
+
+static JNIEnv* attach_env(int* need_detach) {
+    *need_detach = 0;
+    JavaVM* vm = __atomic_load_n(&g_vm, __ATOMIC_ACQUIRE);
     if (vm == NULL) return NULL;
     JNIEnv* env = NULL;
     jint st = (*vm)->GetEnv(vm, (void**)&env, JNI_VERSION_1_6);
     if (st == JNI_EDETACHED) {
-        if ((*vm)->AttachCurrentThread(vm, &env, NULL) != JNI_OK) return NULL;
-        *attached = 1;
+        pthread_once(&g_jni_key_once, init_jni_tls_key);
+        if ((*vm)->AttachCurrentThreadAsDaemon(vm, &env, NULL) != JNI_OK || env == NULL) {
+            return NULL;
+        }
+        // Keep native Go OS threads attached for their lifetime; pthread destructor detaches on thread exit.
+        if (g_jni_key_ready && pthread_setspecific(g_jni_env_key, (void*)vm) == 0) {
+            *need_detach = 0;
+        } else {
+            *need_detach = 1;
+        }
     } else if (st != JNI_OK) {
         return NULL;
     }
     return env;
 }
 
-static void detach_env(int attached) {
-    if (attached && g_vm != NULL) {
-        (*g_vm)->DetachCurrentThread(g_vm);
+static void detach_env(int need_detach) {
+    if (need_detach) {
+        JavaVM* vm = __atomic_load_n(&g_vm, __ATOMIC_ACQUIRE);
+        if (vm != NULL) {
+            (*vm)->DetachCurrentThread(vm);
+        }
     }
+}
+
+typedef struct {
+    JNIEnv* env;
+    int need_detach;
+    int has_frame;
+} jni_scope_t;
+
+static int jni_scope_enter(jni_scope_t* scope) {
+    scope->env = NULL;
+    scope->need_detach = 0;
+    scope->has_frame = 0;
+    JNIEnv* env = attach_env(&scope->need_detach);
+    if (env == NULL) return 0;
+    // Bound local references per callback so persistently attached threads never overflow the JNI local ref table.
+    if ((*env)->PushLocalFrame(env, 16) != JNI_OK) {
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+        detach_env(scope->need_detach);
+        scope->need_detach = 0;
+        return 0;
+    }
+    scope->env = env;
+    scope->has_frame = 1;
+    return 1;
+}
+
+static void jni_scope_leave(jni_scope_t* scope) {
+    if (scope->env != NULL && scope->has_frame) {
+        (*scope->env)->PopLocalFrame(scope->env, NULL);
+        scope->has_frame = 0;
+    }
+    detach_env(scope->need_detach);
+    scope->env = NULL;
+    scope->need_detach = 0;
 }
 
 static char* copy_jbyte_array(JNIEnv* env, jbyteArray arr) {
@@ -156,295 +220,287 @@ static jobject get_bridge_local(JNIEnv* env) {
 
 int sb_cb_protect_fd(int fd, char** err_out) {
     *err_out = NULL;
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) { *err_out = strdup("JVM not attached"); return -1; }
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) { *err_out = strdup("JVM not attached"); return -1; }
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     if (!bridge || !m_protect_fd) {
-        if (bridge) (*env)->DeleteLocalRef(env, bridge);
-        detach_env(attached);
+        jni_scope_leave(&scope);
         *err_out = strdup("platform bridge not initialized");
         return -1;
     }
     (*env)->CallVoidMethod(env, bridge, m_protect_fd, (jint)fd);
     *err_out = capture_exception(env);
-    (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    jni_scope_leave(&scope);
     return *err_out == NULL ? 0 : -1;
 }
 
 int sb_cb_open_tun(const char* tun_opts, const char* plat_opts, char** err_out) {
     *err_out = NULL;
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) { *err_out = strdup("JVM not attached"); return -1; }
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) { *err_out = strdup("JVM not attached"); return -1; }
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     if (!bridge || !m_open_tun) {
-        if (bridge) (*env)->DeleteLocalRef(env, bridge);
-        detach_env(attached);
+        jni_scope_leave(&scope);
         *err_out = strdup("platform bridge not initialized");
         return -1;
     }
     jbyteArray a1 = to_jbyte_array_const(env, tun_opts);
     jbyteArray a2 = to_jbyte_array_const(env, plat_opts);
-    jint fd = (*env)->CallIntMethod(env, bridge, m_open_tun, a1, a2);
+    jint fd = -1;
+    if (a1 != NULL && a2 != NULL) {
+        fd = (*env)->CallIntMethod(env, bridge, m_open_tun, a1, a2);
+    }
     *err_out = capture_exception(env);
-    (*env)->DeleteLocalRef(env, a1);
-    (*env)->DeleteLocalRef(env, a2);
-    (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    if (*err_out == NULL && (a1 == NULL || a2 == NULL)) {
+        *err_out = strdup("failed to allocate openTun byte arrays");
+    }
+    jni_scope_leave(&scope);
     return *err_out == NULL ? (int)fd : -1;
 }
 
 int sb_cb_use_procfs(void) {
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) return 0;
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) return 0;
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     int res = 0;
     if (bridge && m_use_procfs) {
         res = (*env)->CallBooleanMethod(env, bridge, m_use_procfs) == JNI_TRUE ? 1 : 0;
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     }
-    if (bridge) (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    jni_scope_leave(&scope);
     return res;
 }
 
 int sb_cb_find_connection_owner(int proto, const char* src_addr, int src_port, const char* dst_addr, int dst_port, char** err_out) {
     *err_out = NULL;
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) { *err_out = strdup("JVM not attached"); return -1; }
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) { *err_out = strdup("JVM not attached"); return -1; }
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     if (!bridge || !m_find_owner) {
-        if (bridge) (*env)->DeleteLocalRef(env, bridge);
-        detach_env(attached);
+        jni_scope_leave(&scope);
         return -1;
     }
     jbyteArray s = to_jbyte_array_const(env, src_addr);
     jbyteArray d = to_jbyte_array_const(env, dst_addr);
-    jint uid = (*env)->CallIntMethod(env, bridge, m_find_owner, (jint)proto, s, (jint)src_port, d, (jint)dst_port);
+    jint uid = -1;
+    if (s != NULL && d != NULL) {
+        uid = (*env)->CallIntMethod(env, bridge, m_find_owner, (jint)proto, s, (jint)src_port, d, (jint)dst_port);
+    }
     *err_out = capture_exception(env);
-    (*env)->DeleteLocalRef(env, s);
-    (*env)->DeleteLocalRef(env, d);
-    (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    if (*err_out == NULL && (s == NULL || d == NULL)) {
+        *err_out = strdup("failed to allocate findConnectionOwner byte arrays");
+    }
+    jni_scope_leave(&scope);
     return *err_out == NULL ? (int)uid : -1;
 }
 
 char* sb_cb_package_name_by_uid(int uid, char** err_out) {
     *err_out = NULL;
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) { *err_out = strdup("JVM not attached"); return NULL; }
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) { *err_out = strdup("JVM not attached"); return NULL; }
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     if (!bridge || !m_pkg_by_uid) {
-        if (bridge) (*env)->DeleteLocalRef(env, bridge);
-        detach_env(attached);
+        jni_scope_leave(&scope);
         return strdup("");
     }
     jbyteArray arr = (jbyteArray)(*env)->CallObjectMethod(env, bridge, m_pkg_by_uid, (jint)uid);
     *err_out = capture_exception(env);
     char* out = (*err_out == NULL && arr != NULL) ? copy_jbyte_array(env, arr) : NULL;
-    if (arr) (*env)->DeleteLocalRef(env, arr);
-    (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    jni_scope_leave(&scope);
     return out ? out : strdup("");
 }
 
 int sb_cb_uid_by_package_name(const char* pkg, char** err_out) {
     *err_out = NULL;
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) { *err_out = strdup("JVM not attached"); return -1; }
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) { *err_out = strdup("JVM not attached"); return -1; }
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     if (!bridge || !m_uid_by_pkg) {
-        if (bridge) (*env)->DeleteLocalRef(env, bridge);
-        detach_env(attached);
+        jni_scope_leave(&scope);
         *err_out = strdup("platform bridge not initialized");
         return -1;
     }
     jbyteArray p = to_jbyte_array_const(env, pkg);
-    jint uid = (*env)->CallIntMethod(env, bridge, m_uid_by_pkg, p);
+    jint uid = -1;
+    if (p != NULL) {
+        uid = (*env)->CallIntMethod(env, bridge, m_uid_by_pkg, p);
+    }
     *err_out = capture_exception(env);
-    (*env)->DeleteLocalRef(env, p);
-    (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    if (*err_out == NULL && p == NULL) {
+        *err_out = strdup("failed to allocate uidByPackageName byte array");
+    }
+    jni_scope_leave(&scope);
     return *err_out == NULL ? (int)uid : -1;
 }
 
 char* sb_cb_wifi_state(void) {
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) return strdup(",");
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) return strdup(",");
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     char* out = NULL;
     if (bridge && m_wifi_state) {
         jbyteArray arr = (jbyteArray)(*env)->CallObjectMethod(env, bridge, m_wifi_state);
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
         else if (arr != NULL) out = copy_jbyte_array(env, arr);
-        if (arr) (*env)->DeleteLocalRef(env, arr);
+        if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     }
-    if (bridge) (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    jni_scope_leave(&scope);
     return out ? out : strdup(",");
 }
 
 int sb_cb_use_official_assets(void) {
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) return 0;
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) return 0;
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     int res = 0;
     if (bridge && m_use_official) {
         res = (*env)->CallBooleanMethod(env, bridge, m_use_official) == JNI_TRUE ? 1 : 0;
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     }
-    if (bridge) (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    jni_scope_leave(&scope);
     return res;
 }
 
 void sb_cb_on_proxy_selected(const char* selector_tag, const char* tag) {
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) return;
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) return;
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     if (bridge && m_on_selected) {
         jbyteArray s = to_jbyte_array_const(env, selector_tag);
         jbyteArray t = to_jbyte_array_const(env, tag);
-        (*env)->CallVoidMethod(env, bridge, m_on_selected, s, t);
+        if (s != NULL && t != NULL) {
+            (*env)->CallVoidMethod(env, bridge, m_on_selected, s, t);
+        }
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
-        (*env)->DeleteLocalRef(env, s);
-        (*env)->DeleteLocalRef(env, t);
     }
-    if (bridge) (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    jni_scope_leave(&scope);
 }
 
 int64_t sb_cb_start_default_interface_monitor(int64_t monitor_id, char** err_out) {
     *err_out = NULL;
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) { *err_out = strdup("JVM not attached"); return 0; }
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) { *err_out = strdup("JVM not attached"); return 0; }
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     if (!bridge || !m_start_mon) {
-        if (bridge) (*env)->DeleteLocalRef(env, bridge);
-        detach_env(attached);
+        jni_scope_leave(&scope);
         *err_out = strdup("platform bridge not initialized");
         return 0;
     }
     jlong tok = (*env)->CallLongMethod(env, bridge, m_start_mon, (jlong)monitor_id);
     *err_out = capture_exception(env);
-    (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    jni_scope_leave(&scope);
     return *err_out == NULL ? (int64_t)tok : 0;
 }
 
 void sb_cb_close_default_interface_monitor(int64_t token) {
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) return;
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) return;
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     if (bridge && m_close_mon) {
         (*env)->CallVoidMethod(env, bridge, m_close_mon, (jlong)token);
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     }
-    if (bridge) (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    jni_scope_leave(&scope);
 }
 
 char* sb_cb_get_interfaces_json(char** err_out) {
     *err_out = NULL;
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) { *err_out = strdup("JVM not attached"); return NULL; }
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) { *err_out = strdup("JVM not attached"); return NULL; }
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     if (!bridge || !m_get_ifaces) {
-        if (bridge) (*env)->DeleteLocalRef(env, bridge);
-        detach_env(attached);
+        jni_scope_leave(&scope);
         return strdup("[]");
     }
     jbyteArray arr = (jbyteArray)(*env)->CallObjectMethod(env, bridge, m_get_ifaces);
     *err_out = capture_exception(env);
     char* out = (*err_out == NULL && arr != NULL) ? copy_jbyte_array(env, arr) : NULL;
-    if (arr) (*env)->DeleteLocalRef(env, arr);
-    (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    jni_scope_leave(&scope);
     return out ? out : strdup("[]");
 }
 
 int sb_cb_local_dns_raw(void) {
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) return 1;
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) return 1;
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     int res = 1;
     if (bridge && m_dns_raw) {
         res = (*env)->CallBooleanMethod(env, bridge, m_dns_raw) == JNI_TRUE ? 1 : 0;
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     }
-    if (bridge) (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    jni_scope_leave(&scope);
     return res;
 }
 
 int64_t sb_cb_local_dns_network_handle(void) {
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) return 0;
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) return 0;
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     int64_t h = 0;
     if (bridge && m_dns_net_handle) {
         h = (int64_t)(*env)->CallLongMethod(env, bridge, m_dns_net_handle);
         if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
     }
-    if (bridge) (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    jni_scope_leave(&scope);
     return h;
 }
 
 char* sb_cb_local_dns_lookup(const char* network, const char* domain, char** err_out) {
     *err_out = NULL;
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) { *err_out = strdup("JVM not attached"); return NULL; }
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) { *err_out = strdup("JVM not attached"); return NULL; }
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     if (!bridge || !m_dns_lookup) {
-        if (bridge) (*env)->DeleteLocalRef(env, bridge);
-        detach_env(attached);
+        jni_scope_leave(&scope);
         *err_out = strdup("local dns bridge not initialized");
         return NULL;
     }
     jbyteArray n = to_jbyte_array_const(env, network);
     jbyteArray d = to_jbyte_array_const(env, domain);
-    jbyteArray arr = (jbyteArray)(*env)->CallObjectMethod(env, bridge, m_dns_lookup, n, d);
+    jbyteArray arr = NULL;
+    if (n != NULL && d != NULL) {
+        arr = (jbyteArray)(*env)->CallObjectMethod(env, bridge, m_dns_lookup, n, d);
+    }
     *err_out = capture_exception(env);
+    if (*err_out == NULL && (n == NULL || d == NULL)) {
+        *err_out = strdup("failed to allocate localDnsLookup byte arrays");
+    }
     char* out = (*err_out == NULL && arr != NULL) ? copy_jbyte_array(env, arr) : NULL;
-    if (arr) (*env)->DeleteLocalRef(env, arr);
-    (*env)->DeleteLocalRef(env, n);
-    (*env)->DeleteLocalRef(env, d);
-    (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    if ((*env)->ExceptionCheck(env)) (*env)->ExceptionClear(env);
+    jni_scope_leave(&scope);
     return out;
 }
 
 int sb_cb_sub_dns_protect(int64_t query_id, int fd, char** err_out) {
     *err_out = NULL;
-    int attached = 0;
-    JNIEnv* env = attach_env(&attached);
-    if (!env) return 0;
+    jni_scope_t scope;
+    if (!jni_scope_enter(&scope)) return 0;
+    JNIEnv* env = scope.env;
     jobject bridge = get_bridge_local(env);
     if (!bridge || !m_sub_dns_protect) {
-        if (bridge) (*env)->DeleteLocalRef(env, bridge);
-        detach_env(attached);
+        jni_scope_leave(&scope);
         return 0;
     }
     (*env)->CallVoidMethod(env, bridge, m_sub_dns_protect, (jlong)query_id, (jint)fd);
     *err_out = capture_exception(env);
-    (*env)->DeleteLocalRef(env, bridge);
-    detach_env(attached);
+    jni_scope_leave(&scope);
     return *err_out == NULL ? 0 : -1;
 }
 

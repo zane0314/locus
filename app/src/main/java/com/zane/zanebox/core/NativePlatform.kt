@@ -19,6 +19,16 @@ import java.net.NetworkInterface as JavaNetworkInterface
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicLong
 
+internal fun shouldIncludePlatformInterface(name: String, isLoopback: Boolean): Boolean {
+    if (isLoopback || name.isBlank()) return false
+    if (name.equals("lo", ignoreCase = true)) return false
+    if (name.equals("tun", ignoreCase = true)) return false
+    if (name.length > 3 && name.startsWith("tun", ignoreCase = true) && name.substring(3).all { it.isDigit() }) {
+        return false
+    }
+    return true
+}
+
 @Keep
 class NativePlatform(
     private val context:Context,
@@ -205,11 +215,14 @@ class NativePlatform(
         val arr=JSONArray()
         JavaNetworkInterface.getNetworkInterfaces()?.toList().orEmpty().forEach { j ->
             runCatching {
-                val props=available.values.firstOrNull { it.interfaceName==j.name }
-                val network=available.entries.firstOrNull { it.value.interfaceName==j.name }?.key
+                val ifName = j.name.orEmpty()
+                if (!shouldIncludePlatformInterface(ifName, j.isLoopback)) return@runCatching
+                val props=available.values.firstOrNull { it.interfaceName==ifName }
+                val network=available.entries.firstOrNull { it.value.interfaceName==ifName }?.key
                 val caps=network?.let { cm.getNetworkCapabilities(it) }
                 val flags=(if(j.isUp) OsConstants.IFF_UP or OsConstants.IFF_RUNNING else 0) or
                     (if(j.isLoopback) OsConstants.IFF_LOOPBACK else 0) or
+                    (if(j.isPointToPoint) OsConstants.IFF_POINTOPOINT else 0) or
                     (if(j.supportsMulticast()) OsConstants.IFF_MULTICAST else 0)
                 val type=when {
                     caps?.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)==true -> SingBoxNative.INTERFACE_TYPE_WIFI

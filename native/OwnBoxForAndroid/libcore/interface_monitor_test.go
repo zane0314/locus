@@ -13,11 +13,12 @@ import (
 	"github.com/sagernet/sing/common/json/badoption"
 	"github.com/sagernet/sing/service"
 	"github.com/sagernet/sing/service/pause"
-	"net"
 	"net/netip"
 	"runtime"
 	"sync"
 	"testing"
+
+	"golang.org/x/sys/unix"
 
 	"github.com/sagernet/sing/common/control"
 	"github.com/sagernet/sing/common/logger"
@@ -63,7 +64,7 @@ func (p *fixtureNetworkPlatform) GetInterfaces() (NetworkInterfaceIterator, erro
 	if p.address == "" {
 		return nil, nil
 	}
-	return &fixtureInterfaces{values: []*NetworkInterface{{Name: "fixture-wifi", Index: 2147483000, MTU: 1500, Flags: int32(net.FlagUp | net.FlagRunning), Type: p.networkType, Metered: p.metered, Addresses: &fixtureStrings{values: []string{p.address}}}}}, nil
+	return &fixtureInterfaces{values: []*NetworkInterface{{Name: "fixture-wifi", Index: 2147483000, MTU: 1500, Flags: int32(unix.IFF_UP | unix.IFF_RUNNING), Type: p.networkType, Metered: p.metered, Addresses: &fixtureStrings{values: []string{p.address}}}}}, nil
 }
 func (p *fixtureNetworkPlatform) emit(name string, index int32) {
 	p.Lock()

@@ -159,15 +159,28 @@ func (m *interfaceMonitor) UnregisterCallback(element *list.Element[tun.DefaultI
 }
 
 func (m *interfaceMonitor) RegisterMyInterface(interfaceName string) {
+	if interfaceName == "" {
+		return
+	}
 	m.access.Lock()
 	defer m.access.Unlock()
+	for _, existing := range m.myInterfaces {
+		if existing == interfaceName {
+			return
+		}
+	}
 	m.myInterfaces = append(m.myInterfaces, interfaceName)
 }
 
 func (m *interfaceMonitor) MyInterfaces() []string {
 	m.access.Lock()
 	defer m.access.Unlock()
-	return m.myInterfaces
+	if len(m.myInterfaces) == 0 {
+		return nil
+	}
+	copied := make([]string, len(m.myInterfaces))
+	copy(copied, m.myInterfaces)
+	return copied
 }
 
 // resolveInterface 在官方 ByIndex 路径之上增加平台缓存/系统/Kotlin 回退。
