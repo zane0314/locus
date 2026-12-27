@@ -30,7 +30,9 @@ object SubscriptionScheduler {
     internal fun resetRetryBackoff(groupId:Long) {
         failureCounts.remove(groupId)
     }
-    @Volatile var bgOwnsSchedule:Boolean=false
+    internal var bgOwnsScheduleCheck:suspend(Context)->Boolean = { ctx ->
+        com.zane.zanebox.runtime.ServiceClient.isConnected(ctx)
+    }
     @Volatile var connectionCheck:suspend(Context)->Boolean = { false }
     private val updateEvents=MutableSharedFlow<Long>(extraBufferCapacity=32)
     val updates:SharedFlow<Long> = updateEvents
@@ -65,7 +67,7 @@ object SubscriptionScheduler {
     private fun signature(group:Group)=NodeIdentity.key(JSONObject().put("url",group.subscriptionUrl).put("options",SubscriptionOptions.signature(group.options)).toString())
     private fun enqueue(context:Context,group:Group,policy:ExistingWorkPolicy,delay:Long?=null) {
         val now=System.currentTimeMillis()
-        val wait=delay ?: (clampNextAttempt(SubscriptionPlan.nextAt(group), now, minDelayMs = 1_000L) - now).coerceAtLeast(0L)
+        val wait=delay ?: (clampNextAttempt(SubscriptionPlan.nextAt(group), now, minDelayMs = 60_000L) - now).coerceAtLeast(0L)
         val request=OneTimeWorkRequestBuilder<SubscriptionUpdateWorker>().setInputData(workDataOf("groupId" to group.id)).setConstraints(Constraints.Builder().setRequiredNetworkType(NetworkType.CONNECTED).build()).setInitialDelay(wait,TimeUnit.MILLISECONDS).addTag(GROUP_TAG).build()
         WorkManager.getInstance(context).enqueueUniqueWork(name(group.id),policy,request)
         preferences(context).edit().putString("signature.${group.id}",signature(group)).apply()
@@ -73,9 +75,27 @@ object SubscriptionScheduler {
     fun onConnectionChanged(context:Context,connected:Boolean) {
         if(!connected) return
         val app=context.applicationContext
+        val now=System.currentTimeMillis()
         scope.launch {
             val store=ZaneStore(app)
-            try { store.snapshot().groups.forEach { group -> runCatching { val options=SubscriptionOptions.parse(group.options);if(options.updateWhenConnectedOnly && SubscriptionPlan.shouldUpdate(group,System.currentTimeMillis(),true)) enqueue(app,group,ExistingWorkPolicy.REPLACE,0) } } } finally { store.close() }
+            try { store.snapshot().groups.forEach { group -> runCatching { val options=SubscriptionOptions.parse(group.options);if(options.updateWhenConnectedOnly && SubscriptionPlan.shouldUpdate(group,now,true) && canRunOnConnectionChange(group,now)) enqueue(app,group,ExistingWorkPolicy.REPLACE,0) } } } finally { store.close() }
+        }
+    }
+    internal fun canRunOnConnectionChange(group:Group,now:Long):Boolean {
+        val runtimeNext=JSONObject(group.options).optJSONObject("subscriptionRuntime")?.optLong("nextAttempt",0L) ?: 0L
+        return now>=maxOf(runtimeNext,SubscriptionPlan.nextAt(group))
+    }
+    internal fun shouldSkipEarlyRun(group:Group,pendingApply:Boolean,now:Long):Boolean {
+        val runtimeNext=JSONObject(group.options).optJSONObject("subscriptionRuntime")?.optLong("nextAttempt",0L) ?: 0L
+        if(now<runtimeNext) return true
+        return !pendingApply && now<maxOf(SubscriptionPlan.dueAt(group),SubscriptionPlan.nextAt(group))
+    }
+    internal fun shouldDeferToBg(bgActive:Boolean,pendingApply:Boolean):Boolean = bgActive && !pendingApply
+    internal fun scheduleNext(context:Context,group:Group,minDelayMs:Long=RETRY_DELAY) {
+        if(SubscriptionPlan.scheduled(group)) {
+            val now=System.currentTimeMillis()
+            val delay=(clampNextAttempt(SubscriptionPlan.nextAt(group),now,minDelayMs)-now).coerceAtLeast(minDelayMs)
+            enqueue(context,group,ExistingWorkPolicy.APPEND_OR_REPLACE,delay)
         }
     }
     internal fun next(context:Context,group:Group) { if(SubscriptionPlan.scheduled(group)) enqueue(context,group,ExistingWorkPolicy.APPEND_OR_REPLACE) }
@@ -132,20 +152,26 @@ class SubscriptionUpdateWorker(context:Context,params:WorkerParameters):Coroutin
             if(!SubscriptionPlan.scheduled(group)) return Result.success()
             val now=System.currentTimeMillis()
             val pendingApply=group.updatedAt>0 && JSONObject(group.options).optJSONObject("subscriptionRuntime")?.optString("state") in setOf("applying","apply-error")
-            if(!pendingApply && now<SubscriptionPlan.dueAt(group)) { SubscriptionScheduler.next(applicationContext,group);return Result.success() }
+            if(SubscriptionScheduler.shouldSkipEarlyRun(group,pendingApply,now)) { SubscriptionScheduler.next(applicationContext,group);return Result.success() }
+            val bgActive=withTimeoutOrNull(5000) { SubscriptionScheduler.bgOwnsScheduleCheck(applicationContext) } ?: false
+            if(SubscriptionScheduler.shouldDeferToBg(bgActive,pendingApply)) {
+                SubscriptionScheduler.scheduleNext(applicationContext,group)
+                return Result.success()
+            }
             val options=SubscriptionOptions.parse(group.options)
-            val connected=if(options.updateWhenConnectedOnly) withTimeoutOrNull(15000) { SubscriptionScheduler.connectionCheck(applicationContext) } ?: false else false
+            val connected=if(options.updateWhenConnectedOnly) bgActive || (withTimeoutOrNull(15000) { SubscriptionScheduler.connectionCheck(applicationContext) } ?: false) else false
             if(!pendingApply && options.updateWhenConnectedOnly && !connected) {
                 val postponed=store.update { SubscriptionUpdater.record(it,id,"waiting-connection",now,nextAttempt=now+SubscriptionScheduler.retryDelay) }.groups.first { it.id==id }
                 SubscriptionScheduler.next(applicationContext,postponed);return Result.success()
-            }
-            if(SubscriptionScheduler.bgOwnsSchedule && !pendingApply) {
-                return Result.success()
             }
             val updated=if(pendingApply)group else SubscriptionUpdater.update(store,group,applicationContext,connected,automatic=true)
             try {SubscriptionScheduler.apply(applicationContext,store,updated,automatic=true)} catch(e:CancellationException) {throw e} catch(_:Exception) {}
             return Result.success()
         } catch(e:CancellationException) { throw e } catch(e:Exception) {
+            if(e is SubscriptionFailureAlreadyRecorded) {
+                store.snapshot().groups.find { it.id==id }?.let { runCatching { SubscriptionScheduler.next(applicationContext,it) } }
+                return Result.success()
+            }
             val now=System.currentTimeMillis()
             val data=store.update { data ->
                 val latest=data.groups.find { it.id==id };val previous=expected

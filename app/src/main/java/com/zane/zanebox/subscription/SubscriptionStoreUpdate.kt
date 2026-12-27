@@ -24,9 +24,14 @@ suspend fun SubscriptionUpdater.update(store:ZaneStore,group:Group,context:Conte
         store.update { record(it,group.id,"cancelled",System.currentTimeMillis(),nextAttempt=if(automatic)System.currentTimeMillis()+SubscriptionScheduler.nextRetryDelayMs(group.id) else 0,request=request) };throw e
     } catch(e:Exception) {
         val stale=e.message?.contains("过期")==true || e.message?.contains("已变更")==true
-        store.update { record(it,group.id,if(stale) "stale" else "error",System.currentTimeMillis(),if(stale) "订阅响应已过期" else safeSubscriptionError(e),nextAttempt=if(automatic)System.currentTimeMillis()+SubscriptionScheduler.nextRetryDelayMs(group.id) else 0,request=request) };throw e
+        val nextAttempt=if(automatic)System.currentTimeMillis()+SubscriptionScheduler.nextRetryDelayMs(group.id) else 0
+        store.update { record(it,group.id,if(stale) "stale" else "error",System.currentTimeMillis(),if(stale) "订阅响应已过期" else safeSubscriptionError(e),nextAttempt=nextAttempt,request=request) }
+        if(automatic) throw SubscriptionFailureAlreadyRecorded(e)
+        throw e
     }
 }
+
+internal class SubscriptionFailureAlreadyRecorded(cause:Exception):Exception(cause.message,cause)
 
 internal fun safeSubscriptionError(error:Exception):String = when(error) {
     is IllegalArgumentException -> error.message?.takeIf { !it.contains("://") }?.take(256) ?: "订阅内容或选项无效，已保留原节点"
