@@ -2,11 +2,12 @@ package com.zane.zanebox
 
 import android.net.VpnService
 import android.os.SystemClock
-import androidx.compose.ui.test.junit4.createAndroidComposeRule
+import androidx.compose.ui.test.junit4.createEmptyComposeRule
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.performClick
 import androidx.lifecycle.ViewModelProvider
+import androidx.test.core.app.ActivityScenario
 import androidx.test.ext.junit.runners.AndroidJUnit4
 import androidx.test.platform.app.InstrumentationRegistry
 import com.zane.zanebox.core.CoreFeatureFlags
@@ -30,29 +31,31 @@ import java.io.BufferedReader
 import java.io.File
 import java.io.FileInputStream
 import java.io.InputStreamReader
+import java.net.HttpURLConnection
 import java.net.InetAddress
+import java.net.Proxy
 import java.net.ServerSocket
+import java.net.URL
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicBoolean
 
 @RunWith(AndroidJUnit4::class)
 class PowerVpnAndBuiltinCoreAcceptanceTest {
     @get:Rule
-    val compose = createAndroidComposeRule<MainActivity>()
+    val compose = createEmptyComposeRule()
 
     private val ins get() = InstrumentationRegistry.getInstrumentation()
     private val context get() = ins.targetContext
-    private val vm get() = ViewModelProvider(compose.activity)[AppViewModel::class.java]
 
     private fun shell(command: String): String =
         ins.uiAutomation.executeShellCommand(command).use { p ->
             FileInputStream(p.fileDescriptor).bufferedReader().use { it.readText() }
         }
 
-    private fun waitFor(label: String, timeoutMs: Long = 30_000L, predicate: () -> Boolean) {
+    private fun waitFor(label: String, timeoutMs: Long = 30_000L, onTimeout: (() -> String)? = null, predicate: () -> Boolean) {
         val until = SystemClock.elapsedRealtime() + timeoutMs
         while (!predicate()) {
-            if (SystemClock.elapsedRealtime() > until) fail("超时: $label")
+            if (SystemClock.elapsedRealtime() > until) fail("超时: $label" + (onTimeout?.invoke()?.let { " | $it" } ?: ""))
             Thread.sleep(150)
         }
     }
@@ -75,15 +78,59 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
     private fun bgPid(): String =
         shell("pidof ${context.packageName}:bg").trim().split(Regex("\\s+")).firstOrNull().orEmpty()
 
-    private fun bgCpuTicks(): Long {
-        val pid = bgPid()
+    private fun bgCpuTicks(pid: String): Long {
         assertTrue(":bg 进程不存在", pid.isNotBlank())
         val stat = shell("cat /proc/$pid/stat").trim()
         val fields = stat.substringAfterLast(')').trim().split(Regex("\\s+"))
         return fields[11].toLong() + fields[12].toLong()
     }
 
-    private class LocalManifestServer : AutoCloseable {
+    private data class ActiveVpnRecord(val iface: String, val raw: String)
+
+    /** Parses individual NetworkAgentInfo header lines so NOT_VPN NetworkRequests can never cause a false match/miss. */
+    private fun findConnectedVpnRecord(dumpsysConnectivity: String, expectedUid: Int? = null): ActiveVpnRecord? {
+        val blocks = dumpsysConnectivity.split("NetworkAgentInfo{")
+        val ifaceRegex = Regex("InterfaceName:\\s*(tun\\d+)")
+        val vpnTransportRegex = Regex("Transports:[^\\]]*\\bVPN\\b")
+        val niConnectedRegex = Regex("ni\\{VPN\\s+CONNECTED\\b")
+        for (block in blocks.drop(1)) {
+            val header = block.lineSequence().firstOrNull().orEmpty()
+            val hasVpnTransport = vpnTransportRegex.containsMatchIn(header) && !header.contains("NOT_VPN")
+            val isConnected = niConnectedRegex.containsMatchIn(header)
+            val iface = ifaceRegex.find(header)?.groupValues?.get(1)
+            val uidMatches = expectedUid == null || header.contains("OwnerUid: $expectedUid")
+            if (hasVpnTransport && isConnected && !iface.isNullOrBlank() && uidMatches) {
+                return ActiveVpnRecord(iface = iface, raw = header.take(600))
+            }
+        }
+        return null
+    }
+
+    private fun findNonVpnDefaultInterface(dumpsysConnectivity: String): String? {
+        val blocks = dumpsysConnectivity.split("NetworkAgentInfo{")
+        val ifaceRegex = Regex("InterfaceName:\\s*([a-zA-Z0-9._-]+)")
+        val niConnectedRegex = Regex("ni\\{[^}]*\\bCONNECTED\\b")
+        for (block in blocks.drop(1)) {
+            val header = block.lineSequence().firstOrNull().orEmpty()
+            if (header.contains("NOT_VPN") && niConnectedRegex.containsMatchIn(header)) {
+                val iface = ifaceRegex.find(header)?.groupValues?.get(1)
+                if (!iface.isNullOrBlank()) return iface
+            }
+        }
+        return null
+    }
+
+    private fun assertNoExtraCoreLaunched(label: String) {
+        val amLogs = shell("logcat -d -s ActivityManager:I")
+        val spawned = amLogs.lineSequence().filter {
+            it.contains("Start proc") && (it.contains(":extraMain") || it.contains(":extraTest"))
+        }.toList()
+        assertTrue("$label 不应拉起外核进程: $spawned", spawned.isEmpty())
+        assertTrue("$label :extraMain 不应存活", shell("pidof ${context.packageName}:extraMain").trim().isEmpty())
+        assertTrue("$label :extraTest 不应存活", shell("pidof ${context.packageName}:extraTest").trim().isEmpty())
+    }
+
+    private class LocalHttpServer(private val responseBody: String = "OK_PROBE") : AutoCloseable {
         val requestedPaths = CopyOnWriteArrayList<String>()
         private val running = AtomicBoolean(true)
         private val server = ServerSocket(0, 16, InetAddress.getByName("127.0.0.1"))
@@ -105,8 +152,10 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
                             val h = reader.readLine() ?: break
                             if (h.isEmpty()) break
                         }
+                        val bytes = responseBody.toByteArray(Charsets.UTF_8)
                         val out = s.getOutputStream()
-                        out.write("HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".toByteArray())
+                        out.write("HTTP/1.1 200 OK\r\nContent-Length: ${bytes.size}\r\nConnection: close\r\n\r\n".toByteArray())
+                        out.write(bytes)
                         out.flush()
                     }
                 }
@@ -116,7 +165,7 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
             start()
         }
 
-        fun manifestUrl(): String = "http://127.0.0.1:$port/cores-manifest.json"
+        fun url(path: String): String = "http://127.0.0.1:$port$path"
 
         override fun close() {
             running.set(false)
@@ -126,8 +175,11 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
     }
 
     @Test
-    fun legacyProxyCoreFallsBackCleansSlotsHidesUiAndSkipsManifest() {
+    fun legacyProxyCoreColdStartFallsBackRunsMainAndTestWithoutExtraProcesses() {
         screenOn()
+        runCatching { shell("pm grant ${context.packageName} android.permission.POST_NOTIFICATIONS") }
+        shell("logcat -c")
+
         val coresDir = ExtraCoreManager.coresDir(context).apply { mkdirs() }
         val legacySbDir = File(coresDir, "sing-box/slot_a").apply { mkdirs() }
         File(legacySbDir, "liblocus_singbox.so").writeText("legacy-sb")
@@ -140,10 +192,13 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
         val keptMihomoDir = File(coresDir, "mihomo").apply { mkdirs() }
         val keptMihomoSo = File(keptMihomoDir, "libextra_mihomo.so").apply { writeText("keep-mihomo") }
 
-        val server = LocalManifestServer()
+        val manifestServer = LocalHttpServer("404")
+        val probeServer = LocalHttpServer("OK_PROBE")
         val store = ZaneStore(context)
         val client = ServiceClient(context)
+        var scenario: ActivityScenario<MainActivity>? = null
         try {
+            // Prepare legacy config & manifest URL strictly BEFORE cold-launching MainActivity.
             val legacyData = AppData(
                 nodes = listOf(
                     Node(801, 801, "Direct Node", """{"type":"direct"}"""),
@@ -151,23 +206,27 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
                 groups = listOf(Group(801, "Legacy Group")),
                 settings = mapOf(
                     "proxyCore" to "xray",
-                    "coreManifestUrl" to server.manifestUrl(),
+                    "coreManifestUrl" to manifestServer.url("/cores-manifest.json"),
                     "selectedNodeId" to "801",
                     "selectedGroupId" to "801",
                     "serviceMode" to "proxy",
+                    "dnsRemote" to "local",
+                    "dnsDirect" to "local",
+                    "testUrl" to probeServer.url("/test"),
+                    "testTimeout" to "3000",
+                    "rulesUpdateInterval" to "off",
                 ),
             )
             store.replace(legacyData)
 
-            // Ensure notification permission is granted so system dialog doesn't obscure Compose.
-            runCatching { shell("pm grant ${context.packageName} android.permission.POST_NOTIFICATIONS") }
-            // Trigger foreground check and assert zero requests to cores-manifest.json
+            // Cold launch MainActivity after legacy config is persisted.
+            scenario = ActivityScenario.launch(MainActivity::class.java)
             compose.waitUntil(15_000L) {
                 runCatching { compose.onAllNodesWithTag("home_header").fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
             }
-            compose.runOnUiThread { vm.onForeground() }
+            // Wait past the old 3.5s delayed foreground manifest check.
             Thread.sleep(4_200L)
-            assertTrue("不应请求 cores-manifest.json: ${server.requestedPaths}", server.requestedPaths.isEmpty())
+            assertTrue("冷启动与前台不应请求 cores-manifest.json: ${manifestServer.requestedPaths}", manifestServer.requestedPaths.isEmpty())
 
             // Verify home UI hides core switcher and update banner
             compose.onNodeWithTag("core_switcher").assertDoesNotExist()
@@ -175,16 +234,16 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
 
             // Navigate to Settings -> General and verify multi-core UI and update banner are hidden
             compose.waitUntil(10_000L) {
-                compose.onAllNodesWithTag("tab_2").fetchSemanticsNodes().isNotEmpty()
+                runCatching { compose.onAllNodesWithTag("tab_2").fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
             }
             compose.onNodeWithTag("tab_2").performClick()
             compose.waitUntil(5_000L) {
-                compose.onAllNodesWithTag("settings_general").fetchSemanticsNodes().isNotEmpty()
+                runCatching { compose.onAllNodesWithTag("settings_general").fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
             }
             compose.onNodeWithTag("settings_core_update_banner").assertDoesNotExist()
             compose.onNodeWithTag("settings_general").performClick()
             compose.waitUntil(5_000L) {
-                compose.onAllNodesWithTag("setting_serviceMode").fetchSemanticsNodes().isNotEmpty()
+                runCatching { compose.onAllNodesWithTag("setting_serviceMode").fetchSemanticsNodes().isNotEmpty() }.getOrDefault(false)
             }
             compose.onNodeWithTag("setting_proxyCore").assertDoesNotExist()
             compose.onNodeWithTag("setting_extraCoreMirrorUrl").assertDoesNotExist()
@@ -193,9 +252,7 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
             // Query :bg coreInfo: must force-clean legacy sing-box slots and load BUILTIN liblocus_singbox.so
             client.connect()
             client.queryCoreInfo()
-            waitFor("coreInfo 返回 BUILTIN") {
-                client.coreInfo.value.isNotBlank()
-            }
+            waitFor("coreInfo 返回 BUILTIN") { client.coreInfo.value.isNotBlank() }
             val info = JSONObject(client.coreInfo.value)
             assertEquals("BUILTIN", info.optString("source"))
             assertEquals("", info.optString("slot"))
@@ -208,27 +265,46 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
             assertTrue(keptXraySo.exists())
             assertTrue(keptMihomoSo.exists())
 
-            // Ensure no :extraMain / :extraTest process was spawned for legacy proxyCore=xray
-            assertTrue(shell("pidof ${context.packageName}:extraMain").trim().isEmpty())
-            assertTrue(shell("pidof ${context.packageName}:extraTest").trim().isEmpty())
+            // Actually start main core AND run latency test under BOTH legacy proxyCore=xray and proxyCore=mihomo.
+            for (legacyCore in listOf("xray", "mihomo")) {
+                store.replace(legacyData.copy(settings = legacyData.settings + ("proxyCore" to legacyCore)))
+                val prevGen = client.snapshot.value.generation
+                client.start()
+                waitFor("start under legacy proxyCore=$legacyCore", 25_000L) {
+                    if (client.snapshot.value.state == 4) fail("启动失败 ($legacyCore): ${client.snapshot.value.error}")
+                    client.snapshot.value.state == 2 && client.snapshot.value.generation > prevGen
+                }
+                client.testNodes(listOf(801L))
+                waitFor("latency test under legacy proxyCore=$legacyCore", 20_000L) {
+                    store.reload().nodes.firstOrNull { it.id == 801L }?.status != 0
+                }
+                assertNoExtraCoreLaunched("proxyCore=$legacyCore")
+                client.stop()
+                waitFor("stop after legacy proxyCore=$legacyCore") { client.snapshot.value.state !in 1..3 }
+            }
+
             assertFalse(CoreFeatureFlags.MULTI_CORE_UI_ENABLED)
             assertFalse(CoreFeatureFlags.CORE_UPDATE_ENABLED)
         } finally {
-            server.close()
+            runCatching { client.stop() }
             client.close()
+            runCatching { scenario?.close() }
+            manifestServer.close()
+            probeServer.close()
             store.close()
         }
     }
 
     @Test
-    fun vpnModeStartsTun0AndStaysLowCpuFor30sScreenOffThenRecovers() {
+    fun vpnModeBindsRealTunInterfaceAndStaysLowCpuFor32sScreenOffThenPassesTraffic() {
         screenOn()
         shell("appops set ${context.packageName} ACTIVATE_VPN allow")
         assertTrue("VPN 权限未就绪", VpnService.prepare(context) == null)
 
+        val trafficServer = LocalHttpServer("VPN_TRAFFIC_OK")
         val baseSettings = com.zane.zanebox.config.builtinSmartRuleFiles.keys.associate { "smart.$it.target" to "off" } + mapOf(
             "serviceMode" to "vpn",
-            "proxyCore" to "mihomo", // Legacy setting must still fall back to builtin sing-box
+            "proxyCore" to "mihomo",
             "selectedNodeId" to "901",
             "selectedGroupId" to "901",
             "homeAutoSelect" to "false",
@@ -258,6 +334,7 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
         try {
             client.stop()
             waitFor("stop before vpn") { client.snapshot.value.state !in 1..3 }
+            shell("logcat -c")
             store.replace(data)
             val prevGen = client.snapshot.value.generation
             client.start()
@@ -266,47 +343,66 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
                 client.snapshot.value.state == 2 && client.snapshot.value.generation > prevGen
             }
 
-            // Confirm tun interface exists and is UP in Android network namespace
-            val tunRegex = Regex("\\btun\\d+:")
-            var matchedTun = ""
-            waitFor("tun 接口 UP", 10_000L) {
-                val links = shell("ip link show")
-                val conn = shell("dumpsys connectivity")
-                val line = links.lineSequence().firstOrNull { tunRegex.containsMatchIn(it) }.orEmpty()
-                if (line.isNotBlank() && line.contains("UP")) {
-                    matchedTun = line.trim()
-                    true
-                } else if (Regex("VPN|tun\\d+", RegexOption.IGNORE_CASE).containsMatchIn(conn) && conn.contains("CONNECTED")) {
-                    matchedTun = "connectivity:VPN_CONNECTED"
+            // Require a single NetworkAgentInfo block owned by our UID with Transports: VPN, !NOT_VPN, CONNECTED, and tunN.
+            val myUid = context.applicationInfo.uid
+            var activeVpn: ActiveVpnRecord? = null
+            var underlyingIface: String? = null
+            var lastDiag = ""
+            waitFor("真实 VPN tun 接口绑定与非自身物理出口", 15_000L, onTimeout = { "lastDiag=$lastDiag" }) {
+                val dump = shell("dumpsys connectivity")
+                val found = findConnectedVpnRecord(dump, expectedUid = myUid)
+                val physical = findNonVpnDefaultInterface(dump)
+                if (found != null) {
+                    activeVpn = found
+                    underlyingIface = physical
                     true
                 } else {
+                    lastDiag = dump.lineSequence()
+                        .filter { it.contains("tun") || it.contains("Transports: VPN") || it.contains("OwnerUid: $myUid") }
+                        .take(12)
+                        .joinToString(" || ")
                     false
                 }
             }
-            android.util.Log.i("PowerVpnAcceptance", "verified active vpn interface: $matchedTun")
+            val vpnRec = activeVpn!!
+            assertFalse("底层物理网络接口不应为自身 VPN 接口 ${vpnRec.iface}", underlyingIface == vpnRec.iface)
+            android.util.Log.i("PowerVpnAcceptance", "verified real vpn iface=${vpnRec.iface} underlying=${underlyingIface ?: "none"} info=${vpnRec.raw}")
 
-            // Confirm no :extraMain / :extraTest spawned despite proxyCore=mihomo
-            assertTrue(shell("pidof ${context.packageName}:extraMain").trim().isEmpty())
-            assertTrue(shell("pidof ${context.packageName}:extraTest").trim().isEmpty())
+            assertNoExtraCoreLaunched("vpn proxyCore=mihomo")
 
-            // 32-second screen-off long window soak on real VPN (tun0)
+            // 32-second screen-off long window soak on real VPN with strict same-PID check.
             screenOff()
             Thread.sleep(3_000L)
-            val ticksBefore = bgCpuTicks()
+            val pidBefore = bgPid()
+            val ticksBefore = bgCpuTicks(pidBefore)
             Thread.sleep(32_000L)
-            val ticksDelta = bgCpuTicks() - ticksBefore
-            android.util.Log.i("PowerVpnAcceptance", "vpn tun0 screen-off 32s bgCpuTicksDelta=$ticksDelta")
-            // Guard against loopback/spin storm (32s at 100% single core would be ~3200 ticks).
+            val pidAfter = bgPid()
+            val ticksAfter = bgCpuTicks(pidAfter)
+            assertEquals(":bg PID 在 32s 熄屏窗口内不应重启", pidBefore, pidAfter)
+            val ticksDelta = ticksAfter - ticksBefore
+            android.util.Log.i("PowerVpnAcceptance", "vpn ${vpnRec.iface} screen-off 32s pid=$pidBefore bgCpuTicksDelta=$ticksDelta")
+            assertTrue("CPU ticks 增量不应为负: $ticksDelta", ticksDelta >= 0L)
             assertTrue("VPN 熄屏 32s CPU 异常偏高: ticksDelta=$ticksDelta", ticksDelta < 400L)
 
-            // Restore screen and verify service stays cleanly CONNECTED
+            // Wake screen, verify VPN stays connected AND real HTTP request succeeds.
             screenOn()
             Thread.sleep(1_500L)
             assertEquals(2, client.snapshot.value.state)
-            val linksAfter = shell("ip link show")
-            val connAfter = shell("dumpsys connectivity")
-            assertTrue("亮屏后 tun 接口应保持存在", tunRegex.containsMatchIn(linksAfter) || (connAfter.contains("VPN") && connAfter.contains("CONNECTED")))
+            val vpnAfterWake = findConnectedVpnRecord(shell("dumpsys connectivity"), expectedUid = myUid)
+            assertTrue("亮屏后真实 VPN tun 接口应保持连接", vpnAfterWake != null && vpnAfterWake.iface == vpnRec.iface)
+
+            val conn = URL(trafficServer.url("/vpn-wake-probe")).openConnection(Proxy.NO_PROXY) as HttpURLConnection
+            val body = try {
+                conn.connectTimeout = 5000
+                conn.readTimeout = 5000
+                assertEquals(200, conn.responseCode)
+                conn.inputStream.bufferedReader().use { it.readText().trim() }
+            } finally {
+                conn.disconnect()
+            }
+            assertEquals("VPN_TRAFFIC_OK", body)
         } finally {
+            trafficServer.close()
             screenOn()
             client.stop()
             runCatching { waitFor("stop after vpn", 10_000L) { client.snapshot.value.state !in 1..3 } }
@@ -316,35 +412,71 @@ class PowerVpnAndBuiltinCoreAcceptanceTest {
     }
 
     @Test
-    fun wireGuardMixedUrlTestAndScreenOffSubscriptionGates() {
-        val mixedConfig = """
-            {
-              "outbounds": [
-                {"type":"urltest","tag":"proxy","outbounds":["wg-ep","node-1"]},
-                {"type":"direct","tag":"node-1"}
-              ],
-              "endpoints": [
-                {"type":"wireguard","tag":"wg-ep","address":["10.0.0.2/32"]}
-              ],
-              "route": {"final":"proxy"}
+    fun wireGuardMixedUrlTestEntersDevicePauseOnScreenOff() {
+        screenOn()
+        val mixedSettings = com.zane.zanebox.config.builtinSmartRuleFiles.keys.associate { "smart.$it.target" to "off" } + mapOf(
+            "serviceMode" to "proxy",
+            "selectedNodeId" to "951",
+            "selectedGroupId" to "951",
+            "homeAutoSelect" to "true",
+            "sniff" to "false",
+            "dnsRemote" to "local",
+            "dnsDirect" to "local",
+            "clashApi" to "false",
+            "statsEnabled" to "false",
+            "rulesUpdateInterval" to "off",
+            "autoTestPowerMode" to "normal",
+            "urlTestInterval" to "5m",
+            "urlTestTolerance" to "50",
+        )
+        val wgOutbound = """{"type":"wireguard","address":["10.0.0.2/32"],"private_key":"aW52YWxpZHRlc3RrZXkxMjM0NTY3ODkwMTIzNDU2Nzg=","peers":[{"address":"203.0.113.10","port":51820,"public_key":"bW9ja3B1YmxpY2tleTEyMzQ1Njc4OTAxMjM0NTY3ODk=","allowed_ips":["0.0.0.0/0"]}]}"""
+        val data = AppData(
+            nodes = listOf(
+                Node(951, 951, "Direct Fallback", """{"type":"direct"}"""),
+                Node(952, 951, "WG Endpoint", wgOutbound),
+            ),
+            groups = listOf(Group(951, "Mixed WG Group")),
+            settings = mixedSettings,
+        )
+        val store = ZaneStore(context)
+        val client = ServiceClient(context)
+        client.connect()
+        try {
+            client.stop()
+            waitFor("stop before wg mixed") { client.snapshot.value.state !in 1..3 }
+            shell("logcat -c")
+            store.replace(data)
+            val prevGen = client.snapshot.value.generation
+            client.start()
+            waitFor("wg mixed connected", 25_000L) {
+                if (client.snapshot.value.state == 4) fail("WG 混合组启动失败: ${client.snapshot.value.error}")
+                client.snapshot.value.state == 2 && client.snapshot.value.generation > prevGen
             }
-        """.trimIndent()
-        val hasWg = SamplingPolicy.hasActiveWireGuard(mixedConfig, JSONObject())
-        assertTrue(hasWg)
-        // Even with WG in an active urltest group, screen-off DevicePause must remain enabled.
-        assertTrue(SamplingPolicy.pauseCore(deviceIdle = true, interactive = false, subscriptionBusy = false, activeWireGuard = hasWg))
-        assertTrue(SamplingPolicy.pauseCore(deviceIdle = false, interactive = false, subscriptionBusy = false, activeWireGuard = hasWg))
-        assertFalse(SamplingPolicy.pauseCore(deviceIdle = false, interactive = true, subscriptionBusy = false, activeWireGuard = hasWg))
+            screenOff()
+            waitFor("WG 混合 urltest 熄屏应进入 idle=true", 10_000L) {
+                shell("logcat -d -s LinksRuntime:I").contains("idle=true")
+            }
+            val pidBefore = bgPid()
+            val ticksBefore = bgCpuTicks(pidBefore)
+            Thread.sleep(5_000L)
+            val pidAfter = bgPid()
+            val ticksDelta = bgCpuTicks(pidAfter) - ticksBefore
+            assertEquals(pidBefore, pidAfter)
+            assertTrue("WG 混合组熄屏 5s CPU 应保持低位: delta=$ticksDelta", ticksDelta in 0L..100L)
+            android.util.Log.i("PowerVpnAcceptance", "wg mixed urltest screen-off 5s bgCpuTicksDelta=$ticksDelta")
 
-        // Screen-off background auto-test / network recovery / subscription measurement gates
-        assertFalse(SamplingPolicy.allowBackgroundAutoTest(interactive = false, deviceIdle = false))
-        assertFalse(SamplingPolicy.allowBackgroundAutoTest(interactive = true, deviceIdle = true))
-        assertFalse(SamplingPolicy.shouldMeasureSubscriptionImmediately(interactive = false, deviceIdle = false))
-        assertFalse(SamplingPolicy.shouldContinueTestBatch(pauseOnScreenOff = true, interactive = false, deviceIdle = false))
-        // Manual test keeps running on screen-off
-        assertTrue(SamplingPolicy.shouldContinueTestBatch(pauseOnScreenOff = false, interactive = false, deviceIdle = false))
-        // Screen-off WakeLock budget capped at 60s instead of 8m
-        assertEquals(60_000L, SamplingPolicy.subscriptionApplyWakeLockTimeoutMs(interactive = false, deviceIdle = false))
-        assertEquals(8 * 60_000L, SamplingPolicy.subscriptionApplyWakeLockTimeoutMs(interactive = true, deviceIdle = false))
+            // Sanity-check screen-off subscription / auto-test gates match runtime policy.
+            assertTrue(SamplingPolicy.pauseCore(deviceIdle = true, interactive = false, subscriptionBusy = false, activeWireGuard = true))
+            assertFalse(SamplingPolicy.shouldMeasureSubscriptionImmediately(interactive = false, deviceIdle = false))
+            assertFalse(SamplingPolicy.shouldContinueTestBatch(pauseOnScreenOff = true, interactive = false, deviceIdle = false))
+            assertTrue(SamplingPolicy.shouldContinueTestBatch(pauseOnScreenOff = false, interactive = false, deviceIdle = false))
+            assertEquals(60_000L, SamplingPolicy.subscriptionApplyWakeLockTimeoutMs(interactive = false, deviceIdle = false))
+        } finally {
+            screenOn()
+            client.stop()
+            runCatching { waitFor("stop after wg mixed", 10_000L) { client.snapshot.value.state !in 1..3 } }
+            client.close()
+            store.close()
+        }
     }
 }

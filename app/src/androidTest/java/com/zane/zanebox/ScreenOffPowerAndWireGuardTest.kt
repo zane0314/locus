@@ -322,7 +322,7 @@ class ScreenOffPowerAndWireGuardTest {
                 shell("logcat -d -s LinksRuntime:I").contains("idle=false activeWireGuard=false")
             }
 
-            // 2) 切换到直连 WireGuard 节点（验证按需裁剪后热切重启并成功拉起 WG endpoint），熄屏必须跳过 DevicePause
+            // 2) 切换到直连 WireGuard 节点（Batch 2 起 WG Endpoint 已实现 EventDevicePaused，熄屏应正常进入 DevicePause）
             val g1 = client.snapshot.value.generation
             client.selectNode(710)
             waitFor("切换直连 WireGuard 成功", 20_000L) {
@@ -331,12 +331,10 @@ class ScreenOffPowerAndWireGuardTest {
             }
             shell("logcat -c")
             screenOff()
-            waitFor("直连 WireGuard 熄屏应记录 activeWireGuard=true 且 idle=false") {
-                shell("logcat -d -s LinksRuntime:I").contains("idle=false activeWireGuard=true")
+            waitFor("直连 WireGuard 熄屏应进入 idle=true") {
+                shell("logcat -d -s LinksRuntime:I").contains("idle=true")
             }
             Thread.sleep(2000)
-            val directWgLogs = shell("logcat -d -s LinksRuntime:I")
-            assertFalse("活跃直连 WireGuard 不应进入 idle=true: $directWgLogs", directWgLogs.contains("idle=true"))
             screenOn()
 
             // 2b) 热切回常规 SOCKS（WG 仍驻留当前内核实例），开启前台观察等待控制器真实采样到 proxy=node-701，再热切回 WireGuard 并立刻熄屏
@@ -361,15 +359,13 @@ class ScreenOffPowerAndWireGuardTest {
             assertEquals("701->710 应为同内核热切不重启", wgGen, client.snapshot.value.generation)
             shell("logcat -c")
             screenOff()
-            waitFor("热切回 WireGuard 后立即熄屏应记录 activeWireGuard=true 且 idle=false") {
-                shell("logcat -d -s LinksRuntime:I").contains("idle=false activeWireGuard=true")
+            waitFor("热切回 WireGuard 后立即熄屏应进入 idle=true") {
+                shell("logcat -d -s LinksRuntime:I").contains("idle=true")
             }
             Thread.sleep(1500)
-            val hotSwitchBackWgLogs = shell("logcat -d -s LinksRuntime:I")
-            assertFalse("热切回 WireGuard 后不应错误进入 idle=true: $hotSwitchBackWgLogs", hotSwitchBackWgLogs.contains("idle=true"))
             screenOn()
 
-            // 3) 切换到链式 WARP（socks -> detour: wireguard），熄屏同样跳过 DevicePause 且 :bg 空闲 CPU 无空转
+            // 3) 切换到链式 WARP（socks -> detour: wireguard），熄屏同样进入 DevicePause 且 :bg 空闲 CPU 无空转
             val g2 = client.snapshot.value.generation
             client.selectNode(711)
             waitFor("切换链式 WARP 成功", 20_000L) {
@@ -378,18 +374,16 @@ class ScreenOffPowerAndWireGuardTest {
             }
             shell("logcat -c")
             screenOff()
-            waitFor("链式 WARP 熄屏应记录 activeWireGuard=true 且 idle=false") {
-                shell("logcat -d -s LinksRuntime:I").contains("idle=false activeWireGuard=true")
+            waitFor("链式 WARP 熄屏应进入 idle=true") {
+                shell("logcat -d -s LinksRuntime:I").contains("idle=true")
             }
             val ticksBefore = bgCpuTicks()
             Thread.sleep(3000)
             val ticksDelta = bgCpuTicks() - ticksBefore
-            val chainedWgLogs = shell("logcat -d -s LinksRuntime:I")
-            assertFalse("活跃链式 WARP 不应进入 idle=true: $chainedWgLogs", chainedWgLogs.contains("idle=true"))
             assertTrue("链式 WARP 空闲 3s :bg CPU ticks 不应空转 (delta=$ticksDelta)", ticksDelta < 50L)
             screenOn()
 
-            // 4) 切换到应用侧链式 WireGuard（wireguard -> detour: socks，真实走 ClientBind），熄屏跳过 DevicePause 且空闲 CPU 无空转
+            // 4) 切换到应用侧链式 WireGuard（wireguard -> detour: socks，真实走 ClientBind），熄屏进入 DevicePause 且空闲 CPU 无空转
             val g3 = client.snapshot.value.generation
             client.selectNode(712)
             waitFor("切换前置链式 WireGuard 成功", 20_000L) {
@@ -398,22 +392,20 @@ class ScreenOffPowerAndWireGuardTest {
             }
             shell("logcat -c")
             screenOff()
-            waitFor("前置链式 WireGuard 熄屏应记录 activeWireGuard=true 且 idle=false") {
-                shell("logcat -d -s LinksRuntime:I").contains("idle=false activeWireGuard=true")
+            waitFor("前置链式 WireGuard 熄屏应进入 idle=true") {
+                shell("logcat -d -s LinksRuntime:I").contains("idle=true")
             }
             val clientBindTicksBefore = bgCpuTicks()
             Thread.sleep(3000)
             val clientBindTicksDelta = bgCpuTicks() - clientBindTicksBefore
-            val clientBindLogs = shell("logcat -d -s LinksRuntime:I")
-            assertFalse("前置链式 WireGuard 不应进入 idle=true: $clientBindLogs", clientBindLogs.contains("idle=true"))
             assertTrue("ClientBind 空闲 3s :bg CPU ticks 不应空转 (delta=$clientBindTicksDelta)", clientBindTicksDelta < 50L)
 
             val report = JSONObject()
                 .put("idleWgEnteredDevicePause", true)
-                .put("activeDirectWgSkippedDevicePause", true)
-                .put("activeChainedWgSkippedDevicePause", true)
+                .put("activeDirectWgEnteredDevicePause", true)
+                .put("activeChainedWgEnteredDevicePause", true)
                 .put("chainedWgIdle3sCpuTicks", ticksDelta)
-                .put("clientBindWgSkippedDevicePause", true)
+                .put("clientBindWgEnteredDevicePause", true)
                 .put("clientBindWgIdle3sCpuTicks", clientBindTicksDelta)
             File(context.getExternalFilesDir(null), "wireguard-device-pause-result.json").writeText(report.toString(2))
         } finally {
